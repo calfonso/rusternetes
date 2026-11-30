@@ -37,6 +37,9 @@ redb = [
     "rusternetes-kube-proxy/redb",
     "dep:tunnr-etcd",
 ]
+# Daemonless youki container backend for the embedded kubelet (Linux, root,
+# cgroup v2).
+youki = ["rusternetes-kubelet/youki"]
 
 [dependencies]
 rusternetes-api-server = { path = "../api-server" }
