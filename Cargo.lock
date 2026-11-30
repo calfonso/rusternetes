@@ -2489,9 +2489,9 @@ checksum = "09edd9e8b54e49e587e4f6295a7d29c3ea94d469cb40ab8ca70b288248a81db2"
 
 [[package]]
 name = "lgz"
-version = "0.3.15"
+version = "0.3.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6ae2d3192d189621bdc4dca2404a4e433cf3acc4c565cddf631e9116272a3b4b"
+checksum = "5c21e783eabe3bc468d6a04c61e34a8e6fd22a7ed9002bbc26786ba9b4741237"
 dependencies = [
  "anyhow",
  "flate2",
@@ -2584,9 +2584,9 @@ dependencies = [
 
 [[package]]
 name = "linflate"
-version = "0.1.13"
+version = "0.1.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "89a486a8d73782befd48c263b41f8ad7b75f7d172b85550d542959768d18df2e"
+checksum = "6ddff3181894215fef7090efcbf3976e53af580e6e0f06094576b2e77892c196"
 
 [[package]]
 name = "linux-raw-sys"
@@ -2937,9 +2937,9 @@ dependencies = [
 
 [[package]]
 name = "oci-image"
-version = "0.1.0"
+version = "0.1.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "00eefe00f97aea360cd2379e369389073d78b8c4070af1072b11ed7ebde96e03"
+checksum = "995e841ea812dd740c47c837f67dd811c2b4699076ff42c487e4f295d251102e"
 dependencies = [
  "flate2",
  "lgz",
@@ -4146,9 +4146,9 @@ dependencies = [
 
 [[package]]
 name = "rotaryengine"
-version = "0.1.13"
+version = "0.1.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b6d63b8199d07d4956d5442b34bb5829b2f5ca2345dc01b878b5552bcd7d76de"
+checksum = "61165e6607e79f928cea2ca54bda74c8762e8d05e7c3997ce2842cd65e943bf5"
 dependencies = [
  "anyhow",
  "bytes",
