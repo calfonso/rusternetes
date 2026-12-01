@@ -52,7 +52,7 @@ hyper-util = { version = "0.1", features = ["tokio"] }
 tower = { workspace = true, features = ["util"] }
 sha2 = "0.11"
 tar = "0.4"
-sysinfo = "0.32"
+sysinfo = "0.40"
 libc = "0.2"
 libcontainer = { version = "0.7", default-features = false, features = ["v2"], optional = true }
 oci-spec = { version = "0.10", default-features = false, features = ["runtime"], optional = true }
