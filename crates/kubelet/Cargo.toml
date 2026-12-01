@@ -58,7 +58,7 @@ libcontainer = { version = "0.7", default-features = false, features = ["v2"], o
 oci-spec = { version = "0.10", default-features = false, features = ["runtime"], optional = true }
 nix = { version = "0.29", features = ["mount", "sched", "signal", "process", "net", "fs"], optional = true }
 # Image pull, one-pass layer unpack (gzip, zstd) and the per-layer store.
-oci-image = { version = "0.1.0", features = ["pull"], optional = true }
+oci-image = { version = "0.1.4", features = ["pull"], optional = true }
 uuid = { workspace = true, optional = true }
 
 [dev-dependencies]
