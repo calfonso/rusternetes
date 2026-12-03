@@ -153,6 +153,14 @@ cargo build -p rusternetes --features redis
 
 **Prerequisites:** Podman or Docker for the kubelet to manage containers. On Linux with Podman, rootful mode is required for kube-proxy iptables access. See [DEVELOPMENT.md](docs/DEVELOPMENT.md) for detailed setup.
 
+The all-in-one binary runs cluster DNS without CoreDNS pods. Pods use
+`10.96.0.10:53` over UDP or TCP. DNS listens on port `10053` on the node's
+primary IPv4 address by default. Use `--dns-listen-addr` to change it.
+Keep the listener on a trusted network or restrict access with your firewall.
+Kube-proxy routes the DNS Service to it. Restart `rusternetes` if the node's
+listening IP changes. Use `--disable-dns` if you install a separate cluster DNS
+provider.
+
 ## What's Implemented
 
 ### API Server
