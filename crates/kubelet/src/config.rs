@@ -6,6 +6,8 @@ use std::path::{Path, PathBuf};
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct KubeletConfiguration {
+    #[serde(rename = "failCgroupV1", skip_serializing_if = "Option::is_none")]
+    pub fail_cgroup_v1: Option<bool>,
     /// API version of the configuration
     #[serde(default = "default_api_version")]
     pub api_version: String,
@@ -56,6 +58,7 @@ fn default_kind() -> String {
 impl Default for KubeletConfiguration {
     fn default() -> Self {
         Self {
+            fail_cgroup_v1: None,
             api_version: default_api_version(),
             kind: default_kind(),
             root_dir: None,
@@ -70,6 +73,16 @@ impl Default for KubeletConfiguration {
 }
 
 impl KubeletConfiguration {
+    pub fn check_cgroup_version(fail_cgroup_v1: bool, cgroup_root: &Path) -> Result<()> {
+        anyhow::ensure!(
+            !cfg!(target_os = "linux")
+                || !fail_cgroup_v1
+                || cgroup_root.join("cgroup.controllers").is_file(),
+            "failCgroupV1 is enabled but the node does not use cgroup v2"
+        );
+        Ok(())
+    }
+
     /// Load configuration from a YAML file
     pub fn from_file<P: AsRef<Path>>(path: P) -> Result<Self> {
         let contents = std::fs::read_to_string(path.as_ref())
@@ -440,6 +453,17 @@ mod tests {
         assert_eq!(config.kind, "KubeletConfiguration");
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn fail_cgroup_v1_requires_unified_controllers() {
+        let root = tempfile::tempdir().unwrap();
+        assert!(KubeletConfiguration::check_cgroup_version(true, root.path()).is_err());
+        assert!(KubeletConfiguration::check_cgroup_version(false, root.path()).is_ok());
+
+        std::fs::write(root.path().join("cgroup.controllers"), "cpu memory").unwrap();
+        assert!(KubeletConfiguration::check_cgroup_version(true, root.path()).is_ok());
+    }
+
     #[test]
     fn test_config_validation() {
         let mut config = KubeletConfiguration::default();
@@ -478,6 +502,7 @@ mod tests {
     #[test]
     fn test_config_file_roundtrip() {
         let config = KubeletConfiguration {
+            fail_cgroup_v1: Some(false),
             api_version: "kubelet.config.k8s.io/v1beta1".to_string(),
             kind: "KubeletConfiguration".to_string(),
             root_dir: Some("/var/lib/kubelet".to_string()),

@@ -1,18 +1,3 @@
-#[allow(dead_code)]
-mod backend;
-#[allow(dead_code)]
-mod cni;
-mod config;
-#[allow(dead_code, unused_imports)]
-mod csi;
-#[allow(dead_code)]
-mod eviction;
-mod kubelet;
-#[allow(dead_code)]
-mod netns;
-mod pod_dns;
-mod runtime;
-
 use anyhow::Result;
 use axum::{
     extract::{Path, Query, State},
@@ -20,12 +5,14 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
-use backend::{ContainerBackend, CreateExecOptions, LogOutput, RuntimeOptions, StartExecResults};
 use clap::Parser;
-use config::{KubeletConfiguration, RuntimeConfig};
 use futures::StreamExt;
-use kubelet::Kubelet;
 use rusternetes_common::observability::MetricsRegistry;
+use rusternetes_kubelet::{
+    backend::{ContainerBackend, CreateExecOptions, LogOutput, RuntimeOptions, StartExecResults},
+    config::{KubeletConfiguration, RuntimeConfig},
+    kubelet::Kubelet,
+};
 use rusternetes_storage::{StorageBackend, StorageConfig};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -123,6 +110,15 @@ async fn run() -> Result<()> {
     };
 
     // Parse etcd endpoints
+    let fail_cgroup_v1 = config_file
+        .as_ref()
+        .and_then(|c| c.fail_cgroup_v1)
+        .unwrap_or(true);
+    KubeletConfiguration::check_cgroup_version(
+        fail_cgroup_v1,
+        std::path::Path::new("/sys/fs/cgroup"),
+    )?;
+
     let etcd_endpoints: Vec<String> = args
         .etcd_servers
         .split(',')
@@ -223,6 +219,7 @@ async fn run() -> Result<()> {
 
     // Convert RuntimeConfig to KubeletConfiguration for /configz endpoint
     let kubelet_config = KubeletConfiguration {
+        fail_cgroup_v1: Some(fail_cgroup_v1),
         api_version: "kubelet.config.k8s.io/v1beta1".to_string(),
         kind: "KubeletConfiguration".to_string(),
         root_dir: Some(runtime_config.root_dir.to_string_lossy().to_string()),

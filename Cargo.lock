@@ -4006,10 +4006,12 @@ version = "0.13.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "75e669e5202259b5314d1ea5397316ad400819437857b90861765f24c4cf80a2"
 dependencies = [
+ "aws-lc-rs",
  "pem 3.0.6",
  "ring",
  "rustls-pki-types",
  "time",
+ "x509-parser",
  "yasna",
 ]
 
@@ -4518,6 +4520,7 @@ dependencies = [
  "async-stream",
  "async-trait",
  "axum",
+ "base64 0.23.1",
  "bollard",
  "chrono",
  "clap",
@@ -4530,8 +4533,10 @@ dependencies = [
  "nix 0.29.0",
  "oci-image",
  "oci-spec",
+ "pem 4.0.0",
  "prost 0.13.5",
  "prost-types",
+ "rcgen",
  "regex",
  "reqwest 0.12.28",
  "rusternetes-common",
@@ -4551,6 +4556,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
+ "x509-parser",
 ]
 
 [[package]]
@@ -6817,6 +6823,7 @@ dependencies = [
  "lazy_static",
  "nom",
  "oid-registry",
+ "ring",
  "rusticata-macros",
  "thiserror 1.0.69",
  "time",

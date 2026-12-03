@@ -87,6 +87,8 @@ pub struct Mount {
     pub target: Option<String>,
     pub source: Option<String>,
     pub read_only: Option<bool>,
+    /// Immutable image ID for a CRI image-backed mount.
+    pub image: Option<String>,
 }
 
 /// Host-side settings of a container to create.
@@ -125,6 +127,8 @@ pub struct HostConfig {
 /// Everything needed to create a container.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ContainerConfig {
+    /// CRI restart attempt, used for both container metadata and log naming.
+    pub attempt: u32,
     /// Present on the pause container when the backend owns pod sandboxes.
     pub sandbox: Option<SandboxConfig>,
     pub image: Option<String>,

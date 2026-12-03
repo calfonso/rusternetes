@@ -254,6 +254,8 @@ message!(Mount {
     selinux_relabel: bool,
     #[prost(enumeration = "MountPropagation", tag = "5")]
     propagation: i32,
+    #[prost(message, optional, tag = "9")]
+    image: Option<ImageSpec>,
 });
 #[derive(Clone, Copy, PartialEq, Eq, Debug, ::prost::Enumeration)]
 pub(super) enum MountPropagation {

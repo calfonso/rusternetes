@@ -184,6 +184,60 @@ impl CriBackend {
             .context("No matching CRI container for this pod")
     }
 
+    pub fn timestamped_logs<'a>(
+        &'a self,
+        name: &'a str,
+        options: LogsOptions,
+    ) -> BackendStream<'a, LogOutput> {
+        self.log_stream(name, options, true)
+    }
+
+    fn log_stream<'a>(
+        &'a self,
+        name: &'a str,
+        options: LogsOptions,
+        timestamps: bool,
+    ) -> BackendStream<'a, LogOutput> {
+        async_stream::try_stream! {
+            let id = self.container_id(name).await?;
+            let status = self.container_status(id).await?;
+            let path = nonempty(status.log_path).context("CRI returned no log path")?;
+            let file = tokio::fs::File::open(&path).await.with_context(|| format!("Open CRI log {path}"))?;
+            let mut lines = BufReader::new(file).split(b'\n');
+            let tail = match options.tail.as_str() {
+                "" | "all" => None,
+                count => Some(count.parse::<usize>().context("Invalid CRI log tail count")?),
+            };
+            let mut trailing = VecDeque::new();
+            let mut pending = [Vec::new(), Vec::new()];
+            loop {
+                let segment = lines.next_segment().await?;
+                let record = match segment {
+                    Some(line) => log_record(&line, &options, timestamps, &mut pending),
+                    None if !pending[0].is_empty() => Some(LogOutput::StdOut { message: std::mem::take(&mut pending[0]) }),
+                    None if !pending[1].is_empty() => Some(LogOutput::StdErr { message: std::mem::take(&mut pending[1]) }),
+                    None => break,
+                };
+                if let Some(record) = record {
+                    if let Some(count) = tail {
+                        if count > 0 {
+                            if trailing.len() == count {
+                                trailing.pop_front();
+                            }
+                            trailing.push_back(record);
+                        }
+                    } else {
+                        yield record;
+                    }
+                }
+            }
+            for record in trailing {
+                yield record;
+            }
+        }
+        .boxed()
+    }
+
     async fn find_sandbox(&self, key: &str) -> Result<Option<p::PodSandbox>> {
         let (id, label_selector) = selector(key);
         Ok(self
@@ -385,7 +439,7 @@ impl CriBackend {
         let config = p::ContainerConfig {
             metadata: Some(p::ContainerMetadata {
                 name: container_name.into(),
-                attempt: 0,
+                attempt: cfg.attempt,
             }),
             image: Some(p::ImageSpec {
                 image: resolved_image.unwrap_or_else(|| image.clone()),
@@ -407,7 +461,7 @@ impl CriBackend {
                 .collect(),
             mounts: mounts(&host)?,
             labels: name_labels(name),
-            log_path: format!("{}.log", path_component(container_name)?),
+            log_path: format!("{}-{}.log", path_component(container_name)?, cfg.attempt),
             linux: Some(p::LinuxContainerConfig {
                 resources: Some(p::LinuxContainerResources {
                     cpu_period: host.cpu_period.unwrap_or_default(),
@@ -896,35 +950,7 @@ impl ContainerBackend for CriBackend {
     }
 
     fn logs<'a>(&'a self, name: &'a str, options: LogsOptions) -> BackendStream<'a, LogOutput> {
-        async_stream::try_stream! {
-            let id = self.container_id(name).await?;
-            let status = self.container_status(id).await?;
-            let path = nonempty(status.log_path).context("CRI returned no log path")?;
-            let file = tokio::fs::File::open(&path).await.with_context(|| format!("Open CRI log {path}"))?;
-            let mut lines = BufReader::new(file).split(b'\n');
-            let tail = match options.tail.as_str() {
-                "" | "all" => None,
-                count => Some(count.parse::<usize>().context("Invalid CRI log tail count")?),
-            };
-            let mut trailing = VecDeque::new();
-            while let Some(line) = lines.next_segment().await? {
-                if let Some(record) = log_record(&line, &options) {
-                    if let Some(count) = tail {
-                        if count > 0 {
-                            if trailing.len() == count {
-                                trailing.pop_front();
-                            }
-                            trailing.push_back(record);
-                        }
-                    } else {
-                        yield record;
-                    }
-                }
-            }
-            for record in trailing {
-                yield record;
-            }
-        }.boxed()
+        self.log_stream(name, options, false)
     }
 
     fn download_from_container<'a>(
@@ -1155,6 +1181,21 @@ fn mounts(host: &HostConfig) -> Result<Vec<p::Mount>> {
         mounts.push(mount);
     }
     for config in host.mounts.iter().flatten() {
+        if let Some(image) = &config.image {
+            let target = config.target.as_deref().unwrap_or_default();
+            ensure!(
+                std::path::Path::new(target).is_absolute() && !image.is_empty(),
+                "Invalid CRI image mount"
+            );
+            mounts.push(p::Mount {
+                container_path: target.into(),
+                readonly: true,
+                image: image_spec(image),
+                ..Default::default()
+            });
+            continue;
+        }
+
         let mut mount = bind_mount(
             config.source.as_deref().unwrap_or_default(),
             config.target.as_deref().unwrap_or_default(),
@@ -1186,22 +1227,41 @@ fn bind_mount(host_path: &str, container_path: &str) -> Result<p::Mount> {
     })
 }
 
-fn log_record(line: &[u8], options: &LogsOptions) -> Option<LogOutput> {
+fn log_record(
+    line: &[u8],
+    options: &LogsOptions,
+    timestamps: bool,
+    pending: &mut [Vec<u8>; 2],
+) -> Option<LogOutput> {
     let mut parts = line.splitn(4, |b| *b == b' ');
-    let _timestamp = parts.next()?;
-    let source = parts.next()?;
-    let flag = parts.next()?;
-    let mut message = parts.next()?.to_vec();
-    match flag.split(|b| *b == b':').next()? {
-        b"F" => message.push(b'\n'),
-        b"P" => {}
+    let timestamp = parts.next()?;
+    let index = match parts.next()? {
+        b"stdout" if options.stdout => 0,
+        b"stderr" if options.stderr => 1,
         _ => return None,
+    };
+    let flag = parts.next()?.split(|b| *b == b':').next()?;
+    let content = parts.next()?;
+    if !matches!(flag, b"F" | b"P") {
+        return None;
     }
-    match source {
-        b"stdout" if options.stdout => Some(LogOutput::StdOut { message }),
-        b"stderr" if options.stderr => Some(LogOutput::StdErr { message }),
-        _ => None,
+
+    let buffer = &mut pending[index];
+    if timestamps && buffer.is_empty() {
+        buffer.extend_from_slice(timestamp);
+        buffer.push(b' ');
     }
+    buffer.extend_from_slice(content);
+    if flag == b"P" {
+        return None;
+    }
+    buffer.push(b'\n');
+    let message = std::mem::take(buffer);
+    Some(if index == 0 {
+        LogOutput::StdOut { message }
+    } else {
+        LogOutput::StdErr { message }
+    })
 }
 
 #[cfg(test)]
@@ -1279,5 +1339,41 @@ mod tests {
 
         assert_eq!(decoded_sandbox.annotations, annotations);
         assert_eq!(decoded_status.annotations, annotations);
+    }
+}
+
+#[cfg(test)]
+mod host_port_tests {
+    use super::*;
+
+    #[test]
+    fn port_mappings_keep_host_addresses_and_protocols_distinct() {
+        let binding = |ip: &str| PortBinding {
+            host_ip: Some(ip.into()),
+            host_port: Some("54323".into()),
+        };
+        let host = HostConfig {
+            port_bindings: Some(HashMap::from([
+                (
+                    "80/tcp".into(),
+                    Some(vec![binding("127.0.0.1"), binding("192.0.2.1")]),
+                ),
+                ("80/udp".into(), Some(vec![binding("192.0.2.1")])),
+            ])),
+            ..Default::default()
+        };
+
+        let ports = port_mappings(&host).unwrap();
+        assert_eq!(ports.len(), 3);
+        for (ip, protocol) in [
+            ("127.0.0.1", p::Protocol::Tcp),
+            ("192.0.2.1", p::Protocol::Tcp),
+            ("192.0.2.1", p::Protocol::Udp),
+        ] {
+            assert!(ports.iter().any(|p| p.host_ip == ip
+                && p.protocol == protocol as i32
+                && p.container_port == 80
+                && p.host_port == 54323));
+        }
     }
 }
