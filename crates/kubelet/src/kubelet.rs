@@ -7,6 +7,7 @@ use rusternetes_common::{
         Pod, PodCondition, PodIP, PodStatus,
     },
     types::Phase,
+    Error,
 };
 use rusternetes_storage::{build_key, build_prefix, Storage, StorageBackend, WatchEvent};
 use std::{
@@ -76,6 +77,12 @@ pub struct Kubelet {
 /// write it back blindly, and emit a MODIFIED watch event — every cycle.
 pub fn pod_status_equal(a: &Pod, b: &Pod) -> bool {
     serde_json::to_value(&a.status).ok() == serde_json::to_value(&b.status).ok()
+}
+
+fn parse_pod_watch_key(key: &str) -> Option<(&str, &str)> {
+    key.strip_prefix("/registry/pods/")
+        .and_then(|path| path.split_once('/'))
+        .filter(|(ns, name)| !ns.is_empty() && !name.is_empty() && !name.contains('/'))
 }
 
 impl Kubelet {
@@ -335,26 +342,10 @@ impl Kubelet {
             tokio::select! {
                 // Watch-triggered: a specific pod changed, signal its per-pod worker
                 Some(key) = watch_rx.recv() => {
-                    // Extract pod name and namespace from key
+                    // Extract pod namespace and name from key
                     // Key format: /registry/pods/{namespace}/{name}
-                    let parts: Vec<&str> = key.split('/').collect();
-                    let pod_name = parts.last().unwrap_or(&"").to_string();
-                    if pod_name.is_empty() { continue; }
-
-                    // Signal the per-pod worker if one exists
-                    let has_worker = {
-                        let workers = self.pod_workers.lock().unwrap();
-                        if let Some(tx) = workers.get(&pod_name) {
-                            let _ = tx.try_send(());
-                            true
-                        } else {
-                            false
-                        }
-                    };
-
-                    // If no worker exists, start one
-                    if !has_worker {
-                        self.ensure_pod_worker(&pod_name).await;
+                    if let Some((namespace, pod_name)) = parse_pod_watch_key(&key) {
+                        self.ensure_pod_worker(namespace, pod_name);
                     }
                 }
                 // Periodic full sync as safety net
@@ -815,53 +806,26 @@ impl Kubelet {
         // Ensure per-pod workers exist for all assigned pods and signal them.
         // K8s ref: pkg/kubelet/pod_workers.go — podWorkerLoop (long-lived)
         for pod in &node_pods {
-            let pod_name = &pod.metadata.name;
             let namespace = pod.metadata.namespace.as_deref().unwrap_or("default");
-
-            // Signal existing worker or create a new one
-            let has_worker = {
-                let mut workers = self.pod_workers.lock().unwrap();
-                match workers.get(pod_name.as_str()) {
-                    // A closed channel means the worker task is gone (panic or
-                    // shutdown). Keeping the dead sender made `has_worker` true
-                    // forever, so the pod was never signalled again and stayed
-                    // Pending without a single log line.
-                    Some(tx) if tx.is_closed() => {
-                        warn!(
-                            "Pod worker for {}/{} is gone, starting a new one",
-                            namespace, pod_name
-                        );
-                        workers.remove(pod_name.as_str());
-                        false
-                    }
-                    Some(tx) => {
-                        if tx.try_send(()).is_err() {
-                            debug!(
-                                "Pod worker for {}/{} is busy, coalescing signal",
-                                namespace, pod_name
-                            );
-                        }
-                        true
-                    }
-                    None => false,
-                }
-            };
-
-            if !has_worker {
-                self.ensure_pod_worker(pod_name).await;
-            }
+            self.ensure_pod_worker(namespace, &pod.metadata.name);
         }
 
         // Clean up workers for pods that are no longer assigned to this node
         {
-            let worker_names: Vec<String> =
+            let worker_keys: Vec<String> =
                 self.pod_workers.lock().unwrap().keys().cloned().collect();
-            let pod_names: HashSet<&str> =
-                node_pods.iter().map(|p| p.metadata.name.as_str()).collect();
-            for name in worker_names {
-                if !pod_names.contains(name.as_str()) {
+            let active_keys: HashSet<String> = node_pods
+                .iter()
+                .map(|p| {
+                    let ns = p.metadata.namespace.as_deref().unwrap_or("default");
+                    format!("{ns}/{}", p.metadata.name)
+                })
+                .collect();
+            let mut workers = self.pod_workers.lock().unwrap();
+            for worker_key in worker_keys {
+                if !active_keys.contains(&worker_key) {
                     // Pod no longer exists — remove worker (it will shut down on next recv)
-                    self.pod_workers.lock().unwrap().remove(&name);
+                    workers.remove(&worker_key);
                 }
             }
         }
@@ -1206,27 +1170,36 @@ impl Kubelet {
     ///
     /// The worker stays alive until the pod is deleted and cleaned up.
     /// This avoids the full sync_loop on every watch event.
-    async fn ensure_pod_worker(self: &Arc<Self>, pod_name: &str) {
-        let (tx, mut rx) = mpsc::channel::<()>(4);
+    fn ensure_pod_worker(self: &Arc<Self>, namespace: &str, pod_name: &str) {
+        let worker_key = format!("{namespace}/{pod_name}");
 
-        // Signal immediately to sync now
-        let _ = tx.try_send(());
-
-        {
+        let (tx, mut rx) = {
             let mut workers = self.pod_workers.lock().unwrap();
-            if workers.contains_key(pod_name) {
-                // Worker already exists — just signal it
-                if let Some(existing_tx) = workers.get(pod_name) {
-                    let _ = existing_tx.try_send(());
+            match workers.get(&worker_key) {
+                // A closed channel means the worker task is gone (panic or
+                // shutdown). Replace the dead sender so the pod is signalled again.
+                Some(tx) if tx.is_closed() => {
+                    warn!("Pod worker for {} is gone, starting a new one", worker_key);
+                    workers.remove(&worker_key);
                 }
-                return;
+                Some(tx) => {
+                    if tx.try_send(()).is_err() {
+                        debug!("Pod worker for {} is busy, coalescing signal", worker_key);
+                    }
+                    return;
+                }
+                None => {}
             }
-            workers.insert(pod_name.to_string(), tx);
-        }
+
+            let (tx, rx) = mpsc::channel::<()>(4);
+            let _ = tx.try_send(());
+            workers.insert(worker_key.clone(), tx.clone());
+            (tx, rx)
+        };
+        drop(tx);
 
         let kubelet = Arc::clone(self);
-        let name = pod_name.to_string();
-        let pod_workers = Arc::clone(&self.pod_workers);
+        let key = build_key("pods", Some(namespace), pod_name);
         let node_name = self.node_name.clone();
 
         tokio::spawn(async move {
@@ -1239,33 +1212,29 @@ impl Kubelet {
                 )
                 .await;
 
-                // If channel closed, pod worker is being removed
+                // If channel closed, this worker's entry was already removed or replaced.
                 if matches!(signaled, Ok(None)) {
-                    debug!("Pod worker for {} shutting down (channel closed)", name);
+                    debug!(
+                        "Pod worker for {} shutting down (channel closed)",
+                        worker_key
+                    );
                     break;
                 }
 
                 // Drain any additional queued signals
                 while rx.try_recv().is_ok() {}
 
-                // Read the latest pod state from storage by scanning for this pod.
-                // We need to find the namespace since it's not stored in the worker key.
-                // Search all namespaces for this pod name assigned to our node.
-                let pod = {
-                    let prefix = build_prefix("pods", None);
-                    match kubelet.storage.list::<Pod>(&prefix).await {
-                        Ok(pods) => pods.into_iter().find(|p| {
-                            p.metadata.name == name
-                                && p.spec
-                                    .as_ref()
-                                    .and_then(|s| s.node_name.as_ref())
-                                    .map(|n| n == &node_name)
-                                    .unwrap_or(false)
-                        }),
-                        Err(e) => {
-                            debug!("Pod worker {}: storage error: {}", name, e);
-                            continue;
-                        }
+                let pod = match kubelet.storage.get::<Pod>(&key).await {
+                    Ok(pod)
+                        if pod.spec.as_ref().and_then(|s| s.node_name.as_ref())
+                            == Some(&node_name) =>
+                    {
+                        Some(pod)
+                    }
+                    Ok(_) | Err(Error::NotFound(_)) => None,
+                    Err(e) => {
+                        debug!("Pod worker {}: storage error: {}", worker_key, e);
+                        continue;
                     }
                 };
 
@@ -1276,8 +1245,6 @@ impl Kubelet {
                         // K8s ref: pkg/kubelet/kuberuntime/kuberuntime_container.go:860
                         //   grace_period can be up to terminationGracePeriodSeconds (default 30s)
                         //   plus preStop hook execution time.
-                        // K8s pod workers don't have a per-sync timeout — they
-                        // K8s pod workers don't have a per-sync timeout.
                         // 120s is generous enough for container startup + probes.
                         let timeout_secs = 120u64;
                         match tokio::time::timeout(
@@ -1294,24 +1261,28 @@ impl Kubelet {
                                 {
                                     let _ = kubelet.update_pod_status_error(&pod, &err_str).await;
                                 }
-                                debug!("Pod worker {}: sync error: {}", name, err_str);
+                                debug!("Pod worker {}: sync error: {}", worker_key, err_str);
                             }
                             Err(_) => {
-                                warn!("Pod worker {}: sync timed out", name);
+                                warn!("Pod worker {}: sync timed out", worker_key);
                             }
                         }
                     }
                     None => {
-                        // Pod no longer exists for this node — stop the worker
-                        debug!("Pod worker {}: pod not found, shutting down", name);
+                        // A recreate signal may have arrived during storage.get().
+                        // Service it here instead of dropping the worker and losing the wakeup.
+                        let mut workers = kubelet.pod_workers.lock().unwrap();
+                        if !rx.is_empty() {
+                            continue;
+                        }
+                        workers.remove(&worker_key);
+                        debug!("Pod worker {}: pod not found, shutting down", worker_key);
                         break;
                     }
                 }
             }
 
-            // Clean up worker entry
-            pod_workers.lock().unwrap().remove(&name);
-            debug!("Pod worker for {} removed", name);
+            debug!("Pod worker for {} removed", worker_key);
         });
     }
 
@@ -4730,5 +4701,164 @@ mod tests {
         // Step 3: Kubelet completes resize, sets to ""
         pod.status.as_mut().unwrap().resize = Some(String::new());
         assert_eq!(pod.status.as_ref().unwrap().resize.as_deref(), Some(""));
+    }
+
+    async fn worker_fixture() -> (
+        tempfile::TempDir,
+        std::sync::Arc<super::Kubelet>,
+        std::sync::Arc<crate::backend::fake::FakeBackend>,
+    ) {
+        use crate::backend::fake::FakeBackend;
+        use crate::eviction::EvictionManager;
+        use crate::runtime::ContainerRuntime;
+        use rusternetes_storage::{MemoryStorage, StorageBackend};
+        use std::collections::{HashMap, HashSet};
+        use std::sync::{Arc, Mutex};
+        use std::time::Duration;
+
+        let volumes = tempfile::tempdir().unwrap();
+        let storage = Arc::new(StorageBackend::Memory(Arc::new(MemoryStorage::new())));
+        let backend = Arc::new(FakeBackend::new("fake"));
+        let runtime = ContainerRuntime::with_backend(
+            backend.clone(),
+            volumes.path().to_str().unwrap().into(),
+            "10.96.0.10".into(),
+            "cluster.local".into(),
+            "rusternetes".into(),
+            "10.96.0.1".into(),
+            false,
+        )
+        .await
+        .unwrap()
+        .with_storage(storage.clone());
+
+        let kubelet = super::Kubelet {
+            node_name: "node-1".into(),
+            storage,
+            runtime: Arc::new(runtime),
+            sync_interval: Duration::from_secs(30),
+            eviction_manager: Mutex::new(EvictionManager::new()),
+            pod_states: Mutex::new(HashMap::new()),
+            pod_sync_locks: Mutex::new(HashSet::new()),
+            recently_deleted: Arc::new(Mutex::new(HashMap::new())),
+            pod_workers: Arc::new(Mutex::new(HashMap::new())),
+        };
+
+        (volumes, Arc::new(kubelet), backend)
+    }
+
+    async fn wait_for_ready(kubelet: &super::Kubelet, key: &str) {
+        use rusternetes_storage::Storage;
+
+        tokio::time::timeout(std::time::Duration::from_millis(1500), async {
+            loop {
+                let pod: Pod = kubelet.storage.get(key).await.unwrap();
+                if pod.status.and_then(|s| s.conditions).is_some_and(|cs| {
+                    cs.iter()
+                        .any(|c| c.condition_type == "Ready" && c.status == "True")
+                }) {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("worker did not publish Ready=True within 1.5s");
+    }
+
+    #[test]
+    fn parse_pod_watch_key_extracts_namespace_and_name() {
+        assert_eq!(
+            super::parse_pod_watch_key("/registry/pods/ns-a/web"),
+            Some(("ns-a", "web"))
+        );
+        assert_eq!(super::parse_pod_watch_key("/registry/pods/"), None);
+        assert_eq!(super::parse_pod_watch_key("/registry/pods/ns-a"), None);
+        assert_eq!(super::parse_pod_watch_key("/registry/pods/ns-a/"), None);
+        assert_eq!(super::parse_pod_watch_key("/registry/pods//web"), None);
+        assert_eq!(
+            super::parse_pod_watch_key("/registry/pods/ns-a/web/extra"),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn pod_workers_isolate_same_name_pods_across_namespaces() {
+        use rusternetes_storage::Storage;
+
+        let (_volumes, kubelet, backend) = worker_fixture().await;
+        backend.add("web_app", "running", 0);
+
+        // A worker that lists /registry/pods/ cannot deserialize this unrelated value.
+        kubelet
+            .storage
+            .create("/registry/pods/other/invalid", &false)
+            .await
+            .unwrap();
+
+        for ns in ["ns-a", "ns-b"] {
+            let mut pod = make_pod("web", ns, None);
+            pod.spec.as_mut().unwrap().node_name = Some("node-1".into());
+            kubelet
+                .storage
+                .create(&format!("/registry/pods/{ns}/web"), &pod)
+                .await
+                .unwrap();
+            kubelet.ensure_pod_worker(ns, "web");
+        }
+
+        for ns in ["ns-a", "ns-b"] {
+            wait_for_ready(&kubelet, &format!("/registry/pods/{ns}/web")).await;
+            assert!(kubelet
+                .pod_workers
+                .lock()
+                .unwrap()
+                .contains_key(&format!("{ns}/web")));
+        }
+
+        let deleted = kubelet.pod_workers.lock().unwrap()["ns-a/web"].clone();
+        kubelet
+            .storage
+            .delete("/registry/pods/ns-a/web")
+            .await
+            .unwrap();
+        kubelet.ensure_pod_worker("ns-a", "web");
+        tokio::time::timeout(std::time::Duration::from_secs(1), deleted.closed())
+            .await
+            .unwrap();
+
+        let workers = kubelet.pod_workers.lock().unwrap();
+        assert!(!workers.contains_key("ns-a/web"));
+        assert!(workers.contains_key("ns-b/web"));
+    }
+
+    #[tokio::test]
+    async fn pod_worker_recovers_from_closed_sender() {
+        use rusternetes_storage::Storage;
+
+        let (_volumes, kubelet, backend) = worker_fixture().await;
+        backend.add("web_app", "running", 0);
+
+        let mut pod = make_pod("web", "ns-a", None);
+        pod.spec.as_mut().unwrap().node_name = Some("node-1".into());
+        kubelet
+            .storage
+            .create("/registry/pods/ns-a/web", &pod)
+            .await
+            .unwrap();
+
+        // Insert a dead sender (receiver already dropped) to simulate a crashed worker.
+        let (dead_tx, dead_rx) = tokio::sync::mpsc::channel::<()>(1);
+        drop(dead_rx);
+        kubelet
+            .pod_workers
+            .lock()
+            .unwrap()
+            .insert("ns-a/web".into(), dead_tx);
+
+        kubelet.ensure_pod_worker("ns-a", "web");
+        wait_for_ready(&kubelet, "/registry/pods/ns-a/web").await;
+
+        assert!(!kubelet.pod_workers.lock().unwrap()["ns-a/web"].is_closed());
     }
 }
