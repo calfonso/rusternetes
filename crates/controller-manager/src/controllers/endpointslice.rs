@@ -236,6 +236,10 @@ impl<S: Storage + 'static> EndpointSliceController<S> {
                         queue.requeue_rate_limited(key.clone()).await;
                     }
                 },
+                Err(rusternetes_common::Error::NotFound(_)) => {
+                    self.cleanup_deleted_service_slices(ns, name).await;
+                    queue.forget(&key).await;
+                }
                 Err(_) => {
                     queue.forget(&key).await;
                 }
@@ -786,6 +790,20 @@ impl<S: Storage + 'static> EndpointSliceController<S> {
             port_groups.insert(port_key, (ports, Vec::new()));
         }
 
+        let service_key = build_key("services", Some(namespace), service_name);
+        match self.storage.get::<Service>(&service_key).await {
+            Ok(current_svc)
+                if current_svc.metadata.uid == service.metadata.uid
+                    && current_svc.metadata.deletion_timestamp.is_none() => {}
+            _ => {
+                debug!(
+                    "Service {}/{} was deleted or replaced during reconcile, skipping endpointslice write",
+                    namespace, service_name
+                );
+                return Ok(());
+            }
+        }
+
         // Create/update EndpointSlices for each port group
         let port_group_count = port_groups.len();
         for (idx, (_key, (ports, endpoints))) in port_groups.into_iter().enumerate() {
@@ -1056,6 +1074,41 @@ impl<S: Storage + 'static> EndpointSliceController<S> {
             }
         }
         Ok(())
+    }
+
+    async fn cleanup_deleted_service_slices(&self, ns: &str, name: &str) {
+        let es_prefix = build_prefix("endpointslices", Some(ns));
+        let existing_slices: Vec<EndpointSlice> =
+            self.storage.list(&es_prefix).await.unwrap_or_default();
+
+        for slice in &existing_slices {
+            let matches_service_label = slice
+                .metadata
+                .labels
+                .as_ref()
+                .and_then(|l| l.get("kubernetes.io/service-name"))
+                .is_some_and(|n| n == name);
+            let owned_by_service = slice
+                .metadata
+                .owner_references
+                .as_ref()
+                .is_some_and(|refs| refs.iter().any(|r| r.kind == "Service"));
+            let managed_by_controller = slice
+                .metadata
+                .labels
+                .as_ref()
+                .and_then(|l| l.get("endpointslice.kubernetes.io/managed-by"))
+                .is_some_and(|m| m == "endpointslice-controller.k8s.io");
+
+            if matches_service_label && (owned_by_service || managed_by_controller) {
+                let slice_key = build_key("endpointslices", Some(ns), &slice.metadata.name);
+                let _ = self.storage.delete(&slice_key).await;
+                debug!(
+                    "Deleted Service-owned EndpointSlice {}/{} after Service {} deletion",
+                    ns, slice.metadata.name, name
+                );
+            }
+        }
     }
 }
 
@@ -1480,6 +1533,61 @@ mod tests {
             conds.serving,
             Some(true),
             "publishNotReadyAddresses=true must force serving=true"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_cleanup_deleted_service_slices_and_race_guard() {
+        let storage = Arc::new(MemoryStorage::new());
+        let controller = EndpointSliceController::new(Arc::clone(&storage));
+
+        let mut svc_meta = ObjectMeta::new("example-empty-selector").with_namespace("default");
+        svc_meta.uid = "svc-uid-1".to_string();
+        let service = Service {
+            type_meta: rusternetes_common::types::TypeMeta {
+                kind: "Service".to_string(),
+                api_version: "v1".to_string(),
+            },
+            metadata: svc_meta,
+            spec: ServiceSpec {
+                ports: vec![ServicePort {
+                    name: Some("example".to_string()),
+                    port: 80,
+                    target_port: None,
+                    protocol: Some("TCP".to_string()),
+                    node_port: None,
+                    app_protocol: None,
+                }],
+                selector: Some(HashMap::from([(
+                    "does-not-match-anything".to_string(),
+                    "true".to_string(),
+                )])),
+                ..Default::default()
+            },
+            status: None,
+        };
+
+        let svc_key = build_key("services", Some("default"), "example-empty-selector");
+        storage.create(&svc_key, &service).await.unwrap();
+        controller.reconcile_service(&service).await.unwrap();
+
+        let es_key = build_key("endpointslices", Some("default"), "example-empty-selector");
+        assert!(storage.get::<EndpointSlice>(&es_key).await.is_ok());
+
+        storage.delete(&svc_key).await.unwrap();
+        controller
+            .cleanup_deleted_service_slices("default", "example-empty-selector")
+            .await;
+
+        assert!(
+            storage.get::<EndpointSlice>(&es_key).await.is_err(),
+            "Service-owned EndpointSlice should be deleted immediately when Service is deleted"
+        );
+
+        controller.reconcile_service(&service).await.unwrap();
+        assert!(
+            storage.get::<EndpointSlice>(&es_key).await.is_err(),
+            "In-flight reconcile must not recreate EndpointSlice for a deleted Service"
         );
     }
 }
