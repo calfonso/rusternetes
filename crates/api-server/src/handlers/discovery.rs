@@ -210,6 +210,18 @@ pub async fn get_api_groups(
                         "freshness": "Current"
                     }),
                 ],
+                "admissionregistration.k8s.io" => vec![
+                    serde_json::json!({
+                        "version": "v1",
+                        "resources": get_aggregated_resources_for_group("admissionregistration.k8s.io", "v1"),
+                        "freshness": "Current"
+                    }),
+                    serde_json::json!({
+                        "version": "v1beta1",
+                        "resources": get_aggregated_resources_for_group("admissionregistration.k8s.io", "v1beta1"),
+                        "freshness": "Current"
+                    }),
+                ],
                 "metrics.k8s.io" => vec![
                     serde_json::json!({
                         "version": "v1",
@@ -472,10 +484,16 @@ pub async fn get_api_groups(
         // admissionregistration.k8s.io API group
         APIGroup {
             name: "admissionregistration.k8s.io".to_string(),
-            versions: vec![GroupVersionForDiscovery {
-                group_version: "admissionregistration.k8s.io/v1".to_string(),
-                version: "v1".to_string(),
-            }],
+            versions: vec![
+                GroupVersionForDiscovery {
+                    group_version: "admissionregistration.k8s.io/v1".to_string(),
+                    version: "v1".to_string(),
+                },
+                GroupVersionForDiscovery {
+                    group_version: "admissionregistration.k8s.io/v1beta1".to_string(),
+                    version: "v1beta1".to_string(),
+                },
+            ],
             preferred_version: GroupVersionForDiscovery {
                 group_version: "admissionregistration.k8s.io/v1".to_string(),
                 version: "v1".to_string(),
@@ -1045,6 +1063,24 @@ fn get_aggregated_resources_for_group(group: &str, version: &str) -> Vec<serde_j
                 vec![],
             ),
         ],
+        "admissionregistration.k8s.io" if version == "v1beta1" => vec![
+            res(
+                "mutatingadmissionpolicies",
+                "mutatingadmissionpolicy",
+                "MutatingAdmissionPolicy",
+                false,
+                all_verbs,
+                vec![],
+            ),
+            res(
+                "mutatingadmissionpolicybindings",
+                "mutatingadmissionpolicybinding",
+                "MutatingAdmissionPolicyBinding",
+                false,
+                all_verbs,
+                vec![],
+            ),
+        ],
         "admissionregistration.k8s.io" => vec![
             res(
                 "validatingwebhookconfigurations",
@@ -1074,6 +1110,22 @@ fn get_aggregated_resources_for_group(group: &str, version: &str) -> Vec<serde_j
                 "validatingadmissionpolicybindings",
                 "validatingadmissionpolicybinding",
                 "ValidatingAdmissionPolicyBinding",
+                false,
+                all_verbs,
+                vec![],
+            ),
+            res(
+                "mutatingadmissionpolicies",
+                "mutatingadmissionpolicy",
+                "MutatingAdmissionPolicy",
+                false,
+                all_verbs,
+                vec![],
+            ),
+            res(
+                "mutatingadmissionpolicybindings",
+                "mutatingadmissionpolicybinding",
+                "MutatingAdmissionPolicyBinding",
                 false,
                 all_verbs,
                 vec![],
@@ -1513,7 +1565,7 @@ pub async fn get_api_group(
                     version: "v1".to_string(),
                 },
             ],
-            "metrics.k8s.io" | "certificates.k8s.io" => vec![
+            "admissionregistration.k8s.io" | "metrics.k8s.io" | "certificates.k8s.io" => vec![
                 GroupVersionForDiscovery {
                     group_version: format!("{}/v1", name),
                     version: "v1".to_string(),
@@ -2946,12 +2998,116 @@ pub async fn get_admissionregistration_v1_resources() -> (StatusCode, Json<APIRe
             categories: None,
             storage_version_hash: None,
         },
+        APIResource {
+            name: "mutatingadmissionpolicies".to_string(),
+            singular_name: "mutatingadmissionpolicy".to_string(),
+            namespaced: false,
+            kind: "MutatingAdmissionPolicy".to_string(),
+            verbs: [
+                "create",
+                "delete",
+                "deletecollection",
+                "get",
+                "list",
+                "patch",
+                "update",
+                "watch",
+            ]
+            .iter()
+            .map(|s| s.to_string())
+            .collect(),
+            short_names: None,
+            categories: None,
+            storage_version_hash: None,
+        },
+        APIResource {
+            name: "mutatingadmissionpolicybindings".to_string(),
+            singular_name: "mutatingadmissionpolicybinding".to_string(),
+            namespaced: false,
+            kind: "MutatingAdmissionPolicyBinding".to_string(),
+            verbs: [
+                "create",
+                "delete",
+                "deletecollection",
+                "get",
+                "list",
+                "patch",
+                "update",
+                "watch",
+            ]
+            .iter()
+            .map(|s| s.to_string())
+            .collect(),
+            short_names: None,
+            categories: None,
+            storage_version_hash: None,
+        },
     ];
 
     let resource_list = APIResourceList {
         kind: "APIResourceList".to_string(),
         api_version: "v1".to_string(),
         group_version: "admissionregistration.k8s.io/v1".to_string(),
+        resources,
+    };
+
+    (StatusCode::OK, Json(resource_list))
+}
+
+/// GET /apis/admissionregistration.k8s.io/v1beta1
+/// Returns the list of resources available in the admissionregistration.k8s.io/v1beta1 API
+pub async fn get_admissionregistration_v1beta1_resources() -> (StatusCode, Json<APIResourceList>) {
+    let resources = vec![
+        APIResource {
+            name: "mutatingadmissionpolicies".to_string(),
+            singular_name: "mutatingadmissionpolicy".to_string(),
+            namespaced: false,
+            kind: "MutatingAdmissionPolicy".to_string(),
+            verbs: [
+                "create",
+                "delete",
+                "deletecollection",
+                "get",
+                "list",
+                "patch",
+                "update",
+                "watch",
+            ]
+            .iter()
+            .map(|s| s.to_string())
+            .collect(),
+            short_names: None,
+            categories: None,
+            storage_version_hash: None,
+        },
+        APIResource {
+            name: "mutatingadmissionpolicybindings".to_string(),
+            singular_name: "mutatingadmissionpolicybinding".to_string(),
+            namespaced: false,
+            kind: "MutatingAdmissionPolicyBinding".to_string(),
+            verbs: [
+                "create",
+                "delete",
+                "deletecollection",
+                "get",
+                "list",
+                "patch",
+                "update",
+                "watch",
+            ]
+            .iter()
+            .map(|s| s.to_string())
+            .collect(),
+            short_names: None,
+            categories: None,
+            storage_version_hash: None,
+        },
+    ];
+
+    let resource_list = APIResourceList {
+        kind: "APIResourceList".to_string(),
+        api_version: "v1".to_string(),
+        group_version: "admissionregistration.k8s.io/v1beta1".to_string(),
         resources,
     };
 

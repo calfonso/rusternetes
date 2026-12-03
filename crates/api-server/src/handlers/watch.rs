@@ -1394,6 +1394,8 @@ fn resource_type_to_kind_and_version(resource_type: &str, api_group: &str) -> (S
         "mutatingwebhookconfigurations" => "MutatingWebhookConfiguration",
         "validatingadmissionpolicies" => "ValidatingAdmissionPolicy",
         "validatingadmissionpolicybindings" => "ValidatingAdmissionPolicyBinding",
+        "mutatingadmissionpolicies" => "MutatingAdmissionPolicy",
+        "mutatingadmissionpolicybindings" => "MutatingAdmissionPolicyBinding",
         "certificatesigningrequests" => "CertificateSigningRequest",
         "storageversionmigrations" => "StorageVersionMigration",
         "clustertrustbundles" => "ClusterTrustBundle",
@@ -1498,6 +1500,8 @@ impl_has_metadata!(
     rusternetes_common::resources::MutatingWebhookConfiguration,
     rusternetes_common::resources::ValidatingAdmissionPolicy,
     rusternetes_common::resources::ValidatingAdmissionPolicyBinding,
+    rusternetes_common::resources::MutatingAdmissionPolicy,
+    rusternetes_common::resources::MutatingAdmissionPolicyBinding,
     rusternetes_common::resources::LimitRange,
     rusternetes_common::resources::ReplicationController,
     rusternetes_common::resources::PriorityClass,
@@ -1960,6 +1964,38 @@ pub async fn watch_validatingadmissionpolicybindings(
         state,
         auth_ctx,
         "validatingadmissionpolicybindings",
+        "admissionregistration.k8s.io",
+        params,
+    )
+    .await
+}
+
+/// Watch mutatingadmissionpolicies (cluster-scoped)
+pub async fn watch_mutatingadmissionpolicies(
+    State(state): State<Arc<ApiServerState>>,
+    Extension(auth_ctx): Extension<AuthContext>,
+    Query(params): Query<WatchParams>,
+) -> Result<Response> {
+    watch_cluster_scoped::<rusternetes_common::resources::MutatingAdmissionPolicy>(
+        state,
+        auth_ctx,
+        "mutatingadmissionpolicies",
+        "admissionregistration.k8s.io",
+        params,
+    )
+    .await
+}
+
+/// Watch mutatingadmissionpolicybindings (cluster-scoped)
+pub async fn watch_mutatingadmissionpolicybindings(
+    State(state): State<Arc<ApiServerState>>,
+    Extension(auth_ctx): Extension<AuthContext>,
+    Query(params): Query<WatchParams>,
+) -> Result<Response> {
+    watch_cluster_scoped::<rusternetes_common::resources::MutatingAdmissionPolicyBinding>(
+        state,
+        auth_ctx,
+        "mutatingadmissionpolicybindings",
         "admissionregistration.k8s.io",
         params,
     )

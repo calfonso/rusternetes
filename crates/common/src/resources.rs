@@ -21,6 +21,7 @@ pub mod ingress;
 pub mod ingressclass;
 pub mod ipaddress;
 pub mod metrics;
+pub mod mutating_admission_policy;
 pub mod namespace;
 pub mod networking;
 pub mod node;
@@ -132,6 +133,10 @@ pub use ingressclass::{IngressClass, IngressClassParametersReference, IngressCla
 pub use ipaddress::{IPAddress, IPAddressSpec, ParentReference};
 pub use metrics::{
     ContainerMetrics, NodeMetrics, NodeMetricsMetadata, PodMetrics, PodMetricsMetadata,
+};
+pub use mutating_admission_policy::{
+    ApplyConfiguration, JSONPatch, MutatingAdmissionPolicy, MutatingAdmissionPolicyBinding,
+    MutatingAdmissionPolicyBindingSpec, MutatingAdmissionPolicySpec, Mutation, PatchType,
 };
 pub use namespace::{Namespace, NamespaceCondition, NamespaceStatus};
 pub use networking::{
