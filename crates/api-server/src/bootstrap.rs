@@ -153,6 +153,8 @@ fn get_api_server_ip() -> Result<String> {
     Err(anyhow::anyhow!("No non-loopback IPv4 address found"))
 }
 
+pub const KUBERNETES_SERVICE_IP: &str = "10.96.0.1";
+
 /// The namespaces every Kubernetes API server keeps in existence: `default`,
 /// `kube-system`, `kube-public` and `kube-node-lease` (upstream: the
 /// `system-namespaces` controller, `pkg/controlplane/controller/systemnamespaces`).
@@ -393,7 +395,7 @@ pub async fn bootstrap_kubernetes_service(
 
 async fn ensure_kubernetes_service(storage: &impl Storage, api_server_port: u16) -> Result<()> {
     const KEY: &str = "/registry/services/default/kubernetes";
-    const CLUSTER_IP: &str = "10.96.0.1";
+    const CLUSTER_IP: &str = KUBERNETES_SERVICE_IP;
 
     match storage.get::<Service>(KEY).await {
         Ok(_) => return Ok(()),

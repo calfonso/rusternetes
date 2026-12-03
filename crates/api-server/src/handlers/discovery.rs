@@ -294,6 +294,8 @@ pub async fn get_api_groups(
         // K8s aggregated discovery returns one group entry with ALL resources nested
         // under their respective versions.
         if let Some(axum::extract::State(ref st)) = state {
+            seen_groups.extend(st.extensions.api_groups().map(|g| g.name));
+            groups.extend(st.extensions.aggregated_groups());
             use rusternetes_storage::Storage;
             let crd_prefix = rusternetes_storage::build_prefix("customresourcedefinitions", None);
             if let Ok(crds) = st.storage.list::<serde_json::Value>(&crd_prefix).await {
@@ -740,11 +742,12 @@ pub async fn get_api_groups(
     // kubectl create/explain fails with "no matches for kind".
     // K8s ref: apiextensions-apiserver registers CRD API groups dynamically.
     if let Some(axum::extract::State(ref st)) = state {
+        groups.extend(st.extensions.api_groups());
         use rusternetes_storage::Storage;
         let crd_prefix = rusternetes_storage::build_prefix("customresourcedefinitions", None);
         if let Ok(crds) = st.storage.list::<serde_json::Value>(&crd_prefix).await {
             let mut seen_groups: std::collections::HashSet<String> =
-                std::collections::HashSet::new();
+                groups.iter().map(|g| g.name.clone()).collect();
             for crd in &crds {
                 let group = crd.pointer("/spec/group").and_then(|v| v.as_str());
                 let versions_arr = crd.pointer("/spec/versions").and_then(|v| v.as_array());
@@ -831,7 +834,7 @@ pub async fn get_api_groups(
 }
 
 /// Helper to get all API group names and their preferred versions
-fn get_api_group_names() -> Vec<(&'static str, &'static str)> {
+pub(crate) fn get_api_group_names() -> Vec<(&'static str, &'static str)> {
     vec![
         ("apps", "v1"),
         ("batch", "v1"),

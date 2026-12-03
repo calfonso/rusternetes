@@ -3,6 +3,7 @@ mod admission_webhook;
 mod bootstrap;
 mod conversion;
 mod dynamic_routes;
+mod extensions;
 #[allow(dead_code)]
 mod flow_control;
 mod gnostic;

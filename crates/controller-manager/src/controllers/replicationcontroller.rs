@@ -10,6 +10,7 @@ use tracing::{debug, error, info, warn};
 
 /// ReplicationControllerController reconciles ReplicationController resources
 pub struct ReplicationControllerController<S: Storage> {
+    admission: super::PodAdmissionPlugins<S>,
     storage: Arc<S>,
     interval: Duration,
 }
@@ -18,8 +19,15 @@ impl<S: Storage + 'static> ReplicationControllerController<S> {
     pub fn new(storage: Arc<S>, interval_secs: u64) -> Self {
         Self {
             storage,
+            admission: Vec::new(),
             interval: Duration::from_secs(interval_secs),
         }
+    }
+
+    pub fn with_admission_plugins(mut self, mut plugins: super::PodAdmissionPlugins<S>) -> Self {
+        plugins.append(&mut self.admission);
+        self.admission = plugins;
+        self
     }
 
     pub async fn run(self: Arc<Self>) -> rusternetes_common::Result<()> {
@@ -619,7 +627,7 @@ impl<S: Storage + 'static> ReplicationControllerController<S> {
             block_owner_deletion: Some(true),
         }]);
 
-        let pod = Pod {
+        let mut pod = Pod {
             type_meta: rusternetes_common::types::TypeMeta {
                 kind: "Pod".to_string(),
                 api_version: "v1".to_string(),
@@ -646,6 +654,8 @@ impl<S: Storage + 'static> ReplicationControllerController<S> {
                 start_time: None,
             }),
         };
+
+        super::admit_pod(&self.admission, &*self.storage, &mut pod).await?;
 
         // Check ResourceQuota before creating pod
         super::check_resource_quota(&*self.storage, namespace)

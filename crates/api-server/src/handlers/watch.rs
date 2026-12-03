@@ -648,6 +648,30 @@ pub async fn watch_cluster_scoped<T>(
 where
     T: Serialize + DeserializeOwned + Send + Sync + 'static + Clone + HasMetadata,
 {
+    watch_cluster_scoped_at::<T>(
+        state,
+        auth_ctx,
+        resource_type,
+        api_group,
+        resource_type,
+        params,
+    )
+    .await
+}
+
+/// Watch a resource served under a different name than its backing collection.
+/// Authorization and bookmark types use the public name, not the storage key.
+pub async fn watch_cluster_scoped_at<T>(
+    state: Arc<ApiServerState>,
+    auth_ctx: AuthContext,
+    resource_type: &str,
+    api_group: &str,
+    storage_type: &str,
+    params: WatchParams,
+) -> Result<Response>
+where
+    T: Serialize + DeserializeOwned + Send + Sync + 'static + Clone + HasMetadata,
+{
     info!(
         "Starting watch for cluster-scoped {} (timeout: {:?}s, bookmarks: {})",
         resource_type,
@@ -675,7 +699,7 @@ where
     }
 
     // Create watch stream via the shared watch cache
-    let prefix = build_prefix(resource_type, None);
+    let prefix = build_prefix(storage_type, None);
     if let Some(response) = state
         .watch_cache
         .retry_after_for_future_revision(params.resource_version.as_deref())
@@ -1344,6 +1368,13 @@ pub(crate) async fn bookmark_kind_and_version(
     resource_type: &str,
     api_group: &str,
 ) -> (String, String) {
+    if let Some(kind) = state
+        .extensions
+        .resource_kind(api_group, None, resource_type)
+    {
+        return kind;
+    }
+
     if !api_group.is_empty() {
         if let Some(plural) =
             resource_type.strip_prefix(&format!("{}_", api_group.replace('.', "_")))

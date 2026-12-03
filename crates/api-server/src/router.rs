@@ -961,6 +961,7 @@ pub fn build_router(state: Arc<ApiServerState>, console_dir: Option<&Path>) -> R
             get(handlers::openapi::get_openapi_spec_path),
         )
         .route("/swagger.json", get(handlers::openapi::get_swagger_spec))
+        .merge(state.extensions.discovery_routes())
         .layer(axum_middleware::map_response(
             |mut response: Response| async move {
                 response.headers_mut().insert(
@@ -2816,6 +2817,7 @@ pub fn build_router(state: Arc<ApiServerState>, console_dir: Option<&Path>) -> R
                 .patch(handlers::status::update_cluster_status),
         )
         // CRD fallback — must be inside protected_routes so auth middleware applies
+        .merge(state.extensions.routes.clone())
         .fallback(custom_resource_fallback);
 
     // Conditionally apply authentication middleware

@@ -1,10 +1,11 @@
 use anyhow::{Context, Result};
 use rusternetes_common::resources::volume::{
     HostPathType, HostPathVolumeSource, PersistentVolumePhase, PersistentVolumeReclaimPolicy,
+    VolumeBindingMode,
 };
 use rusternetes_common::resources::{
-    PersistentVolume, PersistentVolumeClaim, PersistentVolumeStatus, StorageClass, VolumeSnapshot,
-    VolumeSnapshotContent,
+    PersistentVolume, PersistentVolumeClaim, PersistentVolumeStatus, Pod, StorageClass,
+    VolumeSnapshot, VolumeSnapshotContent,
 };
 use rusternetes_common::types::{ObjectMeta, TypeMeta};
 use rusternetes_storage::{build_key, extract_key, Storage, WorkQueue};
@@ -16,11 +17,27 @@ use tracing::{debug, error, info, warn};
 
 pub struct DynamicProvisionerController<S: Storage> {
     storage: Arc<S>,
+    extra_local_provisioners: Vec<String>,
 }
 
 impl<S: Storage + 'static> DynamicProvisionerController<S> {
     pub fn new(storage: Arc<S>) -> Self {
-        Self { storage }
+        Self {
+            storage,
+            extra_local_provisioners: Vec::new(),
+        }
+    }
+
+    /// Aliases for persistent local PVs, keyed by PVC UID and honoring WaitForFirstConsumer.
+    pub fn with_extra_local_provisioners(mut self, names: Vec<String>) -> Self {
+        self.extra_local_provisioners = names;
+        self
+    }
+
+    fn is_extra_local(&self, provisioner: &str) -> bool {
+        self.extra_local_provisioners
+            .iter()
+            .any(|p| p == provisioner)
     }
 
     pub async fn run(self: Arc<Self>) -> Result<()> {
@@ -198,8 +215,43 @@ impl<S: Storage + 'static> DynamicProvisionerController<S> {
             return Ok(());
         }
 
+        if self.is_extra_local(&storage_class.provisioner)
+            && storage_class.volume_binding_mode == Some(VolumeBindingMode::WaitForFirstConsumer)
+        {
+            let pods: Vec<Pod> = self
+                .storage
+                .list(&rusternetes_storage::build_prefix("pods", Some(namespace)))
+                .await?;
+            let has_consumer = pods.iter().any(|pod| {
+                pod.metadata.deletion_timestamp.is_none()
+                    && pod.spec.as_ref().is_some_and(|spec| {
+                        spec.volumes.as_ref().is_some_and(|volumes| {
+                            volumes.iter().any(|volume| {
+                                volume
+                                    .persistent_volume_claim
+                                    .as_ref()
+                                    .is_some_and(|claim| claim.claim_name == *pvc_name)
+                            })
+                        })
+                    })
+            });
+
+            // The scheduler does not coordinate PVC binding. Waiting for a Pod,
+            // rather than a scheduled node, avoids a scheduling deadlock.
+            if !has_consumer {
+                return Ok(());
+            }
+        }
+
         // Check if a PV already exists for this PVC (in case we're retrying)
-        let pv_name = format!("pvc-{}-{}", namespace, pvc_name);
+        let pv_name =
+            if self.is_extra_local(&storage_class.provisioner) && !pvc.metadata.uid.is_empty() {
+                let uid = uuid::Uuid::parse_str(&pvc.metadata.uid)
+                    .context("local PVC UID must be a valid UUID")?;
+                format!("pvc-{uid}")
+            } else {
+                format!("pvc-{}-{}", namespace, pvc_name)
+            };
         let pv_key = build_key("persistentvolumes", None, &pv_name);
 
         if let Ok(_existing_pv) = self.storage.get::<PersistentVolume>(&pv_key).await {
@@ -233,7 +285,7 @@ impl<S: Storage + 'static> DynamicProvisionerController<S> {
         matches!(
             provisioner,
             "rusternetes.io/hostpath" | "kubernetes.io/hostpath" | "hostpath"
-        )
+        ) || self.is_extra_local(provisioner)
     }
 
     async fn create_pv_for_pvc(
@@ -262,7 +314,11 @@ impl<S: Storage + 'static> DynamicProvisionerController<S> {
             .as_ref()
             .and_then(|p| p.get("path"))
             .map(|s| s.as_str())
-            .unwrap_or("/tmp/rusternetes/dynamic-pvs");
+            .unwrap_or(if self.is_extra_local(&storage_class.provisioner) {
+                "/var/lib/rusternetes/dynamic-pvs"
+            } else {
+                "/tmp/rusternetes/dynamic-pvs"
+            });
 
         let volume_path = format!("{}/{}", base_path, pv_name);
 
@@ -293,10 +349,7 @@ impl<S: Storage + 'static> DynamicProvisionerController<S> {
         );
 
         // Validate provisioner type
-        if !matches!(
-            storage_class.provisioner.as_str(),
-            "rusternetes.io/hostpath" | "kubernetes.io/hostpath" | "hostpath"
-        ) {
+        if !self.is_provisioner_supported(&storage_class.provisioner) {
             return Err(anyhow::anyhow!(
                 "Unsupported provisioner: {}",
                 storage_class.provisioner
@@ -317,6 +370,9 @@ impl<S: Storage + 'static> DynamicProvisionerController<S> {
         let mut labels = HashMap::new();
         labels.insert("pvc-name".to_string(), pvc.metadata.name.clone());
         labels.insert("pvc-namespace".to_string(), namespace.to_string());
+        if !pvc.metadata.uid.is_empty() {
+            labels.insert("pvc-uid".to_string(), pvc.metadata.uid.clone());
+        }
         labels.insert("provisioner".to_string(), storage_class.provisioner.clone());
         labels.insert(
             "storage-class".to_string(),
@@ -474,6 +530,90 @@ mod tests {
         assert!(controller.is_provisioner_supported("kubernetes.io/hostpath"));
         assert!(controller.is_provisioner_supported("hostpath"));
         assert!(!controller.is_provisioner_supported("kubernetes.io/aws-ebs"));
+        assert!(!controller.is_provisioner_supported("demo.example.io"));
+        let controller = controller.with_extra_local_provisioners(vec!["demo.example.io".into()]);
+        assert!(controller.is_provisioner_supported("demo.example.io"));
+    }
+
+    #[tokio::test]
+    async fn extra_local_provisioner_waits_for_consumer_and_binds_persistent_path() {
+        use crate::controllers::pv_binder::PVBinderController;
+        use rusternetes_common::resources::Pod;
+
+        let storage = Arc::new(MemoryStorage::new());
+        let controller = DynamicProvisionerController::new(storage.clone())
+            .with_extra_local_provisioners(vec!["demo.example.io/local".into()]);
+        let binder = PVBinderController::new(storage.clone());
+        let class: StorageClass = serde_json::from_value(serde_json::json!({
+            "apiVersion": "storage.k8s.io/v1",
+            "kind": "StorageClass",
+            "metadata": {"name": "demo-local"},
+            "provisioner": "demo.example.io/local",
+            "parameters": {"path": "/var/lib/rusternetes/volumes"},
+            "volumeBindingMode": "WaitForFirstConsumer"
+        }))
+        .unwrap();
+        let pvc: PersistentVolumeClaim = serde_json::from_value(serde_json::json!({
+            "apiVersion": "v1",
+            "kind": "PersistentVolumeClaim",
+            "metadata": {"name": "data", "namespace": "demo", "uid": "11111111-1111-4111-8111-111111111111"},
+            "spec": {
+                "accessModes": ["ReadWriteOnce"],
+                "resources": {"requests": {"storage": "1Gi"}},
+                "storageClassName": "demo-local"
+            }
+        }))
+        .unwrap();
+        let pod: Pod = serde_json::from_value(serde_json::json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": {"name": "app", "namespace": "demo"},
+            "spec": {
+                "containers": [{"name": "app", "image": "app"}],
+                "volumes": [{"name": "data", "persistentVolumeClaim": {"claimName": "data"}}]
+            }
+        }))
+        .unwrap();
+        storage
+            .create("/registry/storageclasses/demo-local", &class)
+            .await
+            .unwrap();
+        storage
+            .create("/registry/persistentvolumeclaims/demo/data", &pvc)
+            .await
+            .unwrap();
+
+        controller.provision_volume(&pvc).await.unwrap();
+        assert!(storage
+            .get::<PersistentVolume>(
+                "/registry/persistentvolumes/pvc-11111111-1111-4111-8111-111111111111"
+            )
+            .await
+            .is_err());
+
+        storage
+            .create("/registry/pods/demo/app", &pod)
+            .await
+            .unwrap();
+        controller.provision_volume(&pvc).await.unwrap();
+        binder.reconcile_all().await.unwrap();
+
+        let pv: PersistentVolume = storage
+            .get("/registry/persistentvolumes/pvc-11111111-1111-4111-8111-111111111111")
+            .await
+            .unwrap();
+        let bound: PersistentVolumeClaim = storage
+            .get("/registry/persistentvolumeclaims/demo/data")
+            .await
+            .unwrap();
+        assert_eq!(
+            pv.spec.host_path.unwrap().path,
+            "/var/lib/rusternetes/volumes/pvc-11111111-1111-4111-8111-111111111111"
+        );
+        assert_eq!(
+            bound.spec.volume_name.as_deref(),
+            Some("pvc-11111111-1111-4111-8111-111111111111")
+        );
     }
 
     #[tokio::test]

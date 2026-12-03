@@ -19,6 +19,7 @@ use tracing::{debug, error, info, warn};
 pub struct NamespaceController<S: Storage> {
     storage: Arc<S>,
     root_ca: Option<String>,
+    extra_namespaced_resources: Vec<String>,
 }
 
 pub(super) async fn namespace_is_terminating<S: Storage>(
@@ -55,7 +56,14 @@ impl<S: Storage + 'static> NamespaceController<S> {
             .into_iter()
             .filter_map(|path| std::fs::read_to_string(path).ok())
             .find(|pem| !pem.trim().is_empty()),
+            extra_namespaced_resources: Vec::new(),
         }
+    }
+
+    /// Additional `/registry/<resource>/<namespace>/` collections to finalize.
+    pub fn with_extra_namespaced_resources(mut self, resources: Vec<String>) -> Self {
+        self.extra_namespaced_resources = resources;
+        self
     }
 
     /// Work-queue-based run loop. Watch events enqueue resource keys;
@@ -473,8 +481,11 @@ impl<S: Storage + 'static> NamespaceController<S> {
         }
 
         // Phase 2: Delete remaining resources (configmaps, secrets, etc.)
-        for resource_type in &resource_types {
-            if *resource_type == "pods" {
+        for resource_type in resource_types
+            .into_iter()
+            .chain(self.extra_namespaced_resources.iter().map(String::as_str))
+        {
+            if resource_type == "pods" {
                 continue; // Already processed
             }
             match self.delete_all_resources(name, resource_type).await {
@@ -805,7 +816,10 @@ impl<S: Storage + 'static> NamespaceController<S> {
         ];
         let mut total = 0;
 
-        for resource_type in resource_types {
+        for resource_type in resource_types
+            .into_iter()
+            .chain(self.extra_namespaced_resources.iter().map(String::as_str))
+        {
             let prefix = build_prefix(resource_type, Some(namespace));
             let resources: Vec<serde_json::Value> = self.storage.list(&prefix).await?;
             total += resources.len();
@@ -973,6 +987,46 @@ mod tests {
             "ContentFailure should be False when no finalizers"
         );
         assert_eq!(content_failure.reason.as_deref(), Some("ContentDeleted"));
+    }
+
+    #[tokio::test]
+    async fn finalization_includes_registered_collections() {
+        let storage = Arc::new(MemoryStorage::new());
+        let controller = NamespaceController::new(storage.clone())
+            .with_extra_namespaced_resources(vec!["widgets".into()]);
+        let mut ns = Namespace::new("demo");
+        ns.metadata.deletion_timestamp = Some(Utc::now());
+        ns.metadata.finalizers = Some(vec!["kubernetes".into()]);
+        storage
+            .create("/registry/namespaces/demo", &ns)
+            .await
+            .unwrap();
+        let key = "/registry/widgets/demo/one";
+        let widget =
+            serde_json::json!({"metadata":{"name":"one","finalizers":["example.io/cleanup"]}});
+        storage.create(key, &widget).await.unwrap();
+
+        controller.finalize_namespace(&ns).await.unwrap();
+        let pending: serde_json::Value = storage.get(key).await.unwrap();
+        assert!(pending["metadata"]["deletionTimestamp"].is_string());
+        assert_eq!(
+            controller.count_remaining_resources("demo").await.unwrap(),
+            1
+        );
+        assert!(storage
+            .get::<Namespace>("/registry/namespaces/demo")
+            .await
+            .is_ok());
+
+        storage
+            .update(key, &serde_json::json!({"metadata":{"name":"one"}}))
+            .await
+            .unwrap();
+        controller.finalize_namespace(&ns).await.unwrap();
+        assert!(matches!(
+            storage.get::<serde_json::Value>(key).await,
+            Err(rusternetes_common::Error::NotFound(_))
+        ));
     }
 
     #[tokio::test]

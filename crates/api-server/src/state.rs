@@ -37,6 +37,7 @@ pub struct ExecOutput {
 
 /// Shared state for the API server
 pub struct ApiServerState {
+    pub extensions: crate::extensions::ApiExtensions,
     pub local_pod_runtime: Option<Arc<dyn LocalPodRuntime>>,
     pub storage: Arc<StorageBackend>,
     pub token_manager: Arc<TokenManager>,
@@ -65,6 +66,7 @@ impl ApiServerState {
         let watch_cache = Arc::new(WatchCache::new(storage.clone()));
 
         Self {
+            extensions: Default::default(),
             local_pod_runtime: None,
             storage,
             token_manager,
@@ -85,6 +87,21 @@ impl ApiServerState {
     pub fn with_tls_credentials_required(mut self, required: bool) -> Self {
         self.require_tls_credentials = required;
         self
+    }
+
+    #[allow(dead_code)] // Used by lib.rs in the embedded binary, not the standalone api-server binary.
+    pub fn with_extensions(mut self, extensions: crate::extensions::ApiExtensions) -> Self {
+        self.extensions = extensions;
+        self
+    }
+
+    pub async fn admit_pod(&self, pod: &mut Pod) -> rusternetes_common::Result<()> {
+        rusternetes_common::admission::admit_pod(
+            &self.extensions.admission_plugins,
+            &*self.storage,
+            pod,
+        )
+        .await
     }
 
     #[allow(dead_code)] // Used by lib.rs in the embedded binary, not the standalone api-server binary.

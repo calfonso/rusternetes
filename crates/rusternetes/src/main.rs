@@ -458,6 +458,11 @@ async fn run() -> Result<()> {
     let cm_storage = storage.clone();
     let cm_config = rusternetes_controller_manager::ControllerManagerConfig {
         sync_interval: args.sync_interval,
+        admission_plugins: vec![Arc::new(
+            rusternetes_api_server::admission::ServiceAccountTokenAdmission,
+        )],
+        extra_local_provisioners: Vec::new(),
+        extra_namespaced_resources: Vec::new(),
     };
     if on("controller-manager") {
         tokio::spawn(async move {
@@ -478,11 +483,10 @@ async fn run() -> Result<()> {
         network: args.network,
         sync_interval: args.kubelet_sync_interval,
         metrics_port: 10250,
-        kubernetes_service_host: args
-            .kubernetes_service_host
-            .clone()
-            .or_else(|| std::env::var("KUBERNETES_SERVICE_HOST_OVERRIDE").ok())
-            .unwrap_or_else(|| "127.0.0.1".to_string()),
+        kubernetes_service_host: resolve_kubernetes_service_host(
+            args.kubernetes_service_host,
+            std::env::var("KUBERNETES_SERVICE_HOST_OVERRIDE").ok(),
+        ),
         pod_prefer_cluster_dns: args.pod_prefer_cluster_dns,
     };
     let kubelet_handle = if on("kubelet") {
@@ -605,6 +609,15 @@ fn resolve_and_validate_worker_cri(args: &mut Args) -> Result<bool> {
 
 fn should_run_manifest_applier(components: &[String], disable_manifests: bool) -> bool {
     components.iter().any(|c| c == "api-server") && !disable_manifests
+}
+
+fn resolve_kubernetes_service_host(
+    cli_override: Option<String>,
+    env_override: Option<String>,
+) -> String {
+    cli_override
+        .or(env_override)
+        .unwrap_or_else(|| rusternetes_api_server::bootstrap::KUBERNETES_SERVICE_IP.to_string())
 }
 
 #[cfg(test)]
@@ -765,5 +778,18 @@ mod tests {
             &control_plane.components,
             control_plane.disable_manifests
         ));
+    }
+
+    #[test]
+    fn kubernetes_service_host_defaults_to_cluster_ip_unless_overridden() {
+        assert_eq!(resolve_kubernetes_service_host(None, None), "10.96.0.1");
+        assert_eq!(
+            resolve_kubernetes_service_host(None, Some("10.0.0.5".into())),
+            "10.0.0.5"
+        );
+        assert_eq!(
+            resolve_kubernetes_service_host(Some("api.internal".into()), Some("10.0.0.5".into())),
+            "api.internal"
+        );
     }
 }
