@@ -94,7 +94,7 @@ pub async fn run(storage: Arc<StorageBackend>, config: ApiServerConfig) -> anyho
 
     let metrics = Arc::new(MetricsRegistry::new().with_api_server_metrics()?);
 
-    let ca_cert_pem = if config.tls {
+    let tls_config = if config.tls {
         info!("TLS enabled - loading/generating certificates");
         let tls_config = if let (Some(ref cert_file), Some(ref key_file)) =
             (&config.tls_cert_file, &config.tls_key_file)
@@ -110,10 +110,15 @@ pub async fn run(storage: Arc<StorageBackend>, config: ApiServerConfig) -> anyho
         } else {
             anyhow::bail!("TLS enabled but no certificate provided");
         };
-        tls_config.cert_pem.clone()
+        Some(tls_config)
     } else {
         None
     };
+
+    let ca_cert_pem = bootstrap::root_ca_pem(
+        config.client_ca_file.as_deref(),
+        tls_config.as_ref().and_then(|tls| tls.cert_pem.clone()),
+    )?;
 
     // Bootstrap kubernetes Service
     let api_port = config
@@ -126,6 +131,12 @@ pub async fn run(storage: Arc<StorageBackend>, config: ApiServerConfig) -> anyho
     if let Err(e) = bootstrap::bootstrap_system_namespaces(storage.clone()).await {
         warn!(
             "Failed to bootstrap the system namespaces: {}. Continuing anyway.",
+            e
+        );
+    }
+    if let Err(e) = bootstrap::bootstrap_root_ca(storage.clone(), ca_cert_pem.as_deref()).await {
+        warn!(
+            "Failed to bootstrap kube-root-ca.crt ConfigMaps: {}. Continuing anyway.",
             e
         );
     }
@@ -238,20 +249,7 @@ pub async fn run(storage: Arc<StorageBackend>, config: ApiServerConfig) -> anyho
 
     let app = router::build_router(state, config.console_dir.as_deref());
 
-    if config.tls {
-        let tls_config = if let (Some(cert_file), Some(key_file)) =
-            (config.tls_cert_file, config.tls_key_file)
-        {
-            TlsConfig::from_pem_files(&cert_file, &key_file)?
-        } else {
-            let sans: Vec<String> = config
-                .tls_san
-                .split(',')
-                .map(|s| s.trim().to_string())
-                .collect();
-            TlsConfig::generate_self_signed("rusternetes-api", sans)?
-        };
-
+    if let Some(tls_config) = tls_config {
         let server_config = if let Some(ref client_ca) = config.client_ca_file {
             info!(
                 "Client certificate authentication enabled (CA: {})",

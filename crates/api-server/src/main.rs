@@ -173,7 +173,7 @@ async fn main() -> Result<()> {
     let metrics = Arc::new(MetricsRegistry::new().with_api_server_metrics()?);
 
     // Load or generate TLS config (if TLS is enabled)
-    let ca_cert_pem = if args.tls {
+    let tls_config = if args.tls {
         info!("TLS enabled - loading/generating certificates");
 
         let tls_config = if let (Some(cert_file), Some(key_file)) =
@@ -197,10 +197,15 @@ async fn main() -> Result<()> {
             anyhow::bail!("TLS enabled but no certificate provided. Use --tls-cert-file and --tls-key-file, or --tls-self-signed");
         };
 
-        tls_config.cert_pem.clone()
+        Some(tls_config)
     } else {
         None
     };
+
+    let ca_cert_pem = bootstrap::root_ca_pem(
+        args.client_ca_file.as_deref(),
+        tls_config.as_ref().and_then(|tls| tls.cert_pem.clone()),
+    )?;
 
     // Bootstrap kubernetes Service Endpoints with dynamic IP discovery
     let api_port = args
@@ -213,6 +218,12 @@ async fn main() -> Result<()> {
     if let Err(e) = bootstrap::bootstrap_system_namespaces(storage.clone()).await {
         warn!(
             "Failed to bootstrap the system namespaces: {}. Continuing anyway.",
+            e
+        );
+    }
+    if let Err(e) = bootstrap::bootstrap_root_ca(storage.clone(), ca_cert_pem.as_deref()).await {
+        warn!(
+            "Failed to bootstrap kube-root-ca.crt ConfigMaps: {}. Continuing anyway.",
             e
         );
     }
@@ -336,22 +347,8 @@ async fn main() -> Result<()> {
     let app = router::build_router(state, console_path.as_deref());
 
     // Start server (with or without TLS)
-    if args.tls {
+    if let Some(tls_config) = tls_config {
         info!("TLS enabled - starting HTTPS server");
-
-        // Reload TLS config for server
-        let tls_config =
-            if let (Some(cert_file), Some(key_file)) = (args.tls_cert_file, args.tls_key_file) {
-                TlsConfig::from_pem_files(&cert_file, &key_file)?
-            } else {
-                // Must be self-signed
-                let sans: Vec<String> = args
-                    .tls_san
-                    .split(',')
-                    .map(|s| s.trim().to_string())
-                    .collect();
-                TlsConfig::generate_self_signed("rusternetes-api", sans)?
-            };
 
         let rustls_config = RustlsConfig::from_config(tls_config.into_server_config()?);
 

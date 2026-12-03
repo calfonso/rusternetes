@@ -1,8 +1,10 @@
 use anyhow::Result;
 use chrono::Utc;
 use futures::StreamExt;
-use rusternetes_common::resources::{Namespace, NamespaceCondition, NamespaceStatus, Pod};
-use rusternetes_common::types::Phase;
+use rusternetes_common::resources::{
+    ConfigMap, Namespace, NamespaceCondition, NamespaceStatus, Pod,
+};
+use rusternetes_common::types::{ObjectMeta, Phase, TypeMeta};
 use rusternetes_storage::{build_key, build_prefix, extract_key, Storage, WorkQueue};
 use std::sync::Arc;
 use std::time::Duration;
@@ -16,11 +18,30 @@ use tracing::{debug, error, info, warn};
 /// 4. Allows the namespace to be deleted
 pub struct NamespaceController<S: Storage> {
     storage: Arc<S>,
+    root_ca: Option<String>,
+}
+
+fn is_terminating(namespace: &Namespace) -> bool {
+    namespace.metadata.deletion_timestamp.is_some()
+        || namespace
+            .status
+            .as_ref()
+            .is_some_and(|status| status.phase == Some(Phase::Terminating))
 }
 
 impl<S: Storage + 'static> NamespaceController<S> {
     pub fn new(storage: Arc<S>) -> Self {
-        Self { storage }
+        Self {
+            storage,
+            root_ca: [
+                "/etc/rusternetes/pki/ca.crt",
+                "/etc/kubernetes/pki/ca.crt",
+                "/root/.rusternetes/certs/ca.crt",
+            ]
+            .into_iter()
+            .filter_map(|path| std::fs::read_to_string(path).ok())
+            .find(|pem| !pem.trim().is_empty()),
+        }
     }
 
     /// Work-queue-based run loop. Watch events enqueue resource keys;
@@ -28,6 +49,20 @@ impl<S: Storage + 'static> NamespaceController<S> {
     /// and exponential backoff on failures.
     pub async fn run(self: Arc<Self>) -> Result<()> {
         let queue = WorkQueue::new();
+
+        if self.root_ca.is_some() {
+            let publisher = Arc::clone(&self);
+            tokio::spawn(async move {
+                let mut interval = tokio::time::interval(Duration::from_secs(1));
+                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                loop {
+                    interval.tick().await;
+                    if let Err(e) = publisher.publish_root_cas().await {
+                        warn!("Failed to reconcile root CA ConfigMaps: {e}");
+                    }
+                }
+            });
+        }
 
         // Spawn worker
         let worker_queue = queue.clone();
@@ -157,50 +192,71 @@ impl<S: Storage + 'static> NamespaceController<S> {
             return self.finalize_namespace(namespace).await;
         }
 
-        // Ensure kube-root-ca.crt ConfigMap exists with correct CA data.
-        // K8s rootcacertpublisher checks if the data matches and updates if not.
-        // See: pkg/controller/certificates/rootcacertpublisher/publisher.go:syncNamespace()
-        let cm_key = build_key("configmaps", Some(name), "kube-root-ca.crt");
-        let ca_cert = std::fs::read_to_string("/etc/kubernetes/pki/ca.crt")
-            .or_else(|_| std::fs::read_to_string("/root/.rusternetes/certs/ca.crt"))
-            .unwrap_or_else(|_| "".to_string());
-        if !ca_cert.is_empty() {
-            let expected_data = serde_json::json!({ "ca.crt": ca_cert });
-            match self.storage.get::<serde_json::Value>(&cm_key).await {
-                Ok(existing) => {
-                    // Check if data matches — update if not (handles manual modification)
-                    let current_data = existing.get("data");
-                    if current_data != Some(&expected_data) {
-                        let mut cm = existing.clone();
-                        if let Some(obj) = cm.as_object_mut() {
-                            obj.insert("data".to_string(), expected_data);
-                        }
-                        let _ = self.storage.update(&cm_key, &cm).await;
-                        debug!(
-                            "Updated kube-root-ca.crt in namespace {} (data mismatch)",
-                            name
-                        );
-                    }
-                }
-                Err(_) => {
-                    // ConfigMap doesn't exist — create it
-                    let cm = serde_json::json!({
-                        "apiVersion": "v1",
-                        "kind": "ConfigMap",
-                        "metadata": {
-                            "name": "kube-root-ca.crt",
-                            "namespace": name
-                        },
-                        "data": expected_data
-                    });
-                    if self.storage.create(&cm_key, &cm).await.is_ok() {
-                        info!("Created kube-root-ca.crt ConfigMap in namespace {}", name);
-                    }
-                }
+        debug!("Namespace {} is active", name);
+        Ok(())
+    }
+
+    async fn publish_root_cas(&self) -> Result<()> {
+        let Some(ca) = &self.root_ca else {
+            return Ok(());
+        };
+
+        for namespace in self
+            .storage
+            .list::<Namespace>("/registry/namespaces/")
+            .await?
+        {
+            if is_terminating(&namespace) {
+                continue;
+            }
+
+            let name = &namespace.metadata.name;
+            if let Err(e) = self.publish_root_ca(name, ca).await {
+                warn!("Failed to publish root CA in namespace {name}: {e}");
             }
         }
 
-        debug!("Namespace {} is active", name);
+        Ok(())
+    }
+
+    async fn publish_root_ca(&self, namespace: &str, cert: &str) -> rusternetes_common::Result<()> {
+        let key = build_key("configmaps", Some(namespace), "kube-root-ca.crt");
+        match self.storage.get::<ConfigMap>(&key).await {
+            Ok(mut cm) => {
+                if cm.metadata.deletion_timestamp.is_none()
+                    && cm
+                        .data
+                        .as_ref()
+                        .and_then(|data| data.get("ca.crt"))
+                        .map(String::as_str)
+                        != Some(cert)
+                {
+                    cm.data
+                        .get_or_insert_with(Default::default)
+                        .insert("ca.crt".into(), cert.into());
+                    self.storage.update(&key, &cm).await?;
+                }
+            }
+            Err(rusternetes_common::Error::NotFound(_)) => {
+                let mut metadata = ObjectMeta::new("kube-root-ca.crt").with_namespace(namespace);
+                metadata.ensure_uid();
+                metadata.ensure_creation_timestamp();
+
+                let cm = ConfigMap {
+                    type_meta: TypeMeta {
+                        kind: "ConfigMap".into(),
+                        api_version: "v1".into(),
+                    },
+                    metadata,
+                    data: Some([("ca.crt".into(), cert.into())].into()),
+                    binary_data: None,
+                    immutable: None,
+                };
+                self.storage.create(&key, &cm).await?;
+            }
+            Err(e) => return Err(e),
+        }
+
         Ok(())
     }
 
@@ -806,6 +862,48 @@ impl<S: Storage + 'static> NamespaceController<S> {
 mod tests {
     use super::*;
     use rusternetes_storage::memory::MemoryStorage;
+
+    #[tokio::test]
+    async fn publisher_restores_malformed_and_deleted_maps_in_active_namespaces() {
+        let storage = Arc::new(MemoryStorage::new());
+        let mut controller = NamespaceController::new(storage.clone());
+        controller.root_ca = Some("configured CA".into());
+        let active = Namespace::new("active");
+        let mut terminating = Namespace::new("terminating");
+        terminating.status.as_mut().unwrap().phase = Some(Phase::Terminating);
+        storage
+            .create("/registry/namespaces/active", &active)
+            .await
+            .unwrap();
+        storage
+            .create("/registry/namespaces/terminating", &terminating)
+            .await
+            .unwrap();
+
+        controller.publish_root_cas().await.unwrap();
+
+        let key = "/registry/configmaps/active/kube-root-ca.crt";
+        let mut cm = storage.get::<ConfigMap>(key).await.unwrap();
+        assert_eq!(cm.data.as_ref().unwrap()["ca.crt"], "configured CA");
+
+        cm.data.as_mut().unwrap().insert("ca.crt".into(), "".into());
+        storage.update(key, &cm).await.unwrap();
+        controller.publish_root_cas().await.unwrap();
+        assert_eq!(
+            storage.get::<ConfigMap>(key).await.unwrap().data.unwrap()["ca.crt"],
+            "configured CA"
+        );
+
+        storage.delete(key).await.unwrap();
+        controller.publish_root_cas().await.unwrap();
+        let recreated = storage.get::<ConfigMap>(key).await.unwrap();
+        assert_ne!(cm.metadata.uid, recreated.metadata.uid);
+        assert_eq!(recreated.data.unwrap()["ca.crt"], "configured CA");
+        assert!(storage
+            .get::<ConfigMap>("/registry/configmaps/terminating/kube-root-ca.crt")
+            .await
+            .is_err());
+    }
 
     #[test]
     fn test_namespace_resource_types() {

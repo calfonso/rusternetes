@@ -1,13 +1,97 @@
 use anyhow::{Context, Result};
 use rusternetes_common::resources::{
     service::{ServicePort, ServiceSpec},
-    EndpointSlice, Endpoints, IntOrString, Service, ServiceType,
+    ConfigMap, EndpointSlice, Endpoints, IntOrString, Service, ServiceType,
 };
 use rusternetes_common::Error;
 use rusternetes_storage::Storage;
 use rusternetes_storage::StorageBackend;
 use std::sync::Arc;
 use tracing::{info, warn};
+
+/// Select the root CA PEM to publish into `kube-root-ca.crt` ConfigMaps.
+///
+/// Prefers an explicitly configured `--client-ca-file` (failing if it cannot be
+/// read or is empty), then the API server's serving certificate PEM, and
+/// finally well-known default CA paths on disk.
+pub(crate) fn root_ca_pem(
+    client_ca_file: Option<&str>,
+    tls_cert_pem: Option<String>,
+) -> Result<Option<String>> {
+    if let Some(path) = client_ca_file {
+        let pem = std::fs::read_to_string(path)
+            .with_context(|| format!("failed to read configured client CA {path}"))?;
+        anyhow::ensure!(
+            !pem.trim().is_empty(),
+            "configured client CA {path} is empty"
+        );
+        return Ok(Some(pem));
+    }
+
+    if let Some(pem) = tls_cert_pem.filter(|pem| !pem.trim().is_empty()) {
+        return Ok(Some(pem));
+    }
+
+    Ok([
+        "/etc/rusternetes/pki/ca.crt",
+        "/etc/kubernetes/pki/ca.crt",
+        "/root/.rusternetes/certs/ca.crt",
+    ]
+    .into_iter()
+    .find_map(|path| {
+        std::fs::read_to_string(path)
+            .ok()
+            .filter(|pem| !pem.trim().is_empty())
+    }))
+}
+
+pub(crate) async fn publish_root_ca(
+    storage: &impl Storage,
+    namespace: &str,
+    pem: Option<&str>,
+) -> rusternetes_common::Result<()> {
+    let key = rusternetes_storage::build_key("configmaps", Some(namespace), "kube-root-ca.crt");
+    let data = Some(std::collections::HashMap::from([(
+        "ca.crt".into(),
+        pem.unwrap_or_default().into(),
+    )]));
+
+    match storage.get::<ConfigMap>(&key).await {
+        Ok(mut cm) => {
+            // Do not replace a previously published trust bundle with an empty one.
+            if pem.is_some() && cm.data != data {
+                cm.data = data;
+                storage.update(&key, &cm).await?;
+            }
+        }
+        Err(Error::NotFound(_)) => {
+            use rusternetes_common::types::{ObjectMeta, TypeMeta};
+
+            let mut metadata = ObjectMeta::new("kube-root-ca.crt").with_namespace(namespace);
+            metadata.ensure_uid();
+            metadata.ensure_creation_timestamp();
+
+            let cm = ConfigMap {
+                type_meta: TypeMeta {
+                    kind: "ConfigMap".into(),
+                    api_version: "v1".into(),
+                },
+                metadata,
+                data,
+                binary_data: None,
+                immutable: None,
+            };
+
+            match storage.create(&key, &cm).await {
+                Ok(_) | Err(Error::AlreadyExists(_)) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Err(e) => return Err(e),
+    }
+
+    Ok(())
+}
 
 /// Get the API server's IP address from the network interface
 /// This discovers the container's IP on the Docker/Podman network
@@ -70,6 +154,17 @@ pub async fn bootstrap_system_namespaces(storage: Arc<StorageBackend>) -> Result
             Err(e) => return Err(e).with_context(|| format!("create namespace {name}")),
         }
     }
+    Ok(())
+}
+
+/// Publish `kube-root-ca.crt` into each of [`SYSTEM_NAMESPACES`].
+pub async fn bootstrap_root_ca(storage: Arc<StorageBackend>, root_ca: Option<&str>) -> Result<()> {
+    for name in SYSTEM_NAMESPACES {
+        publish_root_ca(storage.as_ref(), name, root_ca)
+            .await
+            .with_context(|| format!("publish kube-root-ca.crt in namespace {name}"))?;
+    }
+
     Ok(())
 }
 
@@ -415,5 +510,76 @@ mod tests {
         }
 
         assert_eq!(allocator.allocate().as_deref(), Some("10.96.0.2"));
+    }
+
+    #[tokio::test]
+    async fn root_ca_publisher_uses_and_preserves_the_supplied_bundle() {
+        let storage = StorageBackend::new_memory();
+        let key = "/registry/configmaps/default/kube-root-ca.crt";
+
+        publish_root_ca(&storage, "default", Some("ca one"))
+            .await
+            .unwrap();
+        let before: ConfigMap = storage.get(key).await.unwrap();
+
+        publish_root_ca(&storage, "default", Some("ca two"))
+            .await
+            .unwrap();
+        publish_root_ca(&storage, "default", None).await.unwrap();
+        let after: ConfigMap = storage.get(key).await.unwrap();
+
+        assert_eq!(after.data.unwrap()["ca.crt"], "ca two");
+        assert_eq!(before.metadata.uid, after.metadata.uid);
+    }
+
+    #[test]
+    fn configured_client_ca_takes_precedence_over_serving_certificate() {
+        let path = std::env::temp_dir().join(format!("rusternetes-ca-{}", uuid::Uuid::new_v4()));
+        std::fs::write(&path, "client CA bundle").unwrap();
+
+        let selected = root_ca_pem(path.to_str(), Some("serving certificate".into()));
+        std::fs::remove_file(&path).unwrap();
+
+        assert_eq!(selected.unwrap().as_deref(), Some("client CA bundle"));
+        assert!(root_ca_pem(path.to_str(), Some("serving certificate".into())).is_err());
+        assert_eq!(
+            root_ca_pem(None, Some("serving certificate".into()))
+                .unwrap()
+                .as_deref(),
+            Some("serving certificate")
+        );
+    }
+
+    #[tokio::test]
+    async fn bootstrap_root_ca_publishes_configured_client_ca_to_system_namespaces() {
+        let path =
+            std::env::temp_dir().join(format!("rusternetes-client-ca-{}", uuid::Uuid::new_v4()));
+        let expected_ca =
+            "-----BEGIN CERTIFICATE-----\nconfigured-client-ca\n-----END CERTIFICATE-----\n";
+        std::fs::write(&path, expected_ca).unwrap();
+
+        let selected_ca = root_ca_pem(path.to_str(), Some("serving certificate".into())).unwrap();
+        std::fs::remove_file(&path).unwrap();
+
+        let storage = Arc::new(StorageBackend::new_memory());
+        bootstrap_system_namespaces(storage.clone()).await.unwrap();
+        bootstrap_root_ca(storage.clone(), selected_ca.as_deref())
+            .await
+            .unwrap();
+
+        for name in SYSTEM_NAMESPACES {
+            let cm: ConfigMap = storage
+                .get(&format!("/registry/configmaps/{name}/kube-root-ca.crt"))
+                .await
+                .unwrap_or_else(|_| panic!("kube-root-ca.crt missing in {name}"));
+            assert_eq!(
+                cm.data
+                    .as_ref()
+                    .and_then(|d| d.get("ca.crt"))
+                    .map(String::as_str),
+                Some(expected_ca)
+            );
+            assert!(!cm.metadata.uid.is_empty());
+        }
     }
 }

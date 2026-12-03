@@ -1,5 +1,6 @@
 #![allow(dead_code)]
 
+use crate::watch_cache::WatchCache;
 use crate::{middleware::AuthContext, state::ApiServerState};
 use axum::{
     body::Body,
@@ -172,6 +173,13 @@ where
 
     // Create watch stream via the shared watch cache (one etcd watch per prefix)
     let prefix = build_prefix(resource_type, Some(&namespace));
+    if let Some(response) = state
+        .watch_cache
+        .retry_after_for_future_revision(params.resource_version.as_deref())
+        .await?
+    {
+        return Ok(response);
+    }
 
     // Extract parameters
     let allow_bookmarks = params.allow_watch_bookmarks.unwrap_or(false);
@@ -227,7 +235,11 @@ where
                     "Failed to create watch from revision {}: {}, falling back to cache",
                     since_rev, e
                 );
-                let (history, rx) = state.watch_cache.subscribe_from(&prefix, since_rev).await;
+                let Some((history, rx)) =
+                    state.watch_cache.subscribe_from(&prefix, since_rev).await
+                else {
+                    return Ok(WatchCache::retry_response(since_rev));
+                };
                 crate::watch_cache::broadcast_to_stream_with_history(history, rx)
             }
         }
@@ -664,6 +676,13 @@ where
 
     // Create watch stream via the shared watch cache
     let prefix = build_prefix(resource_type, None);
+    if let Some(response) = state
+        .watch_cache
+        .retry_after_for_future_revision(params.resource_version.as_deref())
+        .await?
+    {
+        return Ok(response);
+    }
 
     // Extract parameters
     let allow_bookmarks = params.allow_watch_bookmarks.unwrap_or(false);
@@ -715,7 +734,11 @@ where
                     "Failed to create watch from revision {}: {}, falling back to cache",
                     since_rev, e
                 );
-                let (history, rx) = state.watch_cache.subscribe_from(&prefix, since_rev).await;
+                let Some((history, rx)) =
+                    state.watch_cache.subscribe_from(&prefix, since_rev).await
+                else {
+                    return Ok(WatchCache::retry_response(since_rev));
+                };
                 crate::watch_cache::broadcast_to_stream_with_history(history, rx)
             }
         }
@@ -2423,19 +2446,33 @@ pub async fn watch_cluster_scoped_json(
     }
 
     let prefix = build_prefix(resource_type, None);
+    if let Some(response) = state
+        .watch_cache
+        .retry_after_for_future_revision(params.resource_version.as_deref())
+        .await?
+    {
+        return Ok(response);
+    }
 
-    // Use history-aware subscription when a specific resourceVersion is requested.
-    // This replays MODIFIED events from the watch cache history, which is critical
-    // for CRD Established condition delivery — the Go informer ignores duplicate
-    // ADDED events but processes MODIFIED events from history replay.
+    // Replay from storage first. A fresh cache can serve the replay if storage
+    // cannot start it, but must not silently skip unavailable history.
     let requested_rv = params.resource_version.clone();
     let (watch_stream, existing_resources) = if let Some(ref rv_str) = requested_rv {
         if let Ok(rv) = rv_str.parse::<i64>() {
             if rv > 1 {
                 // Specific RV: replay history from that revision
-                let (history, rx) = state.watch_cache.subscribe_from(&prefix, rv).await;
-                let stream = crate::watch_cache::broadcast_to_stream_with_history(history, rx);
-                // Don't send initial ADDED events — history replay delivers MODIFIED events
+                let stream = match state.storage.watch_from_revision(&prefix, rv + 1).await {
+                    Ok(stream) => stream,
+                    Err(_) => {
+                        let Some((history, rx)) =
+                            state.watch_cache.subscribe_from(&prefix, rv).await
+                        else {
+                            return Ok(WatchCache::retry_response(rv));
+                        };
+                        crate::watch_cache::broadcast_to_stream_with_history(history, rx)
+                    }
+                };
+                // A resumed watch should not resend the initial list.
                 (stream, Vec::new())
             } else {
                 let rx = state.watch_cache.subscribe(&prefix).await;
@@ -2636,6 +2673,13 @@ pub async fn watch_namespaced_json(
     }
 
     let prefix = build_prefix(resource_type, Some(&namespace));
+    if let Some(response) = state
+        .watch_cache
+        .retry_after_for_future_revision(params.resource_version.as_deref())
+        .await?
+    {
+        return Ok(response);
+    }
     let watch_rx = state.watch_cache.subscribe(&prefix).await;
     let watch_stream = crate::watch_cache::broadcast_to_stream(watch_rx);
     let existing_resources: Vec<serde_json::Value> = state.storage.list(&prefix).await?;
@@ -2955,5 +2999,95 @@ mod tests {
             &m,
             &Some("metadata.namespace!=default".to_string())
         ));
+    }
+
+    #[tokio::test]
+    async fn watch_handlers_return_429_with_retry_after_for_future_resource_version() {
+        use rusternetes_common::{
+            auth::{TokenManager, UserInfo},
+            authz::AlwaysAllowAuthorizer,
+            observability::MetricsRegistry,
+            resources::{ConfigMap, Namespace},
+        };
+        use rusternetes_storage::StorageBackend;
+
+        let storage = Arc::new(StorageBackend::new_memory());
+        let future_rv = (storage.current_revision().await.unwrap() + 1000).to_string();
+        let state = Arc::new(ApiServerState::new(
+            storage,
+            Arc::new(TokenManager::new(b"test-secret")),
+            Arc::new(AlwaysAllowAuthorizer),
+            Arc::new(MetricsRegistry::new()),
+            true,
+        ));
+        let auth_ctx = || AuthContext {
+            user: UserInfo {
+                username: "system:admin".to_string(),
+                uid: "admin".to_string(),
+                groups: vec!["system:masters".to_string()],
+                extra: std::collections::HashMap::new(),
+            },
+        };
+        let params = || WatchParams {
+            resource_version: Some(future_rv.clone()),
+            timeout_seconds: None,
+            label_selector: None,
+            field_selector: None,
+            watch: Some(true),
+            allow_watch_bookmarks: None,
+            send_initial_events: None,
+        };
+
+        let responses = [
+            watch_namespaced::<ConfigMap>(
+                state.clone(),
+                auth_ctx(),
+                "default".to_string(),
+                "configmaps",
+                "",
+                params(),
+            )
+            .await
+            .unwrap(),
+            watch_cluster_scoped::<Namespace>(
+                state.clone(),
+                auth_ctx(),
+                "namespaces",
+                "",
+                params(),
+            )
+            .await
+            .unwrap(),
+            watch_cluster_scoped_json(
+                state.clone(),
+                auth_ctx(),
+                "deviceclasses",
+                "resource.k8s.io",
+                params(),
+            )
+            .await
+            .unwrap(),
+            watch_namespaced_json(
+                state.clone(),
+                auth_ctx(),
+                "default".to_string(),
+                "resourceclaims",
+                "resource.k8s.io",
+                params(),
+            )
+            .await
+            .unwrap(),
+        ];
+
+        for response in responses {
+            assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+            assert_eq!(
+                response
+                    .headers()
+                    .get(header::RETRY_AFTER)
+                    .and_then(|v| v.to_str().ok()),
+                Some("1")
+            );
+        }
     }
 }
