@@ -29,6 +29,10 @@ pub struct KubeletConfig {
     pub metrics_port: u16,
     pub kubernetes_service_host: String,
     pub pod_prefer_cluster_dns: bool,
+    pub api_server_url: Option<String>,
+    pub ca_cert_file: Option<String>,
+    pub client_cert_file: Option<String>,
+    pub client_key_file: Option<String>,
 }
 
 impl Default for KubeletConfig {
@@ -44,6 +48,10 @@ impl Default for KubeletConfig {
             metrics_port: 10250,
             kubernetes_service_host: "127.0.0.1".to_string(),
             pod_prefer_cluster_dns: false,
+            api_server_url: None,
+            ca_cert_file: None,
+            client_cert_file: None,
+            client_key_file: None,
         }
     }
 }
@@ -115,8 +123,19 @@ pub async fn run_with_backend(
         metrics_addr
     );
 
+    let token_requester = if let Some(ref api_url) = config.api_server_url {
+        Some(runtime::TokenRequester::new(
+            api_url.clone(),
+            config.ca_cert_file.as_deref(),
+            config.client_cert_file.as_deref(),
+            config.client_key_file.as_deref(),
+        )?)
+    } else {
+        None
+    };
+
     let k = Arc::new(
-        kubelet::Kubelet::new(
+        kubelet::Kubelet::new_with_token_requester(
             config.node_name,
             storage,
             backend,
@@ -127,6 +146,7 @@ pub async fn run_with_backend(
             config.network,
             config.kubernetes_service_host,
             config.pod_prefer_cluster_dns,
+            token_requester,
         )
         .await?,
     );

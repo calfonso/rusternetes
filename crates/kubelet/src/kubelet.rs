@@ -188,7 +188,37 @@ impl Kubelet {
         kubernetes_service_host: String,
         pod_prefer_cluster_dns: bool,
     ) -> Result<Self> {
-        let runtime = ContainerRuntime::with_backend(
+        Self::new_with_token_requester(
+            node_name,
+            storage,
+            backend,
+            sync_interval_secs,
+            volume_dir,
+            cluster_dns,
+            cluster_domain,
+            network,
+            kubernetes_service_host,
+            pod_prefer_cluster_dns,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn new_with_token_requester(
+        node_name: String,
+        storage: Arc<StorageBackend>,
+        backend: Arc<dyn ContainerBackend>,
+        sync_interval_secs: u64,
+        volume_dir: String,
+        cluster_dns: String,
+        cluster_domain: String,
+        network: String,
+        kubernetes_service_host: String,
+        pod_prefer_cluster_dns: bool,
+        token_requester: Option<crate::runtime::TokenRequester>,
+    ) -> Result<Self> {
+        let runtime = ContainerRuntime::with_backend_and_token_requester(
             backend,
             volume_dir,
             cluster_dns,
@@ -196,6 +226,7 @@ impl Kubelet {
             network,
             kubernetes_service_host,
             pod_prefer_cluster_dns,
+            token_requester,
         )
         .await?
         .with_storage(storage.clone());

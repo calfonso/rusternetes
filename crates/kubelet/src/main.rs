@@ -85,6 +85,22 @@ struct Args {
     /// Deprecated: ClusterFirst pods always use cluster DNS first.
     #[arg(long, default_value = "false")]
     pod_prefer_cluster_dns: bool,
+
+    /// API server URL for minting ServiceAccount tokens via TokenRequest
+    #[arg(long)]
+    api_server_url: Option<String>,
+
+    /// Cluster CA certificate file for verifying the API server
+    #[arg(long)]
+    ca_cert_file: Option<String>,
+
+    /// Client certificate file for mTLS authentication with the API server
+    #[arg(long)]
+    client_cert_file: Option<String>,
+
+    /// Client private key file for mTLS authentication with the API server
+    #[arg(long)]
+    client_key_file: Option<String>,
 }
 
 fn main() -> Result<()> {
@@ -265,9 +281,20 @@ async fn run() -> Result<()> {
         axum::serve(listener, app).await.unwrap();
     });
 
+    let token_requester = if let Some(ref api_url) = args.api_server_url {
+        Some(rusternetes_kubelet::runtime::TokenRequester::new(
+            api_url.clone(),
+            args.ca_cert_file.as_deref(),
+            args.client_cert_file.as_deref(),
+            args.client_key_file.as_deref(),
+        )?)
+    } else {
+        None
+    };
+
     // Create and run kubelet
     let kubelet = Arc::new(
-        Kubelet::new(
+        Kubelet::new_with_token_requester(
             runtime_config.node_name.clone(),
             storage,
             backend,
@@ -278,6 +305,7 @@ async fn run() -> Result<()> {
             args.network,
             runtime_config.kubernetes_service_host.clone(),
             args.pod_prefer_cluster_dns,
+            token_requester,
         )
         .await?,
     );

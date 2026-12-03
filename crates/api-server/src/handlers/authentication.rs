@@ -223,6 +223,19 @@ pub async fn create_token_request(
                     }
                 }
             }
+            if let Some(ref mut k8s) = claims.kubernetes {
+                k8s.pod = Some(rusternetes_common::auth::KubeRef {
+                    name: bound_ref.name.clone().unwrap_or_default(),
+                    uid: bound_ref.uid.clone().unwrap_or_default(),
+                });
+                k8s.node = claims
+                    .node_name
+                    .as_ref()
+                    .map(|nn| rusternetes_common::auth::KubeRef {
+                        name: nn.clone(),
+                        uid: claims.node_uid.clone().unwrap_or_default(),
+                    });
+            }
         }
     }
 
