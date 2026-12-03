@@ -14,6 +14,8 @@ use rusternetes_storage::{StorageBackend, StorageConfig};
 use std::sync::Arc;
 use tracing::{error, info, Level};
 
+mod dns;
+
 #[derive(Parser, Debug)]
 #[command(name = "rusternetes")]
 #[command(about = "Rusternetes — all-in-one Kubernetes in a single binary")]
@@ -50,6 +52,14 @@ struct Args {
     /// Cluster DNS IP
     #[arg(long, default_value = "10.96.0.10")]
     cluster_dns: String,
+
+    /// IPv4 address and port for DNS (UDP and TCP). 0.0.0.0 selects the node's primary IPv4.
+    #[arg(long, default_value = "0.0.0.0:10053")]
+    dns_listen_addr: std::net::SocketAddrV4,
+
+    /// Disable embedded DNS when using an external cluster DNS provider.
+    #[arg(long)]
+    disable_dns: bool,
 
     /// Container network name
     #[arg(long, default_value = "rusternetes-network")]
@@ -218,6 +228,17 @@ async fn run() -> Result<()> {
         }
     }
 
+    // --- Embedded cluster DNS ---
+    if on("api-server") && !args.disable_dns {
+        dns::start(
+            storage.clone(),
+            args.dns_listen_addr,
+            args.cluster_dns.parse()?,
+            args.node_name.clone(),
+        )
+        .await?;
+    }
+
     // --- The embedded store, served to other nodes as etcd v3 ---
     if let Some(addr) = args.serve_etcd.clone() {
         #[cfg(feature = "redb")]
@@ -303,7 +324,7 @@ async fn run() -> Result<()> {
         node_name: args.node_name.clone(),
         volume_dir: args.volume_dir,
         cluster_dns: args.cluster_dns,
-        cluster_domain: "cluster.local".to_string(),
+        cluster_domain: dns::DOMAIN.to_string(),
         network: args.network,
         sync_interval: args.kubelet_sync_interval,
         metrics_port: 10250,
