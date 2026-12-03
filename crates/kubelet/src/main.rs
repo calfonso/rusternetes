@@ -14,12 +14,12 @@ mod runtime;
 
 use anyhow::Result;
 use axum::{
-    extract::{Path, Query},
+    extract::{Path, Query, State},
     http::StatusCode,
     routing::{get, post},
     Json, Router,
 };
-use backend::{ContainerBackend, CreateExecOptions, DockerBackend, LogOutput, StartExecResults};
+use backend::{ContainerBackend, CreateExecOptions, LogOutput, RuntimeOptions, StartExecResults};
 use clap::Parser;
 use config::{KubeletConfiguration, RuntimeConfig};
 use futures::StreamExt;
@@ -35,6 +35,9 @@ use tracing::{info, warn, Level};
 #[command(about = "Rusternetes Kubelet - Node agent that manages containers", long_about = None)]
 #[command(version)]
 struct Args {
+    #[command(flatten)]
+    runtime: RuntimeOptions,
+
     /// Node name
     #[arg(long)]
     node_name: String,
@@ -246,14 +249,21 @@ async fn run() -> Result<()> {
         metrics_addr
     );
 
+    let backend = args.runtime.connect(&args.network).await?;
+    let exec_backend = backend.clone();
     tokio::spawn(async move {
-        let app = Router::new()
+        let mut app = Router::new()
             .route("/metrics", get(|| async move { metrics_clone.gather() }))
             .route(
                 "/configz",
                 get(|| async move { Json(kubelet_config_clone.as_ref().clone()) }),
-            )
-            .route("/exec/:container_id", post(handle_exec));
+            );
+        // The legacy exec route has no auth. CRI exec in the all-in-one
+        // binary instead uses the API server's authenticated pod route.
+        if !exec_backend.manages_pod_network() {
+            app = app.route("/exec/:container_id", post(handle_exec));
+        }
+        let app = app.with_state(exec_backend);
 
         let listener = tokio::net::TcpListener::bind(&metrics_addr).await.unwrap();
         axum::serve(listener, app).await.unwrap();
@@ -264,6 +274,7 @@ async fn run() -> Result<()> {
         Kubelet::new(
             runtime_config.node_name.clone(),
             storage,
+            backend,
             runtime_config.sync_frequency,
             runtime_config.volume_dir.to_string_lossy().to_string(),
             cluster_dns,
@@ -284,6 +295,7 @@ async fn run() -> Result<()> {
 /// The API server proxies exec requests to the kubelet, which creates and
 /// starts an exec on the target container through the container backend.
 async fn handle_exec(
+    State(backend): State<Arc<dyn ContainerBackend>>,
     Path(container_id): Path<String>,
     Query(params): Query<HashMap<String, String>>,
     body: axum::body::Bytes,
@@ -295,24 +307,22 @@ async fn handle_exec(
     let stdin_data = if body.is_empty() { None } else { Some(body) };
     let tty = params.get("tty").map(|v| v == "true").unwrap_or(false);
 
-    let docker = DockerBackend::connect_with_local_defaults()
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-
     let exec_config = CreateExecOptions {
         cmd: Some(command.clone()),
         attach_stdout: Some(true),
         attach_stderr: Some(true),
         attach_stdin: Some(stdin_data.is_some()),
         tty: Some(tty),
+        ..Default::default()
     };
 
-    let exec_id = docker
+    let exec_id = backend
         .create_exec(&container_id, exec_config)
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
     // Always use attached mode to collect output
-    let output = docker
+    let output = backend
         .start_exec(&exec_id)
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
@@ -334,7 +344,7 @@ async fn handle_exec(
                 Ok(Some(Err(_))) | Ok(None) => break, // stream ended or error
                 Err(_) => {
                     // Timeout — check if exec is still running
-                    match docker.inspect_exec(&exec_id).await {
+                    match backend.inspect_exec(&exec_id).await {
                         Ok(info) => {
                             if !info.running.unwrap_or(false) {
                                 break; // exec finished, stream just didn't close

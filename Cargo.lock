@@ -4298,8 +4298,10 @@ name = "rusternetes"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "base64 0.23.1",
  "clap",
+ "futures",
  "reqwest 0.12.28",
  "rusternetes-api-server",
  "rusternetes-common",
@@ -4325,6 +4327,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-stream",
+ "async-trait",
  "axum",
  "axum-server",
  "base64 0.23.1",
@@ -4507,6 +4510,7 @@ name = "rusternetes-kubelet"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-stream",
  "async-trait",
  "axum",
  "bollard",
@@ -4523,6 +4527,7 @@ dependencies = [
  "oci-spec",
  "prost 0.13.5",
  "prost-types",
+ "regex",
  "reqwest 0.12.28",
  "rusternetes-common",
  "rusternetes-storage",

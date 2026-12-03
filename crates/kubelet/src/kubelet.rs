@@ -1,3 +1,4 @@
+use crate::backend::ContainerBackend;
 use crate::eviction::{get_node_stats, get_pod_stats, EvictionManager, EvictionSignal};
 use crate::runtime::ContainerRuntime;
 use anyhow::Result;
@@ -95,6 +96,7 @@ impl Kubelet {
     pub async fn new(
         node_name: String,
         storage: Arc<StorageBackend>,
+        backend: Arc<dyn ContainerBackend>,
         sync_interval_secs: u64,
         volume_dir: String,
         cluster_dns: String,
@@ -103,7 +105,8 @@ impl Kubelet {
         kubernetes_service_host: String,
         pod_prefer_cluster_dns: bool,
     ) -> Result<Self> {
-        let runtime = ContainerRuntime::new(
+        let runtime = ContainerRuntime::with_backend(
+            backend,
             volume_dir,
             cluster_dns,
             cluster_domain,
@@ -438,7 +441,11 @@ impl Kubelet {
                 boot_id: format!("rusternetes-{}", self.node_name),
                 kernel_version: "6.1.0-rusternetes".to_string(),
                 os_image: "Rusternetes OS".to_string(),
-                container_runtime_version: "containerd://1.7.0".to_string(),
+                container_runtime_version: self
+                    .runtime
+                    .cri_identity()
+                    .unwrap_or("containerd://1.7.0")
+                    .to_string(),
                 kubelet_version: "v1.35.0-rusternetes".to_string(),
                 kube_proxy_version: "v1.35.0-rusternetes".to_string(),
                 operating_system: "linux".to_string(),
@@ -483,7 +490,7 @@ impl Kubelet {
     /// Detect the node's internal IP address.
     /// In Docker, resolves the container hostname to get the network IP.
     /// Falls back to 127.0.0.1 if detection fails.
-    fn detect_internal_ip() -> String {
+    pub(crate) fn detect_internal_ip() -> String {
         // Try to resolve our own hostname to get the Docker network IP
         if let Ok(hostname) = std::env::var("HOSTNAME") {
             if let Ok(addrs) = std::net::ToSocketAddrs::to_socket_addrs(&(hostname.as_str(), 0u16))
@@ -586,6 +593,11 @@ impl Kubelet {
                     architecture: "amd64".to_string(),
                     swap: None,
                 });
+            }
+            if let (Some(info), Some(identity)) =
+                (&mut status.node_info, self.runtime.cri_identity())
+            {
+                info.container_runtime_version = identity.to_owned();
             }
         }
 

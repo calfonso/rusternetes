@@ -5,11 +5,39 @@ use crate::watch_cache::WatchCache;
 use rusternetes_common::auth::{BootstrapTokenManager, TokenManager};
 use rusternetes_common::authz::Authorizer;
 use rusternetes_common::observability::MetricsRegistry;
+use rusternetes_common::resources::Pod;
 use rusternetes_storage::StorageBackend;
 use std::sync::Arc;
 
+/// Optional runtime access for pods on an embedded server's local node.
+/// The implementation must verify pod identity before using a runtime ID.
+#[async_trait::async_trait]
+pub trait LocalPodRuntime: Send + Sync {
+    async fn exec(
+        &self,
+        pod: &Pod,
+        container: &str,
+        command: Vec<String>,
+    ) -> anyhow::Result<ExecOutput>;
+    async fn logs(
+        &self,
+        pod: &Pod,
+        container: &str,
+        tail_lines: Option<i32>,
+        limit_bytes: Option<i64>,
+    ) -> anyhow::Result<Vec<u8>>;
+}
+
+#[derive(Default)]
+pub struct ExecOutput {
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    pub exit_code: i64,
+}
+
 /// Shared state for the API server
 pub struct ApiServerState {
+    pub local_pod_runtime: Option<Arc<dyn LocalPodRuntime>>,
     pub storage: Arc<StorageBackend>,
     pub token_manager: Arc<TokenManager>,
     pub bootstrap_token_manager: Arc<BootstrapTokenManager>,
@@ -37,6 +65,7 @@ impl ApiServerState {
         let watch_cache = Arc::new(WatchCache::new(storage.clone()));
 
         Self {
+            local_pod_runtime: None,
             storage,
             token_manager,
             bootstrap_token_manager: Arc::new(BootstrapTokenManager::new()),
@@ -55,6 +84,12 @@ impl ApiServerState {
 
     pub fn with_tls_credentials_required(mut self, required: bool) -> Self {
         self.require_tls_credentials = required;
+        self
+    }
+
+    #[allow(dead_code)] // Used by lib.rs in the embedded binary, not the standalone api-server binary.
+    pub fn with_local_pod_runtime(mut self, runtime: Option<Arc<dyn LocalPodRuntime>>) -> Self {
+        self.local_pod_runtime = runtime;
         self
     }
 

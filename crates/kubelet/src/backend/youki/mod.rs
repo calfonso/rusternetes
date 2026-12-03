@@ -597,6 +597,7 @@ fn sample_stats(cgroup: &Path) -> ContainerStats {
         memory_usage: read_u64(&cgroup.join("memory.current")),
         memory_cache: read_stat_key(&cgroup.join("memory.stat"), "inactive_file"),
         cpu_total_usage: read_stat_key(&cgroup.join("cpu.stat"), "usage_usec").unwrap_or(0) * 1000,
+        cpu_nano_cores: None,
         system_cpu_usage: system_cpu_ns(),
         precpu_total_usage: 0,
         precpu_system_cpu_usage: None,

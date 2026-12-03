@@ -190,6 +190,38 @@ pub async fn get_logs(
         )));
     }
 
+    // A configured local runtime must not fall back to Docker or fake logs
+    // when it cannot resolve this pod.
+    if let Some(runtime) = &state.local_pod_runtime {
+        if query.follow
+            || query.previous
+            || query.timestamps
+            || query.since_seconds.is_some()
+            || query.since_time.is_some()
+        {
+            return Err(Error::InvalidResource(
+                "CRI logs currently support snapshots, tailLines and limitBytes".into(),
+            ));
+        }
+        let logs = runtime
+            .logs(&pod, &container_name, query.tail_lines, query.limit_bytes)
+            .await
+            .map_err(|e| Error::Internal(e.to_string()))?;
+        if let Some(ws) = ws {
+            return Ok(ws.on_upgrade(move |mut socket| async move {
+                use axum::extract::ws::Message;
+                let _ = socket
+                    .send(Message::Text(String::from_utf8_lossy(&logs).into_owned()))
+                    .await;
+                let _ = socket.close().await;
+            }));
+        }
+        return Ok(Response::builder()
+            .header("Content-Type", "text/plain; charset=utf-8")
+            .body(Body::from(logs))
+            .unwrap());
+    }
+
     // Get logs from the container runtime
     let logs = match get_container_logs(&pod, &container_name, &query).await {
         Ok(logs) => logs,
@@ -628,6 +660,38 @@ pub async fn exec(
             "Container {} not found in pod {}/{}",
             container_name, namespace, name
         )));
+    }
+
+    if let Some(runtime) = state.local_pod_runtime.clone() {
+        if query.stdin || query.tty {
+            return Err(Error::InvalidResource(
+                "CRI ExecSync does not support stdin or a TTY".into(),
+            ));
+        }
+        if let Some(ws) = ws {
+            return Ok(ws
+                .protocols(["v5.channel.k8s.io", "v4.channel.k8s.io"])
+                .on_upgrade(move |socket| async move {
+                    let result = runtime.exec(&pod, &container_name, query.command).await;
+                    streaming::send_local_exec_output(socket, result, query.stdout, query.stderr)
+                        .await;
+                })
+                .into_response());
+        }
+        let output = runtime
+            .exec(&pod, &container_name, query.command)
+            .await
+            .map_err(|e| Error::Internal(e.to_string()))?;
+        let body = [output.stdout, output.stderr].concat();
+        return Ok(Response::builder()
+            .status(if output.exit_code == 0 {
+                StatusCode::OK
+            } else {
+                StatusCode::INTERNAL_SERVER_ERROR
+            })
+            .header("Content-Type", "text/plain")
+            .body(Body::from(body))
+            .unwrap());
     }
 
     // Handle WebSocket upgrade if requested

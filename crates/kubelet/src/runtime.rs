@@ -1,8 +1,8 @@
 use crate::backend::{
-    ContainerBackend, ContainerConfig, ContainerStateStatus, CreateExecOptions, DockerBackend,
-    HostConfig, ListContainersOptions, LogsOptions, Mount, NetworkSettings, PortBinding,
-    RemoveContainerOptions, StartExecResults, StatsOptions, StopContainerOptions,
-    UpdateContainerOptions,
+    ContainerBackend, ContainerConfig, ContainerStateStatus, CreateExecOptions, HostConfig,
+    ListContainersOptions, LogsOptions, Mount, NetworkSettings, PortBinding,
+    RemoveContainerOptions, SandboxConfig, SeccompConfig, SelinuxConfig, StartExecResults,
+    StatsOptions, StopContainerOptions, UpdateContainerOptions,
 };
 use anyhow::{Context, Result};
 use chrono::Utc;
@@ -87,9 +87,10 @@ enum NetnsProbe {
     Fails(String),
 }
 
-/// ContainerRuntime manages containers using Docker/Podman with CNI networking
+/// The kubelet's pod logic. The selected backend talks to the runtime daemon.
 pub struct ContainerRuntime {
     backend: Arc<dyn ContainerBackend>,
+    cri_identity: Option<String>,
     storage: Option<Arc<rusternetes_storage::StorageBackend>>,
     volumes_base_path: String,
     cluster_dns: String,
@@ -196,40 +197,7 @@ pub(crate) fn setup_emptydir_dir(path: &str) -> std::io::Result<()> {
 }
 
 impl ContainerRuntime {
-    pub async fn new(
-        volumes_base_path: String,
-        cluster_dns: String,
-        cluster_domain: String,
-        network: String,
-        kubernetes_service_host: String,
-        pod_prefer_cluster_dns: bool,
-    ) -> Result<Self> {
-        #[cfg(feature = "youki")]
-        let backend: Arc<dyn ContainerBackend> =
-            if std::env::var("KUBELET_CONTAINER_BACKEND").as_deref() == Ok("youki") {
-                info!("Using the youki container backend (no container daemon)");
-                Arc::new(crate::backend::youki::YoukiBackend::new(
-                    crate::backend::youki::YoukiConfig::from_env(),
-                )?)
-            } else {
-                Arc::new(DockerBackend::connect_with_local_defaults()?)
-            };
-        #[cfg(not(feature = "youki"))]
-        let backend: Arc<dyn ContainerBackend> =
-            Arc::new(DockerBackend::connect_with_local_defaults()?);
-        Self::with_backend(
-            backend,
-            volumes_base_path,
-            cluster_dns,
-            cluster_domain,
-            network,
-            kubernetes_service_host,
-            pod_prefer_cluster_dns,
-        )
-        .await
-    }
-
-    /// Like [`Self::new`], with an explicit container backend.
+    /// Set up kubelet pod logic for the selected backend.
     pub async fn with_backend(
         backend: Arc<dyn ContainerBackend>,
         volumes_base_path: String,
@@ -246,30 +214,45 @@ impl ContainerRuntime {
         );
         info!("Kubernetes service host: {}", kubernetes_service_host);
 
-        // Initialize CNI if plugins are available
-        let (cni, use_cni) = match Self::initialize_cni(backend.joins_kubelet_netns()) {
-            Ok(cni_runtime) => {
-                info!("CNI networking enabled");
-                (Some(cni_runtime), true)
-            }
-            Err(e) => {
-                warn!(
-                    "CNI not available, falling back to Podman networking: {}",
-                    e
-                );
-                (None, false)
+        let cri_identity = if backend.manages_pod_network() {
+            Some(backend.version_identity().await?)
+        } else {
+            None
+        };
+
+        // CRI-O sets up CNI when it runs the sandbox. Only use the kubelet's
+        // local CNI path for backends that join kubelet-created netns.
+        let cni = if cri_identity.is_some() {
+            info!("Pod networking managed by the CRI runtime");
+            None
+        } else {
+            match Self::initialize_cni(backend.joins_kubelet_netns()) {
+                Ok(cni_runtime) => {
+                    info!("CNI networking enabled");
+                    Some(cni_runtime)
+                }
+                Err(e) => {
+                    warn!(
+                        "CNI not available, falling back to Podman networking: {}",
+                        e
+                    );
+                    None
+                }
             }
         };
+        let use_cni = cni.is_some();
 
         // Use the same JWT secret as the API server for token generation
         let jwt_secret = std::env::var("JWT_SECRET")
             .unwrap_or_else(|_| "rusternetes-secret-change-in-production".to_string());
         let token_manager = rusternetes_common::auth::TokenManager::new_auto(jwt_secret.as_bytes());
 
-        let supports_uts_container_mode = Self::detect_uts_container_mode(backend.as_ref()).await;
+        let supports_uts_container_mode =
+            cri_identity.is_none() && Self::detect_uts_container_mode(backend.as_ref()).await;
 
         Ok(Self {
             backend,
+            cri_identity,
             storage: None,
             volumes_base_path,
             cluster_dns,
@@ -423,6 +406,18 @@ impl ContainerRuntime {
     /// The container backend this runtime drives.
     pub fn backend(&self) -> &Arc<dyn ContainerBackend> {
         &self.backend
+    }
+
+    pub fn cri_identity(&self) -> Option<&str> {
+        self.cri_identity.as_deref()
+    }
+
+    fn runtime_container_id(&self, id: String) -> String {
+        let scheme = self
+            .cri_identity()
+            .and_then(|s| s.split_once("://"))
+            .map_or("docker", |(scheme, _)| scheme);
+        format!("{scheme}://{id}")
     }
 
     pub fn volumes_base_path(&self) -> &str {
@@ -802,7 +797,7 @@ impl ContainerRuntime {
         // For non-CNI (Docker bridge) mode, we start a pause container first so we
         // can learn the pod's IP before creating real containers (which need the IP
         // in their environment for Downward API env vars like SONOBUOY_ADVERTISE_IP).
-        let mut pod_ip: Option<String> = if host_network {
+        let mut pod_ip: Option<String> = if host_network && !self.backend.manages_pod_network() {
             Some(node_internal_ip())
         } else if self.use_cni {
             if let Some(cni) = &self.cni {
@@ -819,6 +814,9 @@ impl ContainerRuntime {
                     Some(ip)
                 }
                 Err(e) => {
+                    if self.backend.manages_pod_network() {
+                        return Err(e).context("Failed to start CRI pod sandbox");
+                    }
                     warn!(
                         "Failed to start pause container for pod {}: {}",
                         pod_name, e
@@ -1444,19 +1442,22 @@ impl ContainerRuntime {
                             // for binding. This allows two pods with the same hostPort
                             // but different hostIPs (e.g., 127.0.0.1 vs 172.18.0.6) to
                             // coexist without conflict.
-                            let bind_ip = port.host_ip.as_deref().unwrap_or("0.0.0.0");
-                            let bind_ip = if bind_ip.is_empty() || bind_ip == "::" {
-                                "0.0.0.0"
+                            let bind_ip = if self.backend.manages_pod_network() {
+                                port.host_ip.as_deref().unwrap_or_default()
                             } else {
-                                bind_ip
+                                match port.host_ip.as_deref() {
+                                    Some(ip) if !ip.is_empty() && ip != "::" => ip,
+                                    _ => "0.0.0.0",
+                                }
                             };
-                            port_bindings.insert(
-                                port_key,
-                                Some(vec![PortBinding {
+                            port_bindings
+                                .entry(port_key)
+                                .or_default()
+                                .get_or_insert_with(Vec::new)
+                                .push(PortBinding {
                                     host_ip: Some(bind_ip.to_string()),
                                     host_port: Some(host_port.to_string()),
-                                }]),
-                            );
+                                });
                         }
                     }
                 }
@@ -1496,15 +1497,77 @@ impl ContainerRuntime {
             raw_hostname.to_string()
         };
 
-        // Ensure busybox image is available (critical for podman which may not auto-pull)
-        // Use IfNotPresent policy to avoid unnecessary pulls on every pod start
-        self.ensure_image("busybox:latest", Some("IfNotPresent"))
-            .await
-            .context("Failed to ensure busybox image for pause container")?;
+        let (sandbox, security) = if self.backend.manages_pod_network() {
+            let spec = pod
+                .spec
+                .as_ref()
+                .context("A CRI sandbox requires a pod spec")?;
+            let host_network = spec.host_network.unwrap_or(false);
+            let sandbox = SandboxConfig {
+                pod_name: pod_name.to_owned(),
+                namespace: pod
+                    .metadata
+                    .namespace
+                    .as_deref()
+                    .unwrap_or("default")
+                    .to_owned(),
+                uid: pod.metadata.uid.clone(),
+                host_network,
+                host_ip: host_network.then(crate::kubelet::Kubelet::detect_internal_ip),
+                host_ipc: spec.host_ipc.unwrap_or(false),
+                host_pid: spec.host_pid.unwrap_or(false),
+                share_process_namespace: spec.share_process_namespace.unwrap_or(false),
+                privileged: spec
+                    .containers
+                    .iter()
+                    .chain(spec.init_containers.iter().flatten())
+                    .any(|c| {
+                        c.security_context
+                            .as_ref()
+                            .and_then(|sc| sc.privileged)
+                            .unwrap_or(false)
+                    }),
+            };
+            (Some(sandbox), spec.security_context.as_ref())
+        } else {
+            // A Docker-compatible runtime can refuse to create a container
+            // without the image. CRI-O pulls its own configured pause image.
+            self.ensure_image("busybox:latest", Some("IfNotPresent"))
+                .await
+                .context("Failed to ensure busybox image for pause container")?;
+            (None, None)
+        };
 
+        let use_cluster_dns = !is_coredns
+            && sandbox.as_ref().is_none_or(|sandbox| {
+                match pod
+                    .spec
+                    .as_ref()
+                    .and_then(|spec| spec.dns_policy.as_deref())
+                {
+                    Some("Default" | "None") => false,
+                    Some("ClusterFirstWithHostNet") => true,
+                    _ => !sandbox.host_network,
+                }
+            });
         let config = ContainerConfig {
-            image: Some("busybox:latest".to_string()),
-            cmd: Some(vec!["sleep".to_string(), "infinity".to_string()]),
+            image: sandbox.is_none().then(|| "busybox:latest".into()),
+            cmd: sandbox
+                .is_none()
+                .then(|| vec!["sleep".into(), "infinity".into()]),
+            sandbox,
+            user: security
+                .and_then(|sc| sc.run_as_user)
+                .map(|uid| uid.to_string()),
+            run_as_group: security.and_then(|sc| sc.run_as_group),
+            supplemental_groups: supplemental_groups(security),
+            selinux: security
+                .and_then(|sc| sc.se_linux_options.as_ref())
+                .map(selinux_config),
+            seccomp: security
+                .and_then(|sc| sc.seccomp_profile.as_ref())
+                .map(seccomp_config)
+                .transpose()?,
             hostname: Some(pause_hostname),
             exposed_ports: if exposed_ports.is_empty() {
                 None
@@ -1515,16 +1578,18 @@ impl ContainerRuntime {
                 network_mode: Some(self.network.clone()),
                 // Shareable IPC so app containers can join via ipc_mode=container:pause
                 ipc_mode: Some("shareable".to_string()),
-                dns: if is_coredns {
-                    None
+                dns: use_cluster_dns.then(|| vec![self.cluster_dns.clone()]),
+                dns_search: if self.backend.manages_pod_network() && use_cluster_dns {
+                    let namespace = pod.metadata.namespace.as_deref().unwrap_or("default");
+                    Some(vec![
+                        format!("{namespace}.svc.{}", self.cluster_domain),
+                        format!("svc.{}", self.cluster_domain),
+                        self.cluster_domain.clone(),
+                    ])
                 } else {
-                    Some(vec![self.cluster_dns.clone()])
-                },
-                dns_options: if is_coredns {
                     None
-                } else {
-                    Some(vec!["ndots:5".to_string()])
                 },
+                dns_options: use_cluster_dns.then(|| vec!["ndots:5".into()]),
                 port_bindings: if port_bindings.is_empty() {
                     None
                 } else {
@@ -4297,11 +4362,36 @@ impl ContainerRuntime {
                             };
                             tmpfs_mounts.insert(mount.mount_path.clone(), opts);
                         } else {
-                            let ro_suffix = if read_only { ":ro" } else { "" };
-                            let bind = format!(
-                                "{}:{}{}",
-                                effective_host_path, mount.mount_path, ro_suffix
-                            );
+                            // CRI-O on SELinux hosts needs a container label
+                            // for kubelet-owned pod data. Never relabel a hostPath,
+                            // a PVC, or a user-selected subPath here.
+                            let relabel = self.backend.manages_pod_network()
+                                && expanded_sub_path.is_none()
+                                && std::path::Path::new(host_path).starts_with(
+                                    std::path::Path::new(&self.volumes_base_path).join(pod_name),
+                                )
+                                && pod
+                                    .spec
+                                    .as_ref()
+                                    .and_then(|s| s.volumes.as_ref())
+                                    .is_some_and(|volumes| {
+                                        volumes.iter().any(|v| {
+                                            v.name == mount.name
+                                                && (v.empty_dir.is_some()
+                                                    || v.config_map.is_some()
+                                                    || v.secret.is_some()
+                                                    || v.projected.is_some()
+                                                    || v.downward_api.is_some())
+                                        })
+                                    });
+                            let options = match (read_only, relabel) {
+                                (true, true) => ":ro,z",
+                                (true, false) => ":ro",
+                                (false, true) => ":z",
+                                (false, false) => "",
+                            };
+                            let bind =
+                                format!("{}:{}{}", effective_host_path, mount.mount_path, options);
                             binds.push(bind);
                         }
                         info!(
@@ -4495,7 +4585,12 @@ impl ContainerRuntime {
 
                 // Mount custom resolv.conf into container (avoid duplicate mounts)
                 if !binds.iter().any(|b| b.contains(":/etc/resolv.conf")) {
-                    binds.push(format!("{}:/etc/resolv.conf:ro", resolv_conf_path));
+                    let suffix = if self.backend.manages_pod_network() {
+                        ",z"
+                    } else {
+                        ""
+                    };
+                    binds.push(format!("{resolv_conf_path}:/etc/resolv.conf:ro{suffix}"));
                 }
                 info!(
                     "Mounted custom resolv.conf for pod {} (dns_policy={})",
@@ -4518,7 +4613,12 @@ impl ContainerRuntime {
             .unwrap_or(false);
         if let Some(hosts_path) = hosts_file_path {
             if !has_hosts_mount && !binds.iter().any(|b| b.contains(":/etc/hosts")) {
-                binds.push(format!("{}:/etc/hosts", hosts_path));
+                let suffix = if self.backend.manages_pod_network() {
+                    ":z"
+                } else {
+                    ""
+                };
+                binds.push(format!("{hosts_path}:/etc/hosts{suffix}"));
                 info!("Mounted custom /etc/hosts for pod {}", pod_name);
             }
         }
@@ -4537,7 +4637,12 @@ impl ContainerRuntime {
             let term_host_file = format!("{}/{}", term_host_dir, container.name);
             // Create an empty file
             std::fs::write(&term_host_file, "").ok();
-            binds.push(format!("{}:{}", term_host_file, term_msg_path));
+            let suffix = if self.backend.manages_pod_network() {
+                ":z"
+            } else {
+                ""
+            };
+            binds.push(format!("{term_host_file}:{term_msg_path}{suffix}"));
         }
 
         // Create container configuration
@@ -4654,6 +4759,8 @@ impl ContainerRuntime {
             });
         // Docker user format: "uid" or "uid:gid"
         let run_as_user: Option<String> = match (run_as_user_id, run_as_group_id) {
+            // CRI can set only the group and keep the image's user.
+            (None, Some(_)) if self.backend.manages_pod_network() => None,
             (Some(uid), Some(gid)) => Some(format!("{}:{}", uid, gid)),
             (Some(uid), None) => Some(uid.to_string()),
             (None, Some(gid)) => Some(format!("0:{}", gid)), // default uid 0 if only gid set
@@ -4683,11 +4790,32 @@ impl ContainerRuntime {
             None // Hostname is set on the pause container instead
         };
 
+        let pod_security = pod.spec.as_ref().and_then(|s| s.security_context.as_ref());
+        let container_security = container.security_context.as_ref();
         let mut config = ContainerConfig {
             image: Some(container.image.clone()),
             env,
             working_dir: container.working_dir.clone(),
             user: run_as_user,
+            run_as_group: run_as_group_id,
+            run_as_non_root: container_security
+                .and_then(|sc| sc.run_as_non_root)
+                .or_else(|| pod_security.and_then(|sc| sc.run_as_non_root))
+                .unwrap_or(false),
+            supplemental_groups: supplemental_groups(pod_security),
+            selinux: container_security
+                .and_then(|sc| sc.se_linux_options.as_ref())
+                .or_else(|| pod_security.and_then(|sc| sc.se_linux_options.as_ref()))
+                .map(selinux_config),
+            seccomp: if self.backend.manages_pod_network() {
+                container_security
+                    .and_then(|sc| sc.seccomp_profile.as_ref())
+                    .or_else(|| pod_security.and_then(|sc| sc.seccomp_profile.as_ref()))
+                    .map(seccomp_config)
+                    .transpose()?
+            } else {
+                None
+            },
             hostname: pod_hostname,
             exposed_ports: if exposed_ports.is_empty() {
                 None
@@ -5205,7 +5333,7 @@ impl ContainerRuntime {
         // Write Kubernetes-managed /etc/hosts into the container after start.
         // Docker may override bind-mounted /etc/hosts during container creation,
         // so we write it via `docker exec` after start to guarantee our content.
-        if let Some(hosts_path) = hosts_file_path {
+        if let Some(hosts_path) = hosts_file_path.filter(|_| !self.backend.manages_pod_network()) {
             if let Ok(hosts_content) = std::fs::read_to_string(hosts_path) {
                 // Use printf to write the exact content (handles newlines correctly)
                 let exec_config = CreateExecOptions {
@@ -5565,7 +5693,7 @@ impl ContainerRuntime {
                 match container_state_info {
                     Ok(inspect) => {
                         let ds = inspect.state.unwrap_or_default();
-                        let cid = inspect.id.clone().map(|id| format!("docker://{}", id));
+                        let cid = inspect.id.clone().map(|id| self.runtime_container_id(id));
                         let iid = inspect.image.clone().map(|img| {
                             if img.starts_with("sha256:") {
                                 format!("docker-pullable://{}", img)
@@ -5996,7 +6124,10 @@ impl ContainerRuntime {
                                 .finished_at
                                 .as_deref()
                                 .and_then(rusternetes_common::time::parse_external),
-                            container_id: inspect.id.clone().map(|id| format!("docker://{}", id)),
+                            container_id: inspect
+                                .id
+                                .clone()
+                                .map(|id| self.runtime_container_id(id)),
                         })
                     } else {
                         Some(ContainerState::Waiting {
@@ -6016,7 +6147,7 @@ impl ContainerRuntime {
                             .image
                             .clone()
                             .map(|id| format!("docker-pullable://{}", id)),
-                        container_id: inspect.id.map(|id| format!("docker://{}", id)),
+                        container_id: inspect.id.map(|id| self.runtime_container_id(id)),
                         started: Some(running),
                         allocated_resources: None,
                         allocated_resources_status: None,
@@ -6139,7 +6270,10 @@ impl ContainerRuntime {
                                 .finished_at
                                 .as_deref()
                                 .and_then(rusternetes_common::time::parse_external),
-                            container_id: inspect.id.clone().map(|id| format!("docker://{}", id)),
+                            container_id: inspect
+                                .id
+                                .clone()
+                                .map(|id| self.runtime_container_id(id)),
                         })
                     } else {
                         Some(ContainerState::Waiting {
@@ -6244,7 +6378,7 @@ impl ContainerRuntime {
                                 img
                             }
                         }),
-                        container_id: inspect.id.map(|id| format!("docker://{}", id)),
+                        container_id: inspect.id.map(|id| self.runtime_container_id(id)),
                         started: Some(startup_passed),
                         allocated_resources: container
                             .resources
@@ -6827,7 +6961,7 @@ impl ContainerRuntime {
         &self,
         container_name: &str,
         exec: &ExecAction,
-        _timeout: Duration,
+        timeout: Duration,
     ) -> Result<bool> {
         debug!("Exec probe: {:?}", exec.command);
 
@@ -6835,6 +6969,7 @@ impl ContainerRuntime {
             cmd: Some(exec.command.clone()),
             attach_stdout: Some(true),
             attach_stderr: Some(true),
+            timeout_secs: Some(timeout.as_secs().max(1) as i64),
             ..Default::default()
         };
 
@@ -7637,7 +7772,9 @@ impl ContainerRuntime {
 
     /// Get the pod IP address from the first running container
     pub async fn get_pod_ip(&self, pod_name: &str) -> Result<Option<String>> {
-        if self.host_network_pods.lock().unwrap().contains(pod_name) {
+        if !self.backend.manages_pod_network()
+            && self.host_network_pods.lock().unwrap().contains(pod_name)
+        {
             return Ok(Some(node_internal_ip()));
         }
         // If using CNI, get IP from CNI runtime
@@ -8300,7 +8437,9 @@ impl ContainerRuntime {
 
                 // CPU: delta between current and previous sample
                 let total_usage = stats.cpu_total_usage;
-                if let Some(system_cpu) = stats.system_cpu_usage {
+                if let Some(nano_cores) = stats.cpu_nano_cores {
+                    total_cpu_pct += nano_cores as f64 / 10_000_000.0;
+                } else if let Some(system_cpu) = stats.system_cpu_usage {
                     let prev_total = stats.precpu_total_usage;
                     let prev_system = stats.precpu_system_cpu_usage.unwrap_or(0);
                     let cpu_delta = total_usage.saturating_sub(prev_total);
@@ -8326,6 +8465,56 @@ impl ContainerRuntime {
         );
 
         (cpu_millicores, total_memory_bytes)
+    }
+}
+
+fn supplemental_groups(
+    security: Option<&rusternetes_common::resources::pod::PodSecurityContext>,
+) -> Vec<i64> {
+    let mut groups = security
+        .and_then(|sc| sc.supplemental_groups.clone())
+        .unwrap_or_default();
+    if let Some(fs_group) = security.and_then(|sc| sc.fs_group) {
+        if !groups.contains(&fs_group) {
+            groups.push(fs_group);
+        }
+    }
+    groups
+}
+
+fn selinux_config(options: &rusternetes_common::resources::pod::SELinuxOptions) -> SelinuxConfig {
+    SelinuxConfig {
+        user: options.user.clone().unwrap_or_default(),
+        role: options.role.clone().unwrap_or_default(),
+        kind: options.type_.clone().unwrap_or_default(),
+        level: options.level.clone().unwrap_or_default(),
+    }
+}
+
+fn seccomp_config(
+    profile: &rusternetes_common::resources::SeccompProfile,
+) -> Result<SeccompConfig> {
+    match profile.r#type.as_str() {
+        "RuntimeDefault" => Ok(SeccompConfig::RuntimeDefault),
+        "Unconfined" => Ok(SeccompConfig::Unconfined),
+        "Localhost" => {
+            let path = profile
+                .localhost_profile
+                .as_deref()
+                .context("Missing localhost seccomp profile")?;
+            let relative = std::path::Path::new(path);
+            anyhow::ensure!(
+                !path.is_empty()
+                    && relative
+                        .components()
+                        .all(|c| matches!(c, std::path::Component::Normal(_))),
+                "Invalid localhost seccomp profile path"
+            );
+            Ok(SeccompConfig::Localhost(format!(
+                "/var/lib/kubelet/seccomp/{path}"
+            )))
+        }
+        ty => anyhow::bail!("Unsupported seccomp profile type: {ty}"),
     }
 }
 
