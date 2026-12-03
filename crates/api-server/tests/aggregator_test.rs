@@ -7,6 +7,9 @@
 //!     backend.
 //!   * `insecureSkipTLSVerify` / `caBundle` choice is honoured.
 
+#[path = "support/tls.rs"]
+mod tls_fixtures;
+
 use axum::http::{HeaderMap, HeaderValue, Method};
 use rusternetes_api_server::handlers::generic::{
     build_proxy_headers, decode_ca_bundle_for_test, forward_to_aggregator,
@@ -242,6 +245,10 @@ async fn resolve_aggregator_target_uses_clusterip_and_apiservice_port() {
     assert_eq!(target.port, 7443);
     assert!(target.insecure_skip_tls_verify);
     assert_eq!(target.scheme, "https");
+    assert_eq!(
+        target.tls_server_name.as_deref(),
+        Some("sample-apiserver.wardle.svc")
+    );
 }
 
 #[tokio::test]
@@ -371,6 +378,8 @@ async fn forward_to_aggregator_forwards_body_and_impersonation() {
         port: addr.port(),
         insecure_skip_tls_verify: true,
         ca_bundle: None,
+        tls_server_name: None,
+        client_identity: None,
         scheme: "http",
     };
 
@@ -448,6 +457,8 @@ async fn forward_to_aggregator_includes_query_string() {
         port: addr.port(),
         insecure_skip_tls_verify: true,
         ca_bundle: None,
+        tls_server_name: None,
+        client_identity: None,
         scheme: "http",
     };
     let auth = test_user("system:anonymous", &[], &[]);
@@ -487,6 +498,8 @@ async fn forward_to_aggregator_returns_503_when_backend_down() {
         port,
         insecure_skip_tls_verify: true,
         ca_bundle: None,
+        tls_server_name: None,
+        client_identity: None,
         scheme: "http",
     };
     let auth = test_user("system:anonymous", &[], &[]);
@@ -504,4 +517,159 @@ async fn forward_to_aggregator_returns_503_when_backend_down() {
         axum::http::StatusCode::SERVICE_UNAVAILABLE,
         "expected 503 when aggregator backend is unreachable"
     );
+}
+
+#[tokio::test]
+async fn aggregate_https_uses_service_dns_name_and_front_proxy_identity() {
+    use axum::{body::Body, Router};
+    use axum_server::tls_rustls::RustlsConfig;
+    use rusternetes_api_server::{
+        handlers::generic::resolve_aggregator_target,
+        middleware::{require_credentials_middleware, ClientIdentityAcceptor},
+        state::ApiServerState,
+    };
+    use rusternetes_common::{
+        auth::{BootstrapTokenManager, TokenManager},
+        authz::AlwaysAllowAuthorizer,
+        observability::MetricsRegistry,
+        resources::ConfigMap,
+        tls::FrontProxyIdentity,
+    };
+    use rusternetes_storage::StorageBackend;
+
+    let (server_tls, server_ca) = tls_fixtures::server_tls("sample-api.wardle.svc");
+    let storage = Arc::new(StorageBackend::new_memory());
+    let state = Arc::new(
+        ApiServerState::new(
+            storage.clone(),
+            Arc::new(TokenManager::new(b"test")),
+            Arc::new(AlwaysAllowAuthorizer),
+            Arc::new(MetricsRegistry::new()),
+            true,
+        )
+        .with_ca_cert(Some(server_ca.clone())),
+    );
+
+    let trust: ConfigMap = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        loop {
+            if let Ok(config) = storage
+                .get("/registry/configmaps/kube-system/extension-apiserver-authentication")
+                .await
+            {
+                break config;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let trust = trust.data.unwrap();
+    assert_ne!(
+        trust["client-ca-file"],
+        trust["requestheader-client-ca-file"]
+    );
+    assert_eq!(
+        serde_json::from_str::<Vec<String>>(&trust["requestheader-allowed-names"]).unwrap(),
+        [FrontProxyIdentity::COMMON_NAME]
+    );
+    let trust_file = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(trust_file.path(), &trust["requestheader-client-ca-file"]).unwrap();
+    let tls = server_tls
+        .into_mtls_server_config(trust_file.path().to_str().unwrap())
+        .unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let router = Router::new()
+        .fallback(
+            |headers: HeaderMap, axum::Extension(identity): axum::Extension<AuthContext>| async move {
+                assert_eq!(identity.user.username, FrontProxyIdentity::COMMON_NAME);
+                assert_eq!(headers["x-remote-user"], "alice");
+                assert_eq!(headers["x-remote-group"], "dev");
+                assert!(!headers.contains_key("authorization"));
+                axum::response::Response::new(Body::from("verified"))
+            },
+        )
+        .layer(axum::middleware::from_fn(require_credentials_middleware))
+        .layer(axum::Extension(Arc::new(TokenManager::new(b"test"))))
+        .layer(axum::Extension(Arc::new(BootstrapTokenManager::new())));
+    let server = tokio::spawn(
+        axum_server::from_tcp(listener)
+            .acceptor(ClientIdentityAcceptor::new(RustlsConfig::from_config(tls)))
+            .serve(router.into_make_service()),
+    );
+    storage
+        .create(
+            "/registry/services/wardle/sample-api",
+            &json!({
+                "apiVersion": "v1",
+                "kind": "Service",
+                "metadata": { "name": "sample-api", "namespace": "wardle" },
+                "spec": { "clusterIP": "127.0.0.1", "ports": [{ "port": port }] }
+            }),
+        )
+        .await
+        .unwrap();
+    storage
+        .create(
+            "/registry/apiservices/v1.wardle.test",
+            &json!({
+                "spec": {
+                    "service": { "name": "sample-api", "namespace": "wardle", "port": port },
+                    "caBundle": server_ca
+                }
+            }),
+        )
+        .await
+        .unwrap();
+    let mut target = resolve_aggregator_target(&state, "wardle.test", "v1")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(target.client_identity.is_some());
+    let auth = test_user("alice", &["dev"], &[]);
+    let mut headers = HeaderMap::new();
+    headers.insert("x-remote-user", HeaderValue::from_static("forged"));
+    headers.insert(
+        "authorization",
+        HeaderValue::from_static("Bearer do-not-forward"),
+    );
+
+    let resp = forward_to_aggregator(
+        &target,
+        &auth,
+        Method::GET,
+        "/apis/wardle.test/v1",
+        &headers,
+        vec![],
+    )
+    .await;
+    let status = resp.status();
+    let body = axum::body::to_bytes(resp.into_body(), 4096).await.unwrap();
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(body, "verified");
+
+    target.tls_server_name = Some("wrong.wardle.svc".into());
+    let resp = forward_to_aggregator(
+        &target,
+        &auth,
+        Method::GET,
+        "/apis/wardle.test/v1",
+        &headers,
+        vec![],
+    )
+    .await;
+    assert_eq!(resp.status(), 503);
+    target.tls_server_name = Some("sample-api.wardle.svc".into());
+    target.ca_bundle = Some(b"invalid CA".to_vec());
+    let resp = forward_to_aggregator(
+        &target,
+        &auth,
+        Method::GET,
+        "/apis/wardle.test/v1",
+        &headers,
+        vec![],
+    )
+    .await;
+    assert_eq!(resp.status(), 503);
+    server.abort();
 }

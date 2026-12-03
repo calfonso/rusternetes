@@ -2707,7 +2707,17 @@ pub fn build_router(state: Arc<ApiServerState>, console_dir: Option<&Path>) -> R
         .fallback(custom_resource_fallback);
 
     // Conditionally apply authentication middleware
-    if skip_auth {
+    if state.require_tls_credentials {
+        protected_routes = protected_routes
+            .layer(axum_middleware::from_fn(
+                middleware::normalize_content_type_middleware,
+            ))
+            .layer(axum_middleware::from_fn(
+                middleware::require_credentials_middleware,
+            ))
+            .layer(Extension(state.token_manager.clone()))
+            .layer(Extension(state.bootstrap_token_manager.clone()));
+    } else if skip_auth {
         // In skip-auth mode, inject a default admin user context
         protected_routes = protected_routes
             .layer(axum_middleware::from_fn(

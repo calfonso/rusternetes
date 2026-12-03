@@ -6,6 +6,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 
+pub const SERVICE_ACCOUNT_ISSUER: &str = "https://kubernetes.default.svc.cluster.local";
+
 /// Nested kubernetes.io claim in JWT tokens (matches K8s pkg/serviceaccount/claims.go)
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct KubernetesClaims {
@@ -90,7 +92,7 @@ impl ServiceAccountClaims {
             uid: uid.clone(),
             iat: now.timestamp(),
             exp: exp.timestamp(),
-            iss: "https://kubernetes.default.svc.cluster.local".to_string(),
+            iss: SERVICE_ACCOUNT_ISSUER.to_string(),
             aud: vec!["rusternetes".to_string()],
             kubernetes: Some(KubernetesClaims {
                 namespace,
@@ -110,8 +112,8 @@ impl ServiceAccountClaims {
 pub struct TokenManager {
     encoding_key: EncodingKey,
     decoding_key: DecodingKey,
-    /// Whether we're using RS256 (true) or HS256 (false) signing
-    use_rsa: bool,
+    algorithm: Algorithm,
+    public_jwk: Option<serde_json::Value>,
 }
 
 impl TokenManager {
@@ -120,7 +122,8 @@ impl TokenManager {
         Self {
             encoding_key: EncodingKey::from_secret(secret),
             decoding_key: DecodingKey::from_secret(secret),
-            use_rsa: false,
+            algorithm: Algorithm::HS256,
+            public_jwk: None,
         }
     }
 
@@ -132,17 +135,66 @@ impl TokenManager {
             .map_err(|e| Error::Internal(format!("Invalid RSA private key: {}", e)))?;
         let decoding_key = DecodingKey::from_rsa_pem(public_key_pem)
             .map_err(|e| Error::Internal(format!("Invalid RSA public key: {}", e)))?;
-        Ok(Self {
+        let (pkcs1, der) = decode_rsa_public_pem(public_key_pem)
+            .ok_or_else(|| Error::Internal("Invalid RSA public key PEM".into()))?;
+        let (n, e) = rsa_components(&der, pkcs1)
+            .ok_or_else(|| Error::Internal("Invalid RSA public key components".into()))?;
+        let base64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        let (n, e) = (base64.encode(n), base64.encode(e));
+        let kid = jwk_thumbprint(&serde_json::json!({"e": e, "kty": "RSA", "n": n}));
+        let manager = Self {
             encoding_key,
             decoding_key,
-            use_rsa: true,
+            algorithm: Algorithm::RS256,
+            public_jwk: Some(serde_json::json!({
+                "alg": "RS256", "use": "sig", "kty": "RSA", "kid": kid, "n": n, "e": e
+            })),
+        };
+
+        // Fail early if the configured PEM files are not a pair.
+        let claims = ServiceAccountClaims::new("key-check".into(), "default".into(), "".into(), 1);
+        manager.validate_token(&manager.generate_token(claims)?)?;
+        Ok(manager)
+    }
+
+    pub fn new_es256(private_key_pem: &[u8]) -> Result<Self> {
+        let key = parse_signing_key(private_key_pem)?;
+        if key.algorithm() != &rcgen::PKCS_ECDSA_P256_SHA256 {
+            return Err(Error::Internal("Expected a P-256 signing key".into()));
+        }
+        let [4, coordinates @ ..] = key.public_key_raw() else {
+            return Err(Error::Internal("Invalid EC public key point".into()));
+        };
+        if coordinates.len() != 64 {
+            return Err(Error::Internal("Invalid EC public key length".into()));
+        }
+        let base64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        let (x, y) = coordinates.split_at(32);
+        let (x, y) = (base64.encode(x), base64.encode(y));
+        let kid = jwk_thumbprint(&serde_json::json!({"crv": "P-256", "kty": "EC", "x": x, "y": y}));
+
+        Ok(Self {
+            encoding_key: EncodingKey::from_ec_pem(private_key_pem)
+                .map_err(|e| Error::Internal(format!("Invalid EC private key: {e}")))?,
+            decoding_key: DecodingKey::from_ec_components(&x, &y)
+                .map_err(|e| Error::Internal(format!("Invalid EC public key: {e}")))?,
+            algorithm: Algorithm::ES256,
+            public_jwk: Some(serde_json::json!({
+                "alg": "ES256", "use": "sig", "kty": "EC", "kid": kid, "crv": "P-256", "x": x, "y": y
+            })),
         })
     }
 
-    /// Create a TokenManager, trying RSA keys first, falling back to HMAC secret
+    pub fn public_jwk(&self) -> Option<&serde_json::Value> {
+        self.public_jwk.as_ref()
+    }
+
+    /// Load an existing RSA keypair or share a persistent ES256 key on an
+    /// all-in-one node. Separate installations can mount the same signing key.
     pub fn new_auto(secret: &[u8]) -> Self {
         // Try to load RSA keys from standard paths
         let key_paths = [
+            ("/etc/rusternetes/pki/sa.key", "/etc/rusternetes/pki/sa.pub"),
             ("/etc/kubernetes/pki/sa.key", "/etc/kubernetes/pki/sa.pub"),
             (
                 "/root/.rusternetes/certs/sa.key",
@@ -171,17 +223,32 @@ impl TokenManager {
                 }
             }
         }
+
+        let signing_key = std::env::var_os("RUSTERNETES_SERVICE_ACCOUNT_SIGNING_KEY")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| "/var/lib/rusternetes/service-account-signing-key.pem".into());
+        if let Some(parent) = signing_key.parent() {
+            if parent.is_dir() {
+                match load_or_create_es256(&signing_key) {
+                    Ok(manager) => return manager,
+                    Err(error) => {
+                        tracing::warn!(%error, path = %signing_key.display(), "Cannot load the shared service account signing key")
+                    }
+                }
+            }
+        }
+
         tracing::info!("TokenManager: using HS256 (no RSA keys found)");
         Self::new(secret)
     }
 
     /// Generate a JWT token for a service account
     pub fn generate_token(&self, claims: ServiceAccountClaims) -> Result<String> {
-        let header = if self.use_rsa {
-            Header::new(Algorithm::RS256)
-        } else {
-            Header::default() // HS256
-        };
+        let mut header = Header::new(self.algorithm);
+        header.kid = self
+            .public_jwk()
+            .and_then(|jwk| jwk["kid"].as_str())
+            .map(str::to_owned);
         encode(&header, &claims, &self.encoding_key)
             .map_err(|e| Error::Internal(format!("Failed to generate token: {}", e)))
     }
@@ -189,17 +256,10 @@ impl TokenManager {
     /// Validate and decode a JWT token
     pub fn validate_token(&self, token: &str) -> Result<ServiceAccountClaims> {
         // First try with standard audience
-        let algo = if self.use_rsa {
-            Algorithm::RS256
-        } else {
-            Algorithm::HS256
-        };
+        let algo = self.algorithm;
         let mut validation = Validation::new(algo);
         validation.set_audience(&["rusternetes"]);
-        validation.set_issuer(&[
-            "https://kubernetes.default.svc.cluster.local",
-            "rusternetes-api-server",
-        ]);
+        validation.set_issuer(&[SERVICE_ACCOUNT_ISSUER, "rusternetes-api-server"]);
 
         if let Ok(data) = decode::<ServiceAccountClaims>(token, &self.decoding_key, &validation) {
             return Ok(data.claims);
@@ -208,10 +268,7 @@ impl TokenManager {
         // Retry without audience validation — tokens created via TokenRequest API
         // may have custom audiences (e.g. "https://kubernetes.default.svc", "api", etc.)
         let mut validation_relaxed = Validation::new(algo);
-        validation_relaxed.set_issuer(&[
-            "https://kubernetes.default.svc.cluster.local",
-            "rusternetes-api-server",
-        ]);
+        validation_relaxed.set_issuer(&[SERVICE_ACCOUNT_ISSUER, "rusternetes-api-server"]);
         validation_relaxed.validate_aud = false;
 
         decode::<ServiceAccountClaims>(token, &self.decoding_key, &validation_relaxed)
@@ -225,26 +282,127 @@ impl TokenManager {
         token: &str,
         audiences: &[String],
     ) -> Result<ServiceAccountClaims> {
-        let algo = if self.use_rsa {
-            Algorithm::RS256
-        } else {
-            Algorithm::HS256
-        };
+        let algo = self.algorithm;
         let mut validation = Validation::new(algo);
         if !audiences.is_empty() {
             validation.set_audience(audiences);
         } else {
             validation.validate_aud = false;
         }
-        validation.set_issuer(&[
-            "https://kubernetes.default.svc.cluster.local",
-            "rusternetes-api-server",
-        ]);
+        validation.set_issuer(&[SERVICE_ACCOUNT_ISSUER, "rusternetes-api-server"]);
 
         decode::<ServiceAccountClaims>(token, &self.decoding_key, &validation)
             .map(|data| data.claims)
             .map_err(|e| Error::Authentication(format!("Invalid token: {}", e)))
     }
+}
+
+fn parse_signing_key(pem: &[u8]) -> Result<rcgen::KeyPair> {
+    let pem = std::str::from_utf8(pem)
+        .map_err(|_| Error::Internal("Signing key is not valid PEM".into()))?;
+    rcgen::KeyPair::from_pem(pem).map_err(|e| Error::Internal(format!("Invalid signing key: {e}")))
+}
+
+fn jwk_thumbprint(fields: &serde_json::Value) -> String {
+    // RFC 7638 requires lexicographic field order, even when serde_json's
+    // preserve_order feature is enabled elsewhere in the workspace.
+    let ordered: std::collections::BTreeMap<_, _> = fields.as_object().unwrap().iter().collect();
+    let canonical = serde_json::to_vec(&ordered).expect("serialize JWK thumbprint fields");
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(Sha256::digest(canonical))
+}
+
+fn decode_rsa_public_pem(pem: &[u8]) -> Option<(bool, Vec<u8>)> {
+    let mut lines = std::str::from_utf8(pem).ok()?.trim().lines();
+    let pkcs1 = match lines.next()? {
+        "-----BEGIN RSA PUBLIC KEY-----" => true,
+        "-----BEGIN PUBLIC KEY-----" => false,
+        _ => return None,
+    };
+    let encoded: String = lines
+        .take_while(|line| !line.starts_with("-----END "))
+        .collect();
+    let der = base64::engine::general_purpose::STANDARD
+        .decode(encoded)
+        .ok()?;
+    Some((pkcs1, der))
+}
+
+fn rsa_components(mut der: &[u8], pkcs1: bool) -> Option<(&[u8], &[u8])> {
+    fn take_tlv<'a>(input: &mut &'a [u8], tag: u8) -> Option<&'a [u8]> {
+        let &[actual_tag, length, ref rest @ ..] = *input else {
+            return None;
+        };
+        if tag != actual_tag {
+            return None;
+        }
+        let (length, value) = if length & 0x80 == 0 {
+            (usize::from(length), rest)
+        } else {
+            let count = usize::from(length & 0x7f);
+            if count == 0 {
+                return None;
+            }
+            let (length_bytes, rest) = rest.split_at_checked(count)?;
+            let length = length_bytes.iter().try_fold(0usize, |acc, byte| {
+                acc.checked_mul(256)?.checked_add(usize::from(*byte))
+            })?;
+            (length, rest)
+        };
+        let (value, remaining) = value.split_at_checked(length)?;
+        *input = remaining;
+        Some(value)
+    }
+
+    if !pkcs1 {
+        let mut spki = take_tlv(&mut der, 0x30)?;
+        take_tlv(&mut spki, 0x30)?; // Algorithm identifier
+        der = take_tlv(&mut spki, 0x03)?.strip_prefix(&[0])?;
+    }
+    let mut sequence = take_tlv(&mut der, 0x30)?;
+    let n = take_tlv(&mut sequence, 0x02)?;
+    let e = take_tlv(&mut sequence, 0x02)?;
+    Some((
+        n.strip_prefix(&[0]).unwrap_or(n),
+        e.strip_prefix(&[0]).unwrap_or(e),
+    ))
+}
+
+fn load_or_create_es256(path: &std::path::Path) -> Result<TokenManager> {
+    use std::{fs, io::Write, os::unix::fs::OpenOptionsExt};
+
+    fn io_error(e: std::io::Error) -> Error {
+        Error::Internal(format!("Service account signing key: {e}"))
+    }
+
+    match fs::read(path) {
+        Ok(pem) => return TokenManager::new_es256(&pem),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(io_error(e)),
+    }
+
+    let key = rcgen::KeyPair::generate()
+        .map_err(|e| Error::Internal(format!("Cannot generate signing key: {e}")))?;
+    let temporary = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&temporary)
+        .map_err(io_error)?;
+    let result = (|| {
+        file.write_all(key.serialize_pem().as_bytes())?;
+        file.sync_all()?;
+        // Publish only a complete file, without replacing a key concurrently
+        // created by another component.
+        match fs::hard_link(&temporary, path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+            Err(e) => Err(e),
+        }
+    })();
+    let _ = fs::remove_file(&temporary);
+    result.map_err(io_error)?;
+    TokenManager::new_es256(&fs::read(path).map_err(io_error)?)
 }
 
 /// Bootstrap Token for node join and authentication
@@ -860,6 +1018,34 @@ impl WebhookTokenAuthenticator {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn separate_components_use_the_same_persistent_es256_key() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temporary = tempfile::tempdir().unwrap();
+        let path = temporary.path().join("signing-key.pem");
+        let api = load_or_create_es256(&path).unwrap();
+        let kubelet = load_or_create_es256(&path).unwrap();
+        let token = kubelet
+            .generate_token(ServiceAccountClaims::new(
+                "test".into(),
+                "default".into(),
+                "uid".into(),
+                1,
+            ))
+            .unwrap();
+
+        assert_eq!(api.public_jwk(), kubelet.public_jwk());
+        assert_eq!(
+            api.validate_token(&token).unwrap().sub,
+            "system:serviceaccount:default:test"
+        );
+        assert_eq!(
+            std::fs::metadata(path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
 
     #[test]
     fn test_token_generation_and_validation() {
