@@ -32,6 +32,7 @@ pub mod serde_helpers;
 pub mod service;
 pub mod service_account;
 pub mod servicecidr;
+pub mod storage_version_migration;
 pub mod validating_admission_policy;
 pub mod volume;
 pub mod workloads;
@@ -170,6 +171,10 @@ pub use service::{
 };
 pub use service_account::{LocalObjectReference, ObjectReference, ServiceAccount};
 pub use servicecidr::{ServiceCIDR, ServiceCIDRCondition, ServiceCIDRSpec, ServiceCIDRStatus};
+pub use storage_version_migration::{
+    GroupResource as MigrationGroupResource, MigrationCondition, MigrationConditionType,
+    StorageVersionMigration, StorageVersionMigrationSpec, StorageVersionMigrationStatus,
+};
 pub use validating_admission_policy::{
     AuditAnnotation, ExpressionWarning, FailurePolicy as PolicyFailurePolicy, MatchPolicyType,
     MatchResources, NamedRuleWithOperations, OperationType as PolicyOperationType, ParamKind,

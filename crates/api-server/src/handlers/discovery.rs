@@ -608,6 +608,18 @@ pub async fn get_api_groups(
                 version: "v1".to_string(),
             },
         },
+        // storagemigration.k8s.io API group (KEP-4192 GA in 1.37)
+        APIGroup {
+            name: "storagemigration.k8s.io".to_string(),
+            versions: vec![GroupVersionForDiscovery {
+                group_version: "storagemigration.k8s.io/v1".to_string(),
+                version: "v1".to_string(),
+            }],
+            preferred_version: GroupVersionForDiscovery {
+                group_version: "storagemigration.k8s.io/v1".to_string(),
+                version: "v1".to_string(),
+            },
+        },
         // events.k8s.io API group
         APIGroup {
             name: "events.k8s.io".to_string(),
@@ -754,6 +766,7 @@ fn get_api_group_names() -> Vec<(&'static str, &'static str)> {
         ("metrics.k8s.io", "v1beta1"),
         ("custom.metrics.k8s.io", "v1beta2"),
         ("resource.k8s.io", "v1"),
+        ("storagemigration.k8s.io", "v1"),
         ("events.k8s.io", "v1"),
         ("apiregistration.k8s.io", "v1"),
     ]
@@ -1385,6 +1398,14 @@ fn get_aggregated_resources_for_group(group: &str, version: &str) -> Vec<serde_j
                 vec![],
             ),
         ],
+        "storagemigration.k8s.io" => vec![res(
+            "storageversionmigrations",
+            "storageversionmigration",
+            "StorageVersionMigration",
+            false,
+            all_verbs,
+            vec![sub("status", "StorageVersionMigration", status_verbs)],
+        )],
         "apiregistration.k8s.io" => vec![res(
             "apiservices",
             "apiservice",
@@ -3476,6 +3497,57 @@ pub async fn get_resource_v1_resources() -> (StatusCode, Json<APIResourceList>) 
         kind: "APIResourceList".to_string(),
         api_version: "v1".to_string(),
         group_version: "resource.k8s.io/v1".to_string(),
+        resources,
+    };
+
+    (StatusCode::OK, Json(resource_list))
+}
+
+/// GET /apis/storagemigration.k8s.io/v1
+/// Returns the list of resources available in the storagemigration.k8s.io/v1 API (KEP-4192 GA)
+pub async fn get_storagemigration_v1_resources() -> (StatusCode, Json<APIResourceList>) {
+    let resources = vec![
+        APIResource {
+            name: "storageversionmigrations".to_string(),
+            singular_name: "storageversionmigration".to_string(),
+            namespaced: false,
+            kind: "StorageVersionMigration".to_string(),
+            verbs: [
+                "create",
+                "delete",
+                "deletecollection",
+                "get",
+                "list",
+                "patch",
+                "update",
+                "watch",
+            ]
+            .iter()
+            .map(|s| s.to_string())
+            .collect(),
+            short_names: None,
+            categories: None,
+            storage_version_hash: None,
+        },
+        APIResource {
+            name: "storageversionmigrations/status".to_string(),
+            singular_name: "".to_string(),
+            namespaced: false,
+            kind: "StorageVersionMigration".to_string(),
+            verbs: ["get", "patch", "update"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
+            short_names: None,
+            categories: None,
+            storage_version_hash: None,
+        },
+    ];
+
+    let resource_list = APIResourceList {
+        kind: "APIResourceList".to_string(),
+        api_version: "v1".to_string(),
+        group_version: "storagemigration.k8s.io/v1".to_string(),
         resources,
     };
 

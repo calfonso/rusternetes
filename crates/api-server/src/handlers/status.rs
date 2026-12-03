@@ -74,6 +74,10 @@ fn resource_type_to_kind_api_version(resource_type: &str) -> (String, String) {
             "apiextensions.k8s.io/v1".into(),
         ),
         "endpointslices" => ("EndpointSlice".into(), "discovery.k8s.io/v1".into()),
+        "storageversionmigrations" => (
+            "StorageVersionMigration".into(),
+            "storagemigration.k8s.io/v1".into(),
+        ),
         _ => {
             let s = resource_type.strip_suffix('s').unwrap_or(resource_type);
             let kind = format!("{}{}", &s[..1].to_uppercase(), &s[1..]);

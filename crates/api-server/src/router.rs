@@ -850,6 +850,10 @@ pub fn build_router(state: Arc<ApiServerState>, console_dir: Option<&Path>) -> R
             get(handlers::discovery::get_resource_v1_resources),
         )
         .route(
+            "/apis/storagemigration.k8s.io/v1",
+            get(handlers::discovery::get_storagemigration_v1_resources),
+        )
+        .route(
             "/apis/events.k8s.io/v1",
             get(handlers::discovery::get_events_v1_resources),
         )
@@ -2021,6 +2025,26 @@ pub fn build_router(state: Arc<ApiServerState>, console_dir: Option<&Path>) -> R
                 .patch(handlers::resourceslice::patch_resourceslice)
                 .delete(handlers::resourceslice::delete_resourceslice),
         )
+        // StorageMigration v1 API - StorageVersionMigrations (cluster-scoped, KEP-4192 GA)
+        .route(
+            "/apis/storagemigration.k8s.io/v1/storageversionmigrations",
+            get(handlers::storage_version_migration::list_storage_version_migrations)
+                .post(handlers::storage_version_migration::create_storage_version_migration)
+                .delete(handlers::storage_version_migration::deletecollection_storageversionmigrations),
+        )
+        .route(
+            "/apis/storagemigration.k8s.io/v1/storageversionmigrations/:name",
+            get(handlers::storage_version_migration::get_storage_version_migration)
+                .put(handlers::storage_version_migration::update_storage_version_migration)
+                .patch(handlers::storage_version_migration::patch_storage_version_migration)
+                .delete(handlers::storage_version_migration::delete_storage_version_migration),
+        )
+        .route(
+            "/apis/storagemigration.k8s.io/v1/storageversionmigrations/:name/status",
+            get(handlers::storage_version_migration::get_storage_version_migration_status)
+                .put(handlers::storage_version_migration::update_storage_version_migration_status)
+                .patch(handlers::status::update_cluster_status),
+        )
         // Storage v1 API - CSIDrivers (cluster-scoped)
         .route(
             "/apis/storage.k8s.io/v1/csidrivers",
@@ -2356,6 +2380,10 @@ pub fn build_router(state: Arc<ApiServerState>, console_dir: Option<&Path>) -> R
         .route(
             "/apis/admissionregistration.k8s.io/v1/watch/validatingadmissionpolicybindings",
             get(handlers::watch::watch_validatingadmissionpolicybindings),
+        )
+        .route(
+            "/apis/storagemigration.k8s.io/v1/watch/storageversionmigrations",
+            get(handlers::watch::watch_storageversionmigrations),
         )
         .route(
             "/apis/policy/v1/watch/namespaces/:namespace/poddisruptionbudgets",

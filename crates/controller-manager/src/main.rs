@@ -15,8 +15,9 @@ use controllers::{
     replicaset::ReplicaSetController, replicationcontroller::ReplicationControllerController,
     resource_quota::ResourceQuotaController, service::ServiceController,
     serviceaccount::ServiceAccountController, statefulset::StatefulSetController,
-    ttl_controller::TTLController, volume_expansion::VolumeExpansionController,
-    volume_snapshot::VolumeSnapshotController, vpa::VerticalPodAutoscalerController,
+    storage_version_migration::StorageVersionMigrationController, ttl_controller::TTLController,
+    volume_expansion::VolumeExpansionController, volume_snapshot::VolumeSnapshotController,
+    vpa::VerticalPodAutoscalerController,
 };
 use rusternetes_common::cloud_provider::CloudProvider;
 use rusternetes_common::leader_election::{LeaderElectionConfig, LeaderElector};
@@ -516,6 +517,17 @@ async fn main() -> Result<()> {
         async move {
             if let Err(e) = controller.run().await {
                 tracing::error!("CertificateSigningRequest controller error: {}", e);
+            }
+        }
+    });
+
+    // Start StorageVersionMigration controller
+    let svm_controller = Arc::new(StorageVersionMigrationController::new(storage.clone()));
+    spawn_controller!("StorageVersionMigration controller", leader_elector, {
+        let controller = svm_controller.clone();
+        async move {
+            if let Err(e) = controller.run().await {
+                tracing::error!("StorageVersionMigration controller error: {}", e);
             }
         }
     });

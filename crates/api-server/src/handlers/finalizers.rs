@@ -534,6 +534,16 @@ impl HasMetadata for rusternetes_common::resources::CertificateSigningRequest {
     }
 }
 
+impl HasMetadata for rusternetes_common::resources::StorageVersionMigration {
+    fn metadata(&self) -> &rusternetes_common::types::ObjectMeta {
+        &self.metadata
+    }
+
+    fn metadata_mut(&mut self) -> &mut rusternetes_common::types::ObjectMeta {
+        &mut self.metadata
+    }
+}
+
 impl HasMetadata for rusternetes_common::resources::FlowSchema {
     fn metadata(&self) -> &rusternetes_common::types::ObjectMeta {
         &self.metadata

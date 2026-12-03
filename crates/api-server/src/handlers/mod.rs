@@ -66,6 +66,7 @@ pub mod service_account;
 pub mod servicecidr;
 pub mod statefulset;
 pub mod status;
+pub mod storage_version_migration;
 pub mod storageclass;
 pub mod table;
 pub mod validating_admission_policy;

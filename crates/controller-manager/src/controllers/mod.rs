@@ -27,6 +27,7 @@ pub mod resourceclaim;
 pub mod service;
 pub mod serviceaccount;
 pub mod statefulset;
+pub mod storage_version_migration;
 pub mod taint_eviction;
 pub mod ttl_controller;
 pub mod volume_expansion;
