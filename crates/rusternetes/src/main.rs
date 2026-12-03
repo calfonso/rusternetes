@@ -8,7 +8,7 @@
 //!   rusternetes --data-dir /var/lib/rusternetes.db # custom path
 //!   rusternetes --etcd-servers http://etcd:2379    # use etcd instead
 
-use anyhow::Result;
+use anyhow::{ensure, Result};
 use clap::Parser;
 use rusternetes_kubelet::backend::{CriBackend, RuntimeKind};
 use rusternetes_storage::{StorageBackend, StorageConfig};
@@ -53,6 +53,30 @@ struct Args {
     /// Node name for the embedded kubelet
     #[arg(long, default_value = "node-1")]
     node_name: String,
+
+    /// Run only the kubelet, kube-proxy, and mTLS worker CRI listener.
+    #[arg(
+        long,
+        requires_all = ["tls_cert_file", "tls_key_file", "client_ca_file"],
+        conflicts_with = "components"
+    )]
+    worker_only: bool,
+
+    /// HTTPS port for worker CRI requests (separate from kubelet metrics).
+    #[arg(long, default_value_t = 10255)]
+    cri_proxy_port: u16,
+
+    /// Client certificate for API server requests to remote worker CRI endpoints.
+    #[arg(
+        long,
+        requires_all = ["kubelet_client_key_file", "client_ca_file"],
+        conflicts_with = "worker_only"
+    )]
+    kubelet_client_cert_file: Option<String>,
+
+    /// Client private key for API server requests to remote worker CRI endpoints.
+    #[arg(long, requires = "kubelet_client_cert_file")]
+    kubelet_client_key_file: Option<String>,
 
     /// Volume directory for pod volumes
     #[arg(long, default_value = "./data/volumes")]
@@ -194,7 +218,8 @@ async fn run() -> Result<()> {
 
     tracing_subscriber::fmt().with_max_level(level).init();
 
-    info!("Starting Rusternetes (all-in-one)");
+    let serve_worker_cri = resolve_and_validate_worker_cri(&mut args)?;
+    info!(worker_only = args.worker_only, "Starting Rusternetes");
 
     let _backup_guard =
         backup::server_guard(&args.storage_backend, &args.data_dir, &args.volume_dir)?;
@@ -242,19 +267,6 @@ async fn run() -> Result<()> {
 
     info!("Storage initialized, starting components...");
     let on = |c: &str| args.components.iter().any(|x| x == c);
-    for c in &args.components {
-        if ![
-            "api-server",
-            "scheduler",
-            "controller-manager",
-            "kubelet",
-            "kube-proxy",
-        ]
-        .contains(&c.as_str())
-        {
-            anyhow::bail!("Unknown component: {}", c);
-        }
-    }
 
     // --- Embedded cluster DNS ---
     if on("api-server") && !args.disable_dns {
@@ -293,25 +305,87 @@ async fn run() -> Result<()> {
         anyhow::bail!("--serve-etcd {} needs the redb feature", addr);
     }
 
+    // --- CRI Backend & Worker CRI Listener ---
+    let local_cri = if on("kubelet") && args.runtime.container_runtime == RuntimeKind::Crio {
+        Some(Arc::new(
+            CriBackend::connect_on_network(&args.runtime.cri_endpoint, args.network.clone())
+                .await?,
+        ))
+    } else {
+        None
+    };
+
+    let worker_cri_handle = if serve_worker_cri {
+        let backend = local_cri
+            .clone()
+            .expect("Worker CRI requires kubelet with CRI-O");
+        let tls = cri_api::worker_tls(
+            args.client_ca_file
+                .as_deref()
+                .expect("required by worker CRI"),
+            args.tls_cert_file
+                .as_deref()
+                .expect("required by worker CRI"),
+            args.tls_key_file
+                .as_deref()
+                .expect("required by worker CRI"),
+        )?;
+        let listener = std::net::TcpListener::bind(("0.0.0.0", args.cri_proxy_port))?;
+        let local = Arc::new(cri_api::NodeCri {
+            backend,
+            node_name: args.node_name.clone(),
+        });
+        let port = args.cri_proxy_port;
+
+        info!(port, "Starting mTLS worker CRI listener");
+        Some(tokio::spawn(async move {
+            if let Err(e) = cri_api::serve_worker(listener, tls, local).await {
+                error!("Worker CRI listener error: {e:#}");
+            }
+        }))
+    } else {
+        None
+    };
+
     // --- API Server ---
-    let local_cri =
-        if on("api-server") && on("kubelet") && args.runtime.container_runtime == RuntimeKind::Crio
-        {
-            Some(Arc::new(
-                CriBackend::connect_on_network(&args.runtime.cri_endpoint, args.network.clone())
-                    .await?,
-            ))
-        } else {
-            None
-        };
+    let worker_client = args
+        .kubelet_client_cert_file
+        .as_deref()
+        .map(|cert| {
+            cri_api::worker_client(
+                args.client_ca_file
+                    .as_deref()
+                    .expect("required with client cert"),
+                cert,
+                args.kubelet_client_key_file
+                    .as_deref()
+                    .expect("required with client cert"),
+            )
+        })
+        .transpose()?;
+
+    let local_pod_runtime = if on("api-server") && (local_cri.is_some() || worker_client.is_some())
+    {
+        Some(Arc::new(cri_api::LocalCri {
+            local: local_cri.as_ref().map(|backend| {
+                Arc::new(cri_api::NodeCri {
+                    backend: backend.clone(),
+                    node_name: args.node_name.clone(),
+                }) as Arc<dyn rusternetes_api_server::state::LocalPodRuntime>
+            }),
+            node_name: args.node_name.clone(),
+            storage: storage.clone(),
+            remote: worker_client,
+            proxy_port: args.cri_proxy_port,
+        })
+            as Arc<dyn rusternetes_api_server::state::LocalPodRuntime>)
+    } else {
+        None
+    };
+
     let api_storage = storage.clone();
     let api_config = rusternetes_api_server::ApiServerConfig {
-        local_pod_runtime: local_cri.as_ref().map(|backend| {
-            Arc::new(cri_api::LocalCri {
-                backend: backend.clone(),
-                node_name: args.node_name.clone(),
-            }) as Arc<dyn rusternetes_api_server::state::LocalPodRuntime>
-        }),
+        local_pod_runtime,
         bind_address: args.bind_address.clone(),
         tls: args.tls,
         tls_cert_file: args.tls_cert_file.clone(),
@@ -363,7 +437,9 @@ async fn run() -> Result<()> {
     }
 
     // Give API server a moment to bind before starting clients
-    tokio::time::sleep(tokio::time::Duration::from_secs(1)).await;
+    if on("api-server") {
+        tokio::time::sleep(tokio::time::Duration::from_secs(1)).await;
+    }
 
     // --- Scheduler ---
     let sched_storage = storage.clone();
@@ -443,13 +519,20 @@ async fn run() -> Result<()> {
 
     info!("All components started");
 
-    // The API server task blocks on its listener — wait for it or ctrl-c
-    // Without an API server (a worker node), the kubelet is the task to wait for.
-    let main_task = api_handle.or(kubelet_handle);
+    // The API server task blocks on its listener — wait for it or ctrl-c.
+    // Without an API server (a worker node), wait for the worker CRI listener and kubelet.
     let main_task = async move {
-        match main_task {
-            Some(h) => h.await,
-            None => Ok(std::future::pending::<()>().await),
+        if let Some(api) = api_handle {
+            api.await
+        } else {
+            match (worker_cri_handle, kubelet_handle) {
+                (Some(cri), Some(kubelet)) => tokio::select! {
+                    res = cri => res,
+                    res = kubelet => res,
+                },
+                (Some(h), None) | (None, Some(h)) => h.await,
+                (None, None) => std::future::pending().await,
+            }
         }
     };
     tokio::select! {
@@ -466,6 +549,60 @@ async fn run() -> Result<()> {
     Ok(())
 }
 
+fn resolve_and_validate_worker_cri(args: &mut Args) -> Result<bool> {
+    if args.worker_only {
+        args.components = vec!["kubelet".to_string(), "kube-proxy".to_string()];
+    }
+
+    for c in &args.components {
+        if ![
+            "api-server",
+            "scheduler",
+            "controller-manager",
+            "kubelet",
+            "kube-proxy",
+        ]
+        .contains(&c.as_str())
+        {
+            anyhow::bail!("Unknown component: {}", c);
+        }
+    }
+
+    let on = |c: &str| args.components.iter().any(|x| x == c);
+    let serve_worker_cri = !on("api-server")
+        && (args.worker_only || args.tls_cert_file.is_some() || args.tls_key_file.is_some());
+
+    if serve_worker_cri {
+        ensure!(on("kubelet"), "Worker CRI requires the kubelet component");
+        ensure!(
+            args.tls_cert_file.is_some()
+                && args.tls_key_file.is_some()
+                && args.client_ca_file.is_some(),
+            "Worker CRI requires --tls-cert-file, --tls-key-file, and --client-ca-file"
+        );
+    }
+
+    if args.kubelet_client_cert_file.is_some() {
+        ensure!(
+            on("api-server"),
+            "--kubelet-client-cert-file requires the api-server component"
+        );
+    }
+
+    if serve_worker_cri || args.kubelet_client_cert_file.is_some() {
+        ensure!(
+            args.runtime.container_runtime == RuntimeKind::Crio,
+            "Worker CRI requires --container-runtime crio"
+        );
+        ensure!(
+            !matches!(args.cri_proxy_port, 0 | 10250),
+            "Worker CRI needs a nonzero port other than the kubelet metrics port (10250)"
+        );
+    }
+
+    Ok(serve_worker_cri)
+}
+
 fn should_run_manifest_applier(components: &[String], disable_manifests: bool) -> bool {
     components.iter().any(|c| c == "api-server") && !disable_manifests
 }
@@ -473,6 +610,115 @@ fn should_run_manifest_applier(components: &[String], disable_manifests: bool) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn worker_only_requires_certificate_files_and_uses_a_distinct_port() {
+        assert!(Args::try_parse_from(["rusternetes", "--worker-only"]).is_err());
+        assert!(Args::try_parse_from([
+            "rusternetes",
+            "--worker-only",
+            "--components",
+            "kubelet",
+            "--tls-cert-file",
+            "server.crt",
+            "--tls-key-file",
+            "server.key",
+            "--client-ca-file",
+            "ca.crt",
+        ])
+        .is_err());
+
+        let mut missing_crio = Args::try_parse_from([
+            "rusternetes",
+            "--worker-only",
+            "--tls-cert-file",
+            "server.crt",
+            "--tls-key-file",
+            "server.key",
+            "--client-ca-file",
+            "ca.crt",
+        ])
+        .unwrap();
+        assert!(resolve_and_validate_worker_cri(&mut missing_crio).is_err());
+
+        let mut args = Args::try_parse_from([
+            "rusternetes",
+            "--worker-only",
+            "--container-runtime",
+            "crio",
+            "--tls-cert-file",
+            "server.crt",
+            "--tls-key-file",
+            "server.key",
+            "--client-ca-file",
+            "ca.crt",
+        ])
+        .unwrap();
+        let serve_worker_cri = resolve_and_validate_worker_cri(&mut args).unwrap();
+
+        assert!(args.worker_only);
+        assert!(serve_worker_cri);
+        assert_eq!(args.cri_proxy_port, 10255);
+        assert_eq!(args.components, vec!["kubelet", "kube-proxy"]);
+        assert!(!should_run_manifest_applier(
+            &args.components,
+            args.disable_manifests
+        ));
+
+        args.cri_proxy_port = 10250;
+        assert!(resolve_and_validate_worker_cri(&mut args).is_err());
+    }
+
+    #[test]
+    fn components_worker_aligns_with_optional_mtls_cri() {
+        let mut plain_worker =
+            Args::try_parse_from(["rusternetes", "--components", "kubelet"]).unwrap();
+        assert!(!resolve_and_validate_worker_cri(&mut plain_worker).unwrap());
+
+        let mut incomplete_tls_worker = Args::try_parse_from([
+            "rusternetes",
+            "--components",
+            "kubelet",
+            "--container-runtime",
+            "crio",
+            "--tls-cert-file",
+            "server.crt",
+        ])
+        .unwrap();
+        assert!(resolve_and_validate_worker_cri(&mut incomplete_tls_worker).is_err());
+
+        let mut mtls_worker = Args::try_parse_from([
+            "rusternetes",
+            "--components",
+            "kubelet,kube-proxy",
+            "--container-runtime",
+            "crio",
+            "--tls-cert-file",
+            "server.crt",
+            "--tls-key-file",
+            "server.key",
+            "--client-ca-file",
+            "ca.crt",
+        ])
+        .unwrap();
+        assert!(resolve_and_validate_worker_cri(&mut mtls_worker).unwrap());
+
+        let mut control_plane = Args::try_parse_from([
+            "rusternetes",
+            "--components",
+            "api-server,scheduler,controller-manager",
+            "--container-runtime",
+            "crio",
+            "--client-ca-file",
+            "ca.crt",
+            "--kubelet-client-cert-file",
+            "client.crt",
+            "--kubelet-client-key-file",
+            "client.key",
+        ])
+        .unwrap();
+        assert!(!resolve_and_validate_worker_cri(&mut control_plane).unwrap());
+    }
 
     #[test]
     fn manifests_dir_flag_supports_default_comma_and_repeat() {
