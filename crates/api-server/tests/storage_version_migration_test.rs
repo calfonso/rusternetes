@@ -379,3 +379,72 @@ async fn test_watch_storage_version_migrations_endpoints() {
     .await;
     assert_eq!(status, StatusCode::OK);
 }
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn concurrent_migration_status_patches_retry_on_sqlite() {
+    use rusternetes_storage::{build_key, RhinoStorage, Storage};
+
+    let dir = tempfile::tempdir().unwrap();
+    let storage = Arc::new(StorageBackend::Sqlite(
+        RhinoStorage::new(dir.path().join("migration.db").to_str().unwrap())
+            .await
+            .unwrap(),
+    ));
+    let name = "migration";
+    let key = build_key("storageversionmigrations", None, name);
+    let object = json!({
+        "apiVersion": "storagemigration.k8s.io/v1",
+        "kind": "StorageVersionMigration",
+        "metadata": {"name": name, "uid": "migration-uid"},
+        "spec": {"resource": {"group": "", "resource": "configmaps"}},
+        "status": {"resourceVersion": "123", "conditions": []},
+    });
+    storage.create(&key, &object).await.unwrap();
+
+    let app = build_router(
+        Arc::new(ApiServerState::new(
+            storage.clone(),
+            Arc::new(TokenManager::new(b"test-secret")),
+            Arc::new(AlwaysAllowAuthorizer),
+            Arc::new(MetricsRegistry::new()),
+            true,
+        )),
+        None,
+    );
+
+    let status_path = format!("{BASE_PATH}/{name}/status");
+    let statuses = ["First", "Second", "Third", "Fourth"];
+    let results = futures::future::join_all(statuses.map(|cond_type| {
+        patch_with_ct(
+            &app,
+            &status_path,
+            "application/json-patch+json",
+            json!([{
+                "op": "add",
+                "path": "/status/conditions/-",
+                "value": {
+                    "type": cond_type,
+                    "status": "True",
+                    "lastTransitionTime": "2026-01-01T00:00:00Z",
+                    "reason": "Test",
+                    "message": "Concurrent JSON patch",
+                },
+            }]),
+        )
+    }))
+    .await;
+
+    for (status, body) in results {
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+
+    let saved: Value = storage.get(&key).await.unwrap();
+    let conditions = saved["status"]["conditions"].as_array().unwrap();
+    assert_eq!(conditions.len(), statuses.len());
+    for cond_type in statuses {
+        assert!(conditions
+            .iter()
+            .any(|condition| condition["type"] == cond_type));
+    }
+}

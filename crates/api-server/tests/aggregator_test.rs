@@ -273,6 +273,63 @@ async fn resolve_aggregator_target_503_when_service_missing() {
 // ----- discovery merge -------------------------------------------------------
 
 #[tokio::test]
+async fn apiservice_routes_run_authentication_before_crud() {
+    use axum::{
+        body::Body,
+        http::{Request, StatusCode},
+    };
+    use rusternetes_api_server::{router::build_router, state::ApiServerState};
+    use rusternetes_common::{
+        auth::TokenManager, authz::AlwaysAllowAuthorizer, observability::MetricsRegistry,
+    };
+    use rusternetes_storage::StorageBackend;
+    use tower::ServiceExt;
+
+    let make_app = |strict: bool| {
+        build_router(
+            Arc::new(
+                ApiServerState::new(
+                    Arc::new(StorageBackend::new_memory()),
+                    Arc::new(TokenManager::new(b"test")),
+                    Arc::new(AlwaysAllowAuthorizer),
+                    Arc::new(MetricsRegistry::new()),
+                    !strict,
+                )
+                .with_tls_credentials_required(strict),
+            ),
+            None,
+        )
+    };
+    let group = "/apis/apiregistration.k8s.io/v1";
+    let services = format!("{group}/apiservices");
+    let create = || {
+        Request::post(&services)
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({
+                    "metadata": {"name": "v1.wardle.example.com"},
+                    "spec": {"group": "wardle.example.com", "version": "v1"}
+                })
+                .to_string(),
+            ))
+            .unwrap()
+    };
+
+    let protected = make_app(true);
+    let discovery = protected
+        .clone()
+        .oneshot(Request::get(group).body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let anonymous = protected.oneshot(create()).await.unwrap();
+    let authenticated = make_app(false).oneshot(create()).await.unwrap();
+
+    assert_eq!(discovery.status(), StatusCode::OK);
+    assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(authenticated.status(), StatusCode::CREATED);
+}
+
+#[tokio::test]
 async fn discovery_merge_lists_registered_apiservice_groups() {
     let storage = MemoryStorage::new();
     seed_apiservice(
@@ -315,6 +372,86 @@ async fn discovery_merge_lists_registered_apiservice_groups() {
         .and_then(|v| v.as_str())
         .unwrap();
     assert_eq!(preferred, "v1beta1");
+}
+
+#[tokio::test]
+async fn registered_apiservices_support_discovery_patch_and_filtered_delete() {
+    use axum::{
+        body::{to_bytes, Body},
+        http::{Request, StatusCode},
+    };
+    use rusternetes_api_server::{router::build_router, state::ApiServerState};
+    use rusternetes_common::{
+        auth::TokenManager, authz::AlwaysAllowAuthorizer, observability::MetricsRegistry,
+    };
+    use rusternetes_storage::StorageBackend;
+    use tower::ServiceExt;
+
+    let storage = Arc::new(MemoryStorage::new());
+    seed_apiservice(&storage, "v1.wardle.test", "wardle.test", "v1", json!({})).await;
+    seed_apiservice(&storage, "v1.other.test", "other.test", "v1", json!({})).await;
+    let app = build_router(
+        Arc::new(ApiServerState::new(
+            Arc::new(StorageBackend::Memory(storage)),
+            Arc::new(TokenManager::new(b"test")),
+            Arc::new(AlwaysAllowAuthorizer),
+            Arc::new(MetricsRegistry::new()),
+            true,
+        )),
+        None,
+    );
+
+    let discovery = Request::get("/apis")
+        .header(
+            "accept",
+            "application/json;g=apidiscovery.k8s.io;v=v2;as=APIGroupDiscoveryList,application/json",
+        )
+        .body(Body::empty())
+        .unwrap();
+    let response = app.clone().oneshot(discovery).await.unwrap();
+    let doc: Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap()).unwrap();
+    assert_eq!(doc["kind"], "APIGroupList");
+    assert!(doc["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|group| group["name"] == "wardle.test"));
+
+    let collection = "/apis/apiregistration.k8s.io/v1/apiservices";
+    let selected = format!("{collection}/v1.wardle.test");
+    let status = format!("{selected}/status");
+    for (path, body) in [
+        (
+            &selected,
+            json!({"metadata": {"labels": {"test": "selected"}}}),
+        ),
+        (
+            &status,
+            json!({"status": {"conditions": [{"type": "Custom", "status": "True"}]}}),
+        ),
+    ] {
+        let request = Request::patch(path)
+            .header("content-type", "application/merge-patch+json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    let delete = Request::delete(format!("{collection}?labelSelector=test%3Dselected"))
+        .body(Body::empty())
+        .unwrap();
+    let response = app.clone().oneshot(delete).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    for (path, expected) in [
+        (selected, StatusCode::NOT_FOUND),
+        (format!("{collection}/v1.other.test"), StatusCode::OK),
+    ] {
+        let request = Request::get(path).body(Body::empty()).unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), expected);
+    }
 }
 
 // ----- end-to-end proxy via warp mock backend --------------------------------

@@ -187,7 +187,25 @@ pub async fn get_api_groups(
     state: Option<axum::extract::State<std::sync::Arc<crate::state::ApiServerState>>>,
     headers: HeaderMap,
 ) -> Response {
-    if let Some(disc_version) = aggregated_discovery_version(&headers) {
+    let registered = match &state {
+        Some(axum::extract::State(state)) => {
+            crate::handlers::generic::list_registered_apiservice_groups(state).await
+        }
+        None => Vec::new(),
+    };
+    // The inline discovery document does not have resource lists from remote
+    // API servers. If the client also accepts legacy discovery, let it fetch
+    // each registered APIService's group/version document from its backend.
+    let accepts_legacy = headers
+        .get(header::ACCEPT)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|accept| {
+            accept
+                .split(',')
+                .any(|value| value.trim() == "application/json")
+        });
+    let use_inline = registered.is_empty() || !accepts_legacy;
+    if let Some(disc_version) = aggregated_discovery_version(&headers).filter(|_| use_inline) {
         // Return aggregated discovery format for /apis with inline resources
         // Build groups, handling multi-version groups specially
         let mut groups: Vec<serde_json::Value> = Vec::new();
@@ -765,8 +783,7 @@ pub async fn get_api_groups(
 
     // Merge in groups registered via APIService (kube-aggregator).
     // Skip groups we already expose to avoid duplicates.
-    if let Some(axum::extract::State(ref st)) = state {
-        let registered = crate::handlers::generic::list_registered_apiservice_groups(st).await;
+    if !registered.is_empty() {
         let known: std::collections::HashSet<String> =
             groups.iter().map(|g| g.name.clone()).collect();
         for entry in registered {
@@ -896,14 +913,41 @@ fn get_aggregated_resources_for_group(group: &str, version: &str) -> Vec<serde_j
         entry
     };
 
-    // Wrapper that defaults to no short names (most resources)
+    // Most resources have no short names. Include aliases also advertised by
+    // the corresponding legacy discovery endpoints.
     let res = |name: &str,
                singular: &str,
                kind: &str,
                namespaced: bool,
                verbs: &[&str],
                subresources: Vec<serde_json::Value>| {
-        res_with_short(name, singular, kind, namespaced, verbs, subresources, None)
+        let short_names = match name {
+            "customresourcedefinitions" => Some(vec!["crd", "crds"]),
+            "certificatesigningrequests" => Some(vec!["csr"]),
+            "events" => Some(vec!["ev"]),
+            "leases" => Some(vec!["lease"]),
+            "poddisruptionbudgets" => Some(vec!["pdb"]),
+            "deployments" => Some(vec!["deploy"]),
+            "replicasets" => Some(vec!["rs"]),
+            "daemonsets" => Some(vec!["ds"]),
+            "statefulsets" => Some(vec!["sts"]),
+            "ingresses" => Some(vec!["ing"]),
+            "networkpolicies" => Some(vec!["netpol"]),
+            "cronjobs" => Some(vec!["cj"]),
+            "priorityclasses" => Some(vec!["pc"]),
+            "storageclasses" => Some(vec!["sc"]),
+            "horizontalpodautoscalers" => Some(vec!["hpa"]),
+            _ => None,
+        };
+        res_with_short(
+            name,
+            singular,
+            kind,
+            namespaced,
+            verbs,
+            subresources,
+            short_names,
+        )
     };
 
     let all_verbs: &[&str] = &[
@@ -947,6 +991,7 @@ fn get_aggregated_resources_for_group(group: &str, version: &str) -> Vec<serde_j
                     sub("binding", "Binding", &["create"]),
                     sub("eviction", "Eviction", &["create"]),
                     sub("ephemeralcontainers", "Pod", &["get", "patch", "update"]),
+                    sub("resize", "Pod", &["get", "patch", "update"]),
                     sub("proxy", "Pod", &["get", "put", "post", "delete", "patch"]),
                 ],
                 Some(vec!["po"]),
@@ -1767,6 +1812,32 @@ pub async fn get_core_resources() -> (StatusCode, Json<APIResourceList>) {
             verbs: ["get", "patch", "update"]
                 .iter()
                 .map(|s| s.to_string())
+                .collect(),
+            short_names: None,
+            categories: None,
+            storage_version_hash: None,
+        },
+        APIResource {
+            name: "pods/ephemeralcontainers".to_string(),
+            singular_name: "".to_string(),
+            namespaced: true,
+            kind: "Pod".to_string(),
+            verbs: ["get", "patch", "update"]
+                .into_iter()
+                .map(String::from)
+                .collect(),
+            short_names: None,
+            categories: None,
+            storage_version_hash: None,
+        },
+        APIResource {
+            name: "pods/resize".to_string(),
+            singular_name: "".to_string(),
+            namespaced: true,
+            kind: "Pod".to_string(),
+            verbs: ["get", "patch", "update"]
+                .into_iter()
+                .map(String::from)
                 .collect(),
             short_names: None,
             categories: None,
@@ -3179,7 +3250,7 @@ pub async fn get_coordination_v1_resources() -> (StatusCode, Json<APIResourceLis
         .iter()
         .map(|s| s.to_string())
         .collect(),
-        short_names: None,
+        short_names: Some(vec!["lease".to_string()]),
         categories: None,
         storage_version_hash: None,
     }];
@@ -4436,6 +4507,77 @@ mod tests {
                 "Resource name '{}' should not contain slash in v2 format - subresources must be nested",
                 name
             );
+        }
+    }
+
+    #[test]
+    fn aggregated_discovery_advertises_core_and_grouped_aliases() {
+        for (group, names) in [
+            (
+                "",
+                &[
+                    ("pods", "po"),
+                    ("services", "svc"),
+                    ("namespaces", "ns"),
+                    ("nodes", "no"),
+                    ("serviceaccounts", "sa"),
+                    ("configmaps", "cm"),
+                    ("endpoints", "ep"),
+                    ("events", "ev"),
+                    ("limitranges", "limits"),
+                    ("persistentvolumes", "pv"),
+                    ("persistentvolumeclaims", "pvc"),
+                    ("resourcequotas", "quota"),
+                    ("replicationcontrollers", "rc"),
+                ][..],
+            ),
+            (
+                "apps",
+                &[
+                    ("deployments", "deploy"),
+                    ("replicasets", "rs"),
+                    ("daemonsets", "ds"),
+                    ("statefulsets", "sts"),
+                ],
+            ),
+            (
+                "networking.k8s.io",
+                &[("ingresses", "ing"), ("networkpolicies", "netpol")],
+            ),
+            ("batch", &[("cronjobs", "cj")]),
+            ("policy", &[("poddisruptionbudgets", "pdb")]),
+            ("scheduling.k8s.io", &[("priorityclasses", "pc")]),
+            ("storage.k8s.io", &[("storageclasses", "sc")]),
+            (
+                "apiextensions.k8s.io",
+                &[
+                    ("customresourcedefinitions", "crd"),
+                    ("customresourcedefinitions", "crds"),
+                ],
+            ),
+            ("autoscaling", &[("horizontalpodautoscalers", "hpa")]),
+            (
+                "certificates.k8s.io",
+                &[("certificatesigningrequests", "csr")],
+            ),
+            ("coordination.k8s.io", &[("leases", "lease")]),
+            ("events.k8s.io", &[("events", "ev")]),
+        ] {
+            let resources = get_aggregated_resources_for_group(group, "v1");
+            for (resource, alias) in names {
+                let api = resources
+                    .iter()
+                    .find(|r| r["resource"] == *resource)
+                    .unwrap();
+                assert!(
+                    api["shortNames"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|v| v == *alias),
+                    "{group}/{resource} lacks {alias}"
+                );
+            }
         }
     }
 
