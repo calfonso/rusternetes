@@ -19,6 +19,7 @@ use std::time::Duration;
 use tracing::{debug, error, info, warn};
 
 use crate::cni::CniRuntime;
+use crate::pod_dns::DnsConfig;
 
 /// Wrapper for pre-encoded protobuf bytes (gRPC health check request).
 #[derive(Clone, Debug, Default)]
@@ -99,10 +100,10 @@ pub struct ContainerRuntime {
     cni: Option<CniRuntime>,
     use_cni: bool,
     /// Whether the daemon accepts `UtsMode: "container:<id>"`. Podman does;
-    /// Docker rejects it outright. See [`Self::detect_uts_container_mode`].
+    /// Docker rejects it outright.
     supports_uts_container_mode: bool,
+    relabel_pod_volumes: bool,
     kubernetes_service_host: String,
-    pod_prefer_cluster_dns: bool,
     /// Token manager for generating projected service account tokens
     token_manager: rusternetes_common::auth::TokenManager,
     /// Probe state tracker: key is "{pod_name}/{container_name}/{probe_type}"
@@ -205,7 +206,7 @@ impl ContainerRuntime {
         cluster_domain: String,
         network: String,
         kubernetes_service_host: String,
-        pod_prefer_cluster_dns: bool,
+        _pod_prefer_cluster_dns: bool,
     ) -> Result<Self> {
         info!("Using volumes base path: {}", volumes_base_path);
         info!(
@@ -247,8 +248,11 @@ impl ContainerRuntime {
             .unwrap_or_else(|_| "rusternetes-secret-change-in-production".to_string());
         let token_manager = rusternetes_common::auth::TokenManager::new_auto(jwt_secret.as_bytes());
 
-        let supports_uts_container_mode =
-            cri_identity.is_none() && Self::detect_uts_container_mode(backend.as_ref()).await;
+        let (supports_uts_container_mode, relabel_pod_volumes) = if cri_identity.is_some() {
+            (false, true)
+        } else {
+            Self::detect_docker_compat_capabilities(backend.as_ref()).await
+        };
 
         Ok(Self {
             backend,
@@ -261,8 +265,8 @@ impl ContainerRuntime {
             cni,
             use_cni,
             supports_uts_container_mode,
+            relabel_pod_volumes,
             kubernetes_service_host,
-            pod_prefer_cluster_dns,
             token_manager,
             probe_states: Mutex::new(HashMap::new()),
             image_cache: Mutex::new(std::collections::HashSet::new()),
@@ -286,7 +290,7 @@ impl ContainerRuntime {
 
     /// Classify a daemon identity string as Podman, Docker, or unknown.
     ///
-    /// Split out from [`Self::detect_uts_container_mode`] so the matching
+    /// Split out from [`Self::detect_docker_compat_capabilities`] so the matching
     /// rules can be unit-tested without a live daemon.
     fn uts_container_mode_from_identity(identity: &str) -> bool {
         let identity = identity.to_lowercase();
@@ -300,7 +304,8 @@ impl ContainerRuntime {
         }
     }
 
-    /// Determine whether the daemon accepts `UtsMode: "container:<id>"`.
+    /// Determine whether the daemon accepts `UtsMode: "container:<id>"` and
+    /// SELinux mount relabeling (`:z`).
     ///
     /// Joining another container's UTS namespace is a Podman extension.
     /// Docker only accepts `""` or `"host"` and fails container creation with
@@ -311,14 +316,14 @@ impl ContainerRuntime {
     /// "Podman Engine" in `Components[].Name`; Docker reports "Engine" plus a
     /// `Platform.Name` of "Docker Engine - <edition>". Anything we cannot
     /// positively identify as Docker keeps the previous behaviour.
-    async fn detect_uts_container_mode(backend: &dyn ContainerBackend) -> bool {
+    async fn detect_docker_compat_capabilities(backend: &dyn ContainerBackend) -> (bool, bool) {
         let identity = match backend.version_identity().await {
             Ok(identity) => identity,
             Err(e) => {
                 // The daemon is unreachable; nothing else will work either.
                 // Don't change pod-creation behaviour off a failed probe.
                 warn!("Could not probe container runtime version: {}", e);
-                return true;
+                return (true, false);
             }
         };
 
@@ -332,7 +337,7 @@ impl ContainerRuntime {
                  hostname through the shared network namespace instead"
             );
         }
-        supported
+        (supported, identity.to_ascii_lowercase().contains("podman"))
     }
 
     /// Initialize CNI runtime
@@ -1539,18 +1544,24 @@ impl ContainerRuntime {
             (None, None)
         };
 
-        let use_cluster_dns = !is_coredns
-            && sandbox.as_ref().is_none_or(|sandbox| {
-                match pod
-                    .spec
-                    .as_ref()
-                    .and_then(|spec| spec.dns_policy.as_deref())
-                {
-                    Some("Default" | "None") => false,
-                    Some("ClusterFirstWithHostNet") => true,
-                    _ => !sandbox.host_network,
-                }
-            });
+        let dns = if is_coredns {
+            None
+        } else {
+            Some(DnsConfig::for_pod(
+                pod,
+                &self.cluster_dns,
+                &self.cluster_domain,
+            ))
+        };
+        let (dns, dns_search, dns_options) = match dns {
+            Some(dns) if sandbox.is_some() => {
+                (Some(dns.servers), Some(dns.searches), Some(dns.options))
+            }
+            // Docker-compatible runtimes may reject overrides in container
+            // network mode. Their app containers get a resolv.conf mount.
+            Some(dns) if !dns.servers.is_empty() => (Some(dns.servers), None, None),
+            _ => (None, None, None),
+        };
         let config = ContainerConfig {
             image: sandbox.is_none().then(|| "busybox:latest".into()),
             cmd: sandbox
@@ -1579,18 +1590,9 @@ impl ContainerRuntime {
                 network_mode: Some(self.network.clone()),
                 // Shareable IPC so app containers can join via ipc_mode=container:pause
                 ipc_mode: Some("shareable".to_string()),
-                dns: use_cluster_dns.then(|| vec![self.cluster_dns.clone()]),
-                dns_search: if self.backend.manages_pod_network() && use_cluster_dns {
-                    let namespace = pod.metadata.namespace.as_deref().unwrap_or("default");
-                    Some(vec![
-                        format!("{namespace}.svc.{}", self.cluster_domain),
-                        format!("svc.{}", self.cluster_domain),
-                        self.cluster_domain.clone(),
-                    ])
-                } else {
-                    None
-                },
-                dns_options: use_cluster_dns.then(|| vec!["ndots:5".into()]),
+                dns,
+                dns_search,
+                dns_options,
                 port_bindings: if port_bindings.is_empty() {
                     None
                 } else {
@@ -4404,205 +4406,22 @@ impl ContainerRuntime {
             }
         }
 
-        // Create and mount custom resolv.conf based on DNS policy.
-        // CoreDNS pods always skip custom DNS to avoid circular dependency.
-        if pod_name != "coredns" {
-            let dns_policy = pod
-                .spec
-                .as_ref()
-                .and_then(|s| s.dns_policy.as_deref())
-                .unwrap_or("ClusterFirst");
+        // CRI applies DNS to the sandbox. Docker-compatible app containers
+        // need a mount so Podman does not substitute its bridge resolver.
+        if pod_name != "coredns"
+            && !self.backend.manages_pod_network()
+            && !binds.iter().any(|b| b.contains(":/etc/resolv.conf"))
+        {
+            let dir = PathBuf::from(&self.volumes_base_path).join(pod_name);
+            let path = dir.join("resolv.conf");
+            let dns = DnsConfig::for_pod(pod, &self.cluster_dns, &self.cluster_domain);
 
-            let is_host_network = pod
-                .spec
-                .as_ref()
-                .and_then(|s| s.host_network)
-                .unwrap_or(false);
+            std::fs::create_dir_all(dir).context("Failed to create pod DNS directory")?;
+            std::fs::write(&path, dns.resolv_conf())
+                .with_context(|| format!("Failed to write {}", path.display()))?;
 
-            // Build base resolv.conf content based on DNS policy
-            let resolv_conf_content = match dns_policy {
-                "None" => {
-                    // Policy "None": start with empty resolv.conf, only dnsConfig applies
-                    String::new()
-                }
-                "Default" => {
-                    // Policy "Default": use the node's (host) /etc/resolv.conf
-                    match std::fs::read_to_string("/etc/resolv.conf") {
-                        Ok(content) => content,
-                        Err(e) => {
-                            warn!(
-                                "Failed to read host /etc/resolv.conf for DNS policy Default: {}",
-                                e
-                            );
-                            // Fall back to cluster DNS
-                            format!(
-                                "nameserver {}\nsearch {}.svc.{} svc.{} {}\noptions ndots:5\n",
-                                self.cluster_dns,
-                                namespace,
-                                self.cluster_domain,
-                                self.cluster_domain,
-                                self.cluster_domain
-                            )
-                        }
-                    }
-                }
-                _ => {
-                    // ClusterFirst (default) and ClusterFirstWithHostNet: use cluster DNS.
-                    // For ClusterFirstWithHostNet, if on host network, still use cluster DNS.
-                    if dns_policy == "ClusterFirst" && is_host_network {
-                        // ClusterFirst + host network: Kubernetes falls back to host DNS
-                        match std::fs::read_to_string("/etc/resolv.conf") {
-                            Ok(content) => content,
-                            Err(_) => format!(
-                                "nameserver {}\nsearch {}.svc.{} svc.{} {}\noptions ndots:5\n",
-                                self.cluster_dns,
-                                namespace,
-                                self.cluster_domain,
-                                self.cluster_domain,
-                                self.cluster_domain
-                            ),
-                        }
-                    } else {
-                        // ClusterFirst: include both container DNS and cluster DNS.
-                        // Container DNS first so container hostnames (api-server) resolve.
-                        // Cluster DNS second for K8s service names.
-                        // K8s ref: pkg/kubelet/network/dns/dns.go — getClusterDNS()
-                        let host_dns =
-                            std::fs::read_to_string("/etc/resolv.conf")
-                                .ok()
-                                .and_then(|c| {
-                                    c.lines().find(|l| l.starts_with("nameserver")).map(|l| {
-                                        l.trim_start_matches("nameserver").trim().to_string()
-                                    })
-                                });
-                        let nameservers = match host_dns {
-                            Some(dns) if self.pod_prefer_cluster_dns => {
-                                format!("nameserver {}\nnameserver {}", self.cluster_dns, dns)
-                            }
-                            Some(dns) => {
-                                format!("nameserver {}\nnameserver {}", dns, self.cluster_dns)
-                            }
-                            None => format!("nameserver {}", self.cluster_dns),
-                        };
-                        format!(
-                            "{}\nsearch {}.svc.{} svc.{} {}\noptions ndots:5\n",
-                            nameservers,
-                            namespace,
-                            self.cluster_domain,
-                            self.cluster_domain,
-                            self.cluster_domain
-                        )
-                    }
-                }
-            };
-
-            // Apply dnsConfig overrides (nameservers, searches, options)
-            let final_content =
-                if let Some(dns_config) = pod.spec.as_ref().and_then(|s| s.dns_config.as_ref()) {
-                    let mut nameservers: Vec<String> = Vec::new();
-                    let mut searches: Vec<String> = Vec::new();
-                    let mut options: Vec<String> = Vec::new();
-
-                    // Parse existing content
-                    for line in resolv_conf_content.lines() {
-                        let line = line.trim();
-                        if let Some(rest) = line.strip_prefix("nameserver ") {
-                            nameservers.push(rest.to_string());
-                        } else if let Some(rest) = line.strip_prefix("search ") {
-                            for domain in rest.split_whitespace() {
-                                searches.push(domain.to_string());
-                            }
-                        } else if let Some(rest) = line.strip_prefix("options ") {
-                            for opt in rest.split_whitespace() {
-                                options.push(opt.to_string());
-                            }
-                        }
-                    }
-
-                    // Prepend custom nameservers
-                    if let Some(ref custom_ns) = dns_config.nameservers {
-                        let mut merged = custom_ns.clone();
-                        for ns in &nameservers {
-                            if !merged.contains(ns) {
-                                merged.push(ns.clone());
-                            }
-                        }
-                        nameservers = merged;
-                    }
-
-                    // Add/replace custom search domains
-                    if let Some(ref custom_searches) = dns_config.searches {
-                        let mut merged = custom_searches.clone();
-                        for s in &searches {
-                            if !merged.contains(s) {
-                                merged.push(s.clone());
-                            }
-                        }
-                        searches = merged;
-                    }
-
-                    // Add custom options
-                    if let Some(ref custom_opts) = dns_config.options {
-                        for opt in custom_opts {
-                            let opt_str = if let Some(ref val) = opt.value {
-                                format!("{}:{}", opt.name, val)
-                            } else {
-                                opt.name.clone()
-                            };
-                            // Replace existing option with same name
-                            let opt_name = opt.name.as_str();
-                            options.retain(|o| !o.starts_with(opt_name));
-                            options.push(opt_str);
-                        }
-                    }
-
-                    let mut result = String::new();
-                    for ns in &nameservers {
-                        result.push_str(&format!("nameserver {}\n", ns));
-                    }
-                    if !searches.is_empty() {
-                        result.push_str(&format!("search {}\n", searches.join(" ")));
-                    }
-                    if !options.is_empty() {
-                        result.push_str(&format!("options {}\n", options.join(" ")));
-                    }
-                    result
-                } else {
-                    resolv_conf_content
-                };
-
-            if !final_content.is_empty() {
-                let resolv_conf_path =
-                    format!("{}/{}/resolv.conf", self.volumes_base_path, pod_name);
-
-                // Create directory if it doesn't exist
-                std::fs::create_dir_all(format!("{}/{}", self.volumes_base_path, pod_name))
-                    .context("Failed to create pod directory for resolv.conf")?;
-
-                // Write custom resolv.conf
-                std::fs::write(&resolv_conf_path, &final_content).with_context(|| {
-                    format!("Failed to write custom resolv.conf for pod {}", pod_name)
-                })?;
-
-                // Mount custom resolv.conf into container (avoid duplicate mounts)
-                if !binds.iter().any(|b| b.contains(":/etc/resolv.conf")) {
-                    let suffix = if self.backend.manages_pod_network() {
-                        ",z"
-                    } else {
-                        ""
-                    };
-                    binds.push(format!("{resolv_conf_path}:/etc/resolv.conf:ro{suffix}"));
-                }
-                info!(
-                    "Mounted custom resolv.conf for pod {} (dns_policy={})",
-                    pod_name, dns_policy
-                );
-            } else {
-                debug!(
-                    "DNS policy '{}' with no content — not mounting resolv.conf for pod {}",
-                    dns_policy, pod_name
-                );
-            }
+            let suffix = if self.relabel_pod_volumes { ",z" } else { "" };
+            binds.push(format!("{}:/etc/resolv.conf:ro{suffix}", path.display()));
         }
 
         // Mount /etc/hosts if a pod-specific hosts file was created,
@@ -4658,24 +4477,8 @@ impl ContainerRuntime {
             // DNS is inherited from the pause container's network namespace
             (None, None, None)
         } else {
-            info!(
-                "Configuring DNS for container {} in namespace {}",
-                container.name, namespace
-            );
-            let servers = vec![self.cluster_dns.clone()];
-            let search_domains = vec![
-                format!("{}.svc.{}", namespace, self.cluster_domain),
-                format!("svc.{}", self.cluster_domain),
-                self.cluster_domain.clone(),
-            ];
-            // Add ndots:5 to match Kubernetes default DNS behavior
-            // This tells the resolver to try search domains after 5 dots in the query
-            let options = vec!["ndots:5".to_string()];
-            info!(
-                "DNS servers: {:?}, search domains: {:?}, options: {:?}",
-                servers, search_domains, options
-            );
-            (Some(servers), Some(search_domains), Some(options))
+            let dns = DnsConfig::for_pod(pod, &self.cluster_dns, &self.cluster_domain);
+            (Some(dns.servers), Some(dns.searches), Some(dns.options))
         };
 
         // Parse resource limits for container cgroup enforcement
@@ -9850,170 +9653,6 @@ mod tests {
         assert!(enable);
     }
 
-    // --- DNS policy tests ---
-
-    #[test]
-    fn test_dns_policy_default_is_cluster_first() {
-        let pod = make_pod("test", "default", None, None);
-        let dns_policy = pod
-            .spec
-            .as_ref()
-            .and_then(|s| s.dns_policy.as_deref())
-            .unwrap_or("ClusterFirst");
-        assert_eq!(dns_policy, "ClusterFirst");
-    }
-
-    #[test]
-    fn test_dns_policy_none_produces_empty_content() {
-        let dns_policy = "None";
-        let content = match dns_policy {
-            "None" => String::new(),
-            _ => "nameserver 10.96.0.10\n".to_string(),
-        };
-        assert!(content.is_empty());
-    }
-
-    #[test]
-    fn test_dns_config_nameserver_prepend() {
-        use rusternetes_common::resources::pod::PodDNSConfig;
-
-        let dns_config = PodDNSConfig {
-            nameservers: Some(vec!["8.8.8.8".to_string()]),
-            searches: None,
-            options: None,
-        };
-
-        let existing = vec!["10.96.0.10".to_string()];
-        let mut merged = dns_config.nameservers.unwrap();
-        for ns in &existing {
-            if !merged.contains(ns) {
-                merged.push(ns.clone());
-            }
-        }
-
-        assert_eq!(merged, vec!["8.8.8.8", "10.96.0.10"]);
-    }
-
-    #[test]
-    fn test_dns_config_search_domains() {
-        use rusternetes_common::resources::pod::PodDNSConfig;
-
-        let dns_config = PodDNSConfig {
-            nameservers: None,
-            searches: Some(vec!["custom.local".to_string()]),
-            options: None,
-        };
-
-        let existing = vec!["default.svc.cluster.local".to_string()];
-        let mut merged = dns_config.searches.unwrap();
-        for s in &existing {
-            if !merged.contains(s) {
-                merged.push(s.clone());
-            }
-        }
-
-        assert_eq!(merged, vec!["custom.local", "default.svc.cluster.local"]);
-    }
-
-    #[test]
-    fn test_dns_config_options_with_value() {
-        use rusternetes_common::resources::pod::PodDNSConfigOption;
-
-        let opt = PodDNSConfigOption {
-            name: "ndots".to_string(),
-            value: Some("3".to_string()),
-        };
-
-        let opt_str = if let Some(ref val) = opt.value {
-            format!("{}:{}", opt.name, val)
-        } else {
-            opt.name.clone()
-        };
-
-        assert_eq!(opt_str, "ndots:3");
-    }
-
-    #[test]
-    fn test_dns_config_options_without_value() {
-        use rusternetes_common::resources::pod::PodDNSConfigOption;
-
-        let opt = PodDNSConfigOption {
-            name: "single-request-reopen".to_string(),
-            value: None,
-        };
-
-        let opt_str = if let Some(ref val) = opt.value {
-            format!("{}:{}", opt.name, val)
-        } else {
-            opt.name.clone()
-        };
-
-        assert_eq!(opt_str, "single-request-reopen");
-    }
-
-    #[test]
-    fn test_resolv_conf_parsing() {
-        let content = "nameserver 10.96.0.10\nsearch default.svc.cluster.local svc.cluster.local cluster.local\noptions ndots:5\n";
-
-        let mut nameservers = Vec::new();
-        let mut searches = Vec::new();
-        let mut options = Vec::new();
-
-        for line in content.lines() {
-            let line = line.trim();
-            if let Some(rest) = line.strip_prefix("nameserver ") {
-                nameservers.push(rest.to_string());
-            } else if let Some(rest) = line.strip_prefix("search ") {
-                for domain in rest.split_whitespace() {
-                    searches.push(domain.to_string());
-                }
-            } else if let Some(rest) = line.strip_prefix("options ") {
-                for opt in rest.split_whitespace() {
-                    options.push(opt.to_string());
-                }
-            }
-        }
-
-        assert_eq!(nameservers, vec!["10.96.0.10"]);
-        assert_eq!(
-            searches,
-            vec![
-                "default.svc.cluster.local",
-                "svc.cluster.local",
-                "cluster.local"
-            ]
-        );
-        assert_eq!(options, vec!["ndots:5"]);
-    }
-
-    #[test]
-    fn test_cluster_first_with_host_net_uses_cluster_dns() {
-        // ClusterFirstWithHostNet should use cluster DNS regardless of host network
-        let dns_policy = "ClusterFirstWithHostNet";
-        let is_host_network = true;
-        let cluster_dns = "10.96.0.10";
-
-        let uses_cluster_dns = match dns_policy {
-            "ClusterFirstWithHostNet" => true,          // always cluster DNS
-            "ClusterFirst" if is_host_network => false, // falls back to host DNS
-            "ClusterFirst" => true,
-            _ => false,
-        };
-
-        assert!(uses_cluster_dns);
-        assert_eq!(cluster_dns, "10.96.0.10");
-    }
-
-    #[test]
-    fn test_cluster_first_with_host_network_uses_host_dns() {
-        // ClusterFirst + hostNetwork=true should fall back to host DNS
-        let dns_policy = "ClusterFirst";
-        let is_host_network = true;
-
-        let uses_host_dns = dns_policy == "ClusterFirst" && is_host_network;
-        assert!(uses_host_dns);
-    }
-
     #[test]
     fn test_probe_timeout_zero_uses_default() {
         // K8s treats timeout_seconds=0 as "use default" (1s)
@@ -12222,10 +11861,123 @@ mod backend_tests {
         let docker = Arc::new(FakeBackend::new("Docker Engine - Community Engine"));
         let (runtime, _v) = runtime_with(docker).await;
         assert!(!runtime.supports_uts_container_mode);
+        assert!(!runtime.relabel_pod_volumes);
 
         let podman = Arc::new(FakeBackend::new("Podman Engine"));
         let (runtime, _v) = runtime_with(podman).await;
         assert!(runtime.supports_uts_container_mode);
+        assert!(runtime.relabel_pod_volumes);
+    }
+
+    #[tokio::test]
+    async fn pod_dns_policy_populates_pause_dns_and_mounts_resolv_conf() {
+        use rusternetes_common::resources::Pod;
+        use serde_json::json;
+        use std::collections::HashMap;
+
+        let docker = Arc::new(FakeBackend::new("Docker Engine - Community Engine"));
+        let (docker_rt, docker_vols) = runtime_with(docker.clone()).await;
+        let pod: Pod = serde_json::from_value(json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": {"name": "web", "namespace": "demo"},
+            "spec": {
+                "containers": [{"name": "app", "image": "example"}]
+            }
+        }))
+        .unwrap();
+
+        let _ = docker_rt.start_pause_container("web", &pod).await;
+        let container = &pod.spec.as_ref().unwrap().containers[0];
+        docker_rt
+            .start_container(&pod, container, &HashMap::new(), None, None, None)
+            .await
+            .unwrap();
+
+        let expected_resolv = docker_vols.path().join("web/resolv.conf");
+        assert_eq!(
+            std::fs::read_to_string(&expected_resolv).unwrap(),
+            "nameserver 10.96.0.10\n\
+             search demo.svc.cluster.local svc.cluster.local cluster.local\n\
+             options ndots:5\n"
+        );
+        {
+            let st = docker.state.lock().unwrap();
+            let pause_hc = st.containers["web_pause"]
+                .config
+                .host_config
+                .as_ref()
+                .unwrap();
+            assert_eq!(
+                pause_hc.dns.as_deref(),
+                Some(&["10.96.0.10".to_string()][..])
+            );
+            assert!(pause_hc.dns_search.is_none());
+            assert!(pause_hc.dns_options.is_none());
+
+            let app_binds = st.containers["web_app"]
+                .config
+                .host_config
+                .as_ref()
+                .unwrap()
+                .binds
+                .as_ref()
+                .unwrap();
+            assert!(
+                app_binds.contains(&format!(
+                    "{}:/etc/resolv.conf:ro",
+                    expected_resolv.display()
+                )),
+                "{app_binds:?}"
+            );
+        }
+
+        let podman = Arc::new(FakeBackend::new("Podman Engine"));
+        let (podman_rt, podman_vols) = runtime_with(podman.clone()).await;
+        let custom_pod: Pod = serde_json::from_value(json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": {"name": "custom", "namespace": "demo"},
+            "spec": {
+                "dnsPolicy": "None",
+                "dnsConfig": {
+                    "nameservers": ["192.0.2.53"],
+                    "searches": ["edge.local"],
+                    "options": [{"name": "ndots", "value": "2"}]
+                },
+                "containers": [{"name": "app", "image": "example"}]
+            }
+        }))
+        .unwrap();
+
+        let _ = podman_rt.start_pause_container("custom", &custom_pod).await;
+        let container = &custom_pod.spec.as_ref().unwrap().containers[0];
+        podman_rt
+            .start_container(&custom_pod, container, &HashMap::new(), None, None, None)
+            .await
+            .unwrap();
+
+        let custom_resolv = podman_vols.path().join("custom/resolv.conf");
+        assert_eq!(
+            std::fs::read_to_string(&custom_resolv).unwrap(),
+            "nameserver 192.0.2.53\nsearch edge.local\noptions ndots:2\n"
+        );
+        let st = podman.state.lock().unwrap();
+        let app_binds = st.containers["custom_app"]
+            .config
+            .host_config
+            .as_ref()
+            .unwrap()
+            .binds
+            .as_ref()
+            .unwrap();
+        assert!(
+            app_binds.contains(&format!(
+                "{}:/etc/resolv.conf:ro,z",
+                custom_resolv.display()
+            )),
+            "{app_binds:?}"
+        );
     }
 
     #[tokio::test]
