@@ -14,6 +14,7 @@ use rusternetes_storage::{StorageBackend, StorageConfig};
 use std::sync::Arc;
 use tracing::{error, info, Level};
 
+mod backup;
 mod dns;
 
 #[derive(Parser, Debug)]
@@ -21,6 +22,9 @@ mod dns;
 #[command(about = "Rusternetes — all-in-one Kubernetes in a single binary")]
 #[command(version)]
 struct Args {
+    #[command(subcommand)]
+    command: Option<backup::BackupCommand>,
+
     /// Storage backend: "sqlite", "etcd", "redis", or "redb"
     #[arg(long, default_value = "sqlite")]
     storage_backend: String,
@@ -169,7 +173,10 @@ fn main() -> Result<()> {
 }
 
 async fn run() -> Result<()> {
-    let args = Args::parse();
+    let mut args = Args::parse();
+    if let Some(command) = args.command.take() {
+        return command.run().await;
+    }
 
     let level = match args.log_level.as_str() {
         "trace" => Level::TRACE,
@@ -183,6 +190,9 @@ async fn run() -> Result<()> {
     tracing_subscriber::fmt().with_max_level(level).init();
 
     info!("Starting Rusternetes (all-in-one)");
+
+    let _backup_guard =
+        backup::server_guard(&args.storage_backend, &args.data_dir, &args.volume_dir)?;
 
     // Initialize storage — all components share one instance
     let storage_config = match args.storage_backend.as_str() {
