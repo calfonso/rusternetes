@@ -115,6 +115,7 @@ pub async fn execute(
                 match fmt.as_str() {
                     "json" => println!("{}", serde_json::to_string_pretty(&result)?),
                     "yaml" => println!("{}", serde_yaml::to_string(&result)?),
+                    "kyaml" => print!("{}", crate::kyaml::to_kyaml(&result)?),
                     _ => println!("{}", serde_json::to_string_pretty(&result)?),
                 }
             } else {

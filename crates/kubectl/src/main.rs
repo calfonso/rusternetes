@@ -1,6 +1,7 @@
 mod client;
 mod commands;
 mod kubeconfig;
+pub mod kyaml;
 mod types;
 mod websocket;
 
@@ -14,7 +15,7 @@ use types::{
 };
 
 #[derive(Parser)]
-#[command(name = "kubectl")]
+#[command(name = "kubectl", disable_help_subcommand = true)]
 #[command(about = "Rusternetes kubectl - Command line tool for Rusternetes")]
 struct Cli {
     /// Path to kubeconfig file
@@ -59,7 +60,7 @@ enum Commands {
         #[arg(short = 'A', long)]
         all_namespaces: bool,
 
-        /// Output format (json, yaml, wide, name, custom-columns, jsonpath, go-template)
+        /// Output format (json, yaml, kyaml, wide, name, custom-columns, jsonpath, go-template)
         #[arg(short = 'o', long)]
         output: Option<String>,
 
@@ -246,6 +247,14 @@ enum Commands {
         /// Perform a dry run (client or server)
         #[arg(long)]
         dry_run: Option<String>,
+
+        /// Deprecated: Filename, directory, or URL to files identifying the resource to run
+        #[arg(short = 'f', long = "filename")]
+        filename: Vec<String>,
+
+        /// Output format (json, yaml, kyaml)
+        #[arg(short = 'o', long)]
+        output: Option<String>,
 
         /// Extra arguments (command or args for the container)
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
@@ -1239,6 +1248,8 @@ async fn main() -> Result<()> {
             namespace,
             command,
             dry_run,
+            filename,
+            output,
             extra_args,
         } => {
             // Split extra_args into command vs args based on --command flag
@@ -1247,7 +1258,7 @@ async fn main() -> Result<()> {
             } else {
                 ([].as_slice(), extra_args.as_slice())
             };
-            commands::run::execute(
+            commands::run::execute_with_options(
                 &client,
                 &name,
                 namespace.as_deref().unwrap_or(&default_namespace),
@@ -1259,6 +1270,8 @@ async fn main() -> Result<()> {
                 cmd_args,
                 container_args,
                 dry_run.as_deref(),
+                &filename,
+                output.as_deref(),
             )
             .await?;
         }

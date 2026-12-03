@@ -35,6 +35,8 @@ pub async fn execute(
     // Convert to desired format
     let content = if output_format == "json" {
         serde_json::to_string_pretty(&resource)?
+    } else if output_format == "kyaml" {
+        crate::kyaml::to_kyaml(&resource)?
     } else {
         serde_yaml::to_string(&resource)?
     };

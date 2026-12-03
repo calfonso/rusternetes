@@ -117,6 +117,14 @@ pub async fn execute(
             });
             println!("{}", serde_yaml::to_string(&output_list)?);
         }
+        Some("kyaml") => {
+            let output_list = serde_json::json!({
+                "apiVersion": "v1",
+                "kind": "EventList",
+                "items": sorted,
+            });
+            print!("{}", crate::kyaml::to_kyaml(&output_list)?);
+        }
         _ => {
             // Table output
             if !no_headers {
