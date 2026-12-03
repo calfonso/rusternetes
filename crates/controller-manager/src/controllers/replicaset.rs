@@ -234,6 +234,10 @@ impl<S: Storage + 'static> ReplicaSetController<S> {
             .as_deref()
             .unwrap_or("default");
 
+        if super::namespace::namespace_is_terminating(self.storage.as_ref(), namespace).await? {
+            return Ok(());
+        }
+
         debug!(
             "Reconciling replicaset: {}/{}",
             namespace, replicaset.metadata.name
@@ -781,6 +785,36 @@ mod tests {
                 phase: Some(Phase::Running),
                 ..Default::default()
             }),
+        }
+    }
+
+    #[tokio::test]
+    async fn replicaset_cannot_replenish_terminating_namespace() {
+        use rusternetes_common::resources::Namespace;
+
+        let storage = Arc::new(MemoryStorage::new());
+        let controller = ReplicaSetController::new(storage.clone(), 10);
+        let rs = make_replicaset("test", make_labels(&[("app", "test")]), 1);
+        let key = "/registry/namespaces/default";
+        let mut ns = Namespace::new("default");
+
+        for mark_timestamp in [true, false] {
+            ns.metadata.deletion_timestamp = mark_timestamp.then(chrono::Utc::now);
+            ns.status.as_mut().unwrap().phase = Some(if mark_timestamp {
+                Phase::Active
+            } else {
+                Phase::Terminating
+            });
+            storage.create(key, &ns).await.unwrap();
+
+            controller.reconcile_replicaset(&rs).await.unwrap();
+
+            assert!(storage
+                .list::<Pod>("/registry/pods/default/")
+                .await
+                .unwrap()
+                .is_empty());
+            storage.delete(key).await.unwrap();
         }
     }
 

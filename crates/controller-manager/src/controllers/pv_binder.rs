@@ -1,11 +1,12 @@
 use anyhow::{Context, Result};
 use rusternetes_common::resources::volume::{
-    HostPathType, PersistentVolumeClaimPhase, PersistentVolumeClaimStatus, PersistentVolumePhase,
-    PersistentVolumeReclaimPolicy,
+    HostPathType, PersistentVolumeClaimCondition, PersistentVolumeClaimPhase,
+    PersistentVolumeClaimStatus, PersistentVolumePhase, PersistentVolumeReclaimPolicy,
 };
 use rusternetes_common::resources::{
-    PersistentVolume, PersistentVolumeClaim, PersistentVolumeStatus,
+    PersistentVolume, PersistentVolumeClaim, PersistentVolumeStatus, Pod,
 };
+use rusternetes_common::types::Phase;
 use rusternetes_common::Error;
 use rusternetes_storage::{build_key, extract_key, Storage, WorkQueue};
 use std::path::{Path, PathBuf};
@@ -62,6 +63,14 @@ impl<S: Storage + 'static> PVBinderController<S> {
                     continue;
                 }
             };
+            let mut pods = match self.storage.watch("/registry/pods/").await {
+                Ok(watch) => watch,
+                Err(e) => {
+                    warn!("Failed to establish Pod watch: {e}");
+                    time::sleep(Duration::from_secs(5)).await;
+                    continue;
+                }
+            };
 
             let mut resync = tokio::time::interval(std::time::Duration::from_secs(30));
             resync.tick().await;
@@ -83,6 +92,24 @@ impl<S: Storage + 'static> PVBinderController<S> {
                                 tracing::warn!("Watch stream ended, reconnecting");
                                 watch_broken = true;
                             }
+                        }
+                    }
+                    event = pods.next() => {
+                        use rusternetes_storage::WatchEvent::{Added, Modified, Deleted};
+                        match event {
+                            Some(Ok(Added(_, value) | Modified(_, value) | Deleted(_, value))) => {
+                                if let Ok(pod) = serde_json::from_str::<Pod>(&value) {
+                                    let ns = pod.metadata.namespace.as_deref().unwrap_or("default");
+                                    for volume in pod.spec.iter().flat_map(|s| s.volumes.iter().flatten()) {
+                                        if let Some(claim) = &volume.persistent_volume_claim {
+                                            queue.add(format!("persistentvolumeclaims/{ns}/{}", claim.claim_name)).await;
+                                        } else if volume.ephemeral.is_some() {
+                                            queue.add(format!("persistentvolumeclaims/{ns}/{}-{}", pod.metadata.name, volume.name)).await;
+                                        }
+                                    }
+                                }
+                            }
+                            _ => watch_broken = true,
                         }
                     }
                     _ = resync.tick() => {
@@ -257,9 +284,12 @@ impl<S: Storage + 'static> PVBinderController<S> {
         let pvc_name = &pvc.metadata.name;
         let namespace = pvc.metadata.namespace.as_deref().unwrap_or("default");
 
-        // Skip if already bound
-        if pvc.spec.volume_name.is_some() {
+        if pvc.metadata.deletion_timestamp.is_some() {
             return Ok(());
+        }
+
+        if pvc.spec.volume_name.is_some() {
+            return self.reconcile_claim_usage(pvc).await;
         }
 
         let pvc_spec = &pvc.spec;
@@ -356,16 +386,101 @@ impl<S: Storage + 'static> PVBinderController<S> {
             });
 
             let pvc_key = build_key("persistentvolumeclaims", Some(namespace), pvc_name);
-            self.storage.update(&pvc_key, pvc).await?;
+            let mut saved = self.storage.update(&pvc_key, pvc).await?;
 
             info!(
                 "Successfully bound PVC {}/{} to PV {}",
                 namespace, pvc_name, pv.metadata.name
             );
-            return Ok(());
+            return self.reconcile_claim_usage(&mut saved).await;
         }
 
         debug!("No matching PV found for PVC {}/{}", namespace, pvc_name);
+        Ok(())
+    }
+
+    async fn reconcile_claim_usage(&self, pvc: &mut PersistentVolumeClaim) -> Result<()> {
+        let Some(status) = pvc.status.as_mut() else {
+            return Ok(());
+        };
+        if status.phase != PersistentVolumeClaimPhase::Bound {
+            return Ok(());
+        }
+
+        let namespace = pvc.metadata.namespace.as_deref().unwrap_or("default");
+        let prefix = rusternetes_storage::build_prefix("pods", Some(namespace));
+        let pods: Vec<Pod> = self.storage.list(&prefix).await?;
+        let used =
+            pods.iter().any(|pod| {
+                if matches!(
+                    pod.status.as_ref().and_then(|s| s.phase.as_ref()),
+                    Some(Phase::Succeeded | Phase::Failed)
+                ) {
+                    return false;
+                }
+                pod.spec
+                    .iter()
+                    .flat_map(|spec| spec.volumes.iter().flatten())
+                    .any(|volume| {
+                        volume
+                            .persistent_volume_claim
+                            .as_ref()
+                            .is_some_and(|claim| claim.claim_name == pvc.metadata.name)
+                            || (volume.ephemeral.is_some()
+                                && format!("{}-{}", pod.metadata.name, volume.name)
+                                    == pvc.metadata.name
+                                && pvc.metadata.owner_references.iter().flatten().any(|owner| {
+                                    owner.kind == "Pod" && owner.uid == pod.metadata.uid
+                                }))
+                    })
+            });
+
+        let (value, reason, message) = if used {
+            (
+                "False",
+                "PodUsingPVC",
+                "A pod is currently referencing this PVC",
+            )
+        } else {
+            (
+                "True",
+                "NoPodsUsingPVC",
+                "No pods are currently referencing this PVC",
+            )
+        };
+        let conditions = status.conditions.get_or_insert_with(Vec::new);
+        let existing = conditions
+            .iter_mut()
+            .find(|condition| condition.r#type == "Unused");
+        if existing
+            .as_ref()
+            .is_some_and(|condition| condition.status == value)
+        {
+            return Ok(());
+        }
+
+        let condition = PersistentVolumeClaimCondition {
+            r#type: "Unused".into(),
+            status: value.into(),
+            reason: Some(reason.into()),
+            message: Some(message.into()),
+            last_transition_time: Some(rusternetes_common::time::k8s_time::format(
+                &chrono::Utc::now(),
+            )),
+            last_probe_time: None,
+        };
+        if let Some(existing) = existing {
+            *existing = condition;
+        } else {
+            conditions.push(condition);
+        }
+
+        let key = build_key(
+            "persistentvolumeclaims",
+            Some(namespace),
+            &pvc.metadata.name,
+        );
+        self.storage.update(&key, pvc).await?;
         Ok(())
     }
 
@@ -491,6 +606,55 @@ async fn remove_dynamic_directory(root: &Path, path: &Path) -> Result<()> {
 mod tests {
     use super::*;
     use rusternetes_storage::memory::MemoryStorage;
+
+    #[tokio::test]
+    async fn bound_pvc_unused_condition_tracks_live_pods_and_preserves_other_conditions() {
+        let storage = Arc::new(rusternetes_storage::MemoryStorage::new());
+        let controller = PVBinderController::new(storage.clone());
+        let key = "/registry/persistentvolumeclaims/default/claim";
+        let mut claim: PersistentVolumeClaim = serde_json::from_value(serde_json::json!({
+            "apiVersion": "v1",
+            "kind": "PersistentVolumeClaim",
+            "metadata": {"name": "claim", "namespace": "default"},
+            "spec": {"volumeName": "volume", "accessModes": ["ReadWriteOnce"], "resources": {}},
+            "status": {"phase": "Bound", "conditions": [{"type": "Resizing", "status": "True"}]}
+        }))
+        .unwrap();
+        storage.create(key, &claim).await.unwrap();
+
+        controller.bind_pvc(&mut claim).await.unwrap();
+        let read_conditions = |pvc: PersistentVolumeClaim| pvc.status.unwrap().conditions.unwrap();
+        let unused = read_conditions(storage.get(key).await.unwrap());
+        assert_eq!(unused[1].status, "True");
+        assert_eq!(unused[0].r#type, "Resizing");
+
+        let pod_key = "/registry/pods/default/pod";
+        let pod = serde_json::json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": {"name": "pod", "namespace": "default"},
+            "spec": {
+                "containers": [{"name": "test", "image": "pause"}],
+                "volumes": [{"name": "volume", "persistentVolumeClaim": {"claimName": "claim"}}]
+            }
+        });
+        storage.create(pod_key, &pod).await.unwrap();
+        let mut claim = storage.get(key).await.unwrap();
+
+        controller.bind_pvc(&mut claim).await.unwrap();
+        let used = read_conditions(storage.get(key).await.unwrap());
+        assert_eq!(used[1].status, "False");
+
+        let mut pod: serde_json::Value = storage.get(pod_key).await.unwrap();
+        pod["status"] = serde_json::json!({"phase": "Succeeded"});
+        storage.update(pod_key, &pod).await.unwrap();
+        let mut claim = storage.get(key).await.unwrap();
+
+        controller.bind_pvc(&mut claim).await.unwrap();
+        let unused_again = read_conditions(storage.get(key).await.unwrap());
+        assert_eq!(unused_again[1].reason.as_deref(), Some("NoPodsUsingPVC"));
+        assert!(unused_again[1].last_transition_time.is_some());
+    }
 
     #[cfg(unix)]
     #[tokio::test]

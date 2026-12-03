@@ -161,7 +161,7 @@ impl<S: Storage + 'static> GarbageCollector<S> {
         // Process resources with deletion timestamp
         let being_deleted: Vec<_> = all_resources
             .iter()
-            .filter(|r| r.metadata.is_being_deleted())
+            .filter(|r| r.resource_type != "namespaces" && r.metadata.is_being_deleted())
             .collect();
 
         for resource in being_deleted {

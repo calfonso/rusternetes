@@ -217,6 +217,10 @@ impl<S: Storage + 'static> JobController<S> {
             return Ok(());
         }
 
+        if super::namespace::namespace_is_terminating(self.storage.as_ref(), namespace).await? {
+            return Ok(());
+        }
+
         debug!("Reconciling Job {}/{}", namespace, name);
 
         // For completed/failed jobs, still update terminating count

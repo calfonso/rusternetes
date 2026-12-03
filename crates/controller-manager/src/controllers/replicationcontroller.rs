@@ -369,6 +369,10 @@ impl<S: Storage + 'static> ReplicationControllerController<S> {
 
         let mut create_failure: Option<String> = None;
         if current_replicas < desired_replicas {
+            if super::namespace::namespace_is_terminating(self.storage.as_ref(), namespace).await? {
+                return Ok(());
+            }
+
             // Need to create more pods
             let to_create = desired_replicas - current_replicas;
             for i in 0..to_create {

@@ -289,6 +289,10 @@ impl<S: Storage + 'static> DeploymentController<S> {
             .as_deref()
             .unwrap_or("default");
 
+        if super::namespace::namespace_is_terminating(self.storage.as_ref(), namespace).await? {
+            return Ok(());
+        }
+
         // K8s deployment controller skips reconciliation for deleted deployments.
         // The GC handles cascade/orphan deletion via finalizers.
         // K8s ref: pkg/controller/deployment/deployment_controller.go — syncDeployment
@@ -643,23 +647,6 @@ impl<S: Storage + 'static> DeploymentController<S> {
                 return self.update_deployment_status(deployment).await;
             }
 
-            // Saturated new RS but old RSes still have pods — scale them down.
-            // K8s ref: sync.go:320-327 — IsSaturated check. Reachable only
-            // when not paused and not a scaling event (those return early
-            // above), so no extra guard needed.
-            if active_replicas >= desired_replicas && old_rs_total > 0 {
-                // New RS is saturated — scale all old RSes to 0
-                for rs in owned_replicasets.iter() {
-                    if rs.metadata.name != active_name && rs.spec.replicas > 0 {
-                        info!(
-                            "Saturated new RS: scaling down old ReplicaSet {}/{} to 0",
-                            namespace, rs.metadata.name
-                        );
-                        self.update_replicaset_replicas(rs, 0).await?;
-                    }
-                }
-            }
-
             if is_rolling_update && active_replicas < desired_replicas && old_rs_total > 0 {
                 // Rolling update in progress: gradually scale new RS up and old RS down.
                 // K8s ref: pkg/controller/deployment/rolling.go — rolloutRolling()
@@ -695,74 +682,16 @@ impl<S: Storage + 'static> DeploymentController<S> {
                     .await?;
                 }
 
-                // K8s reconcileOldReplicaSets (rolling.go:86-132):
-                // maxScaledDown = allPodsCount - minAvailable - newRSUnavailablePodCount
-                // Uses RS status.AvailableReplicas for availability counts.
-                // This prevents over-aggressive scale-down when new pods aren't ready.
-                //
-                // Count available replicas from all RSes (status-based, matching K8s).
-                // Fall back to counting pods directly if RS status is not yet populated.
-                let mut all_available: i32 = 0;
-                for rs in &owned_replicasets {
-                    all_available += if let Some(status) = &rs.status {
-                        status.available_replicas
-                    } else {
-                        // Fall back to pod count
-                        self.count_available_pods_for_rs(&rs.metadata.name, namespace)
-                            .await
-                    };
-                }
-                let _all_available = all_available;
-
-                // New RS unavailable count = newRS.Spec.Replicas - newRS.Status.AvailableReplicas
-                let new_rs_available = if let Some(new_rs) = owned_replicasets
-                    .iter()
-                    .find(|rs| rs.metadata.name == active_name)
-                {
-                    if let Some(status) = &new_rs.status {
-                        status.available_replicas
-                    } else {
-                        self.count_available_pods_for_rs(&active_name, namespace)
-                            .await
-                    }
-                } else {
-                    0
-                };
-                let new_rs_unavailable = (new_active_replicas - new_rs_available).max(0);
-
-                // allPodsCount uses the updated count after scaling up
-                let all_pods_count: i32 = owned_replicasets
-                    .iter()
-                    .map(|rs| {
-                        if rs.metadata.name == active_name {
-                            new_active_replicas // Use the just-scaled-up count
-                        } else {
-                            rs.spec.replicas
-                        }
-                    })
-                    .sum();
-
-                let max_scaled_down = (all_pods_count - min_available - new_rs_unavailable).max(0);
-                let scale_down_by = max_scaled_down.min(old_rs_total);
-
-                if scale_down_by > 0 {
-                    let mut remaining_to_remove = scale_down_by;
-                    for rs in owned_replicasets.iter() {
-                        if rs.metadata.name != active_name
-                            && rs.spec.replicas > 0
-                            && remaining_to_remove > 0
-                        {
-                            let remove_from_this = rs.spec.replicas.min(remaining_to_remove);
-                            let new_replicas = rs.spec.replicas - remove_from_this;
-                            info!(
-                                "Rolling update: scaling down old ReplicaSet {}/{} from {} to {}",
-                                namespace, rs.metadata.name, rs.spec.replicas, new_replicas
-                            );
-                            self.update_replicaset_replicas(rs, new_replicas).await?;
-                            remaining_to_remove -= remove_from_this;
-                        }
-                    }
-                }
+                self.scale_down_old_replica_sets(
+                    &owned_replicasets,
+                    Some(&active_name),
+                    active
+                        .status
+                        .as_ref()
+                        .map_or(0, |status| status.available_replicas),
+                    min_available,
+                )
+                .await?;
             } else {
                 // No rolling update needed (or already at desired), just ensure correct count
                 if active_replicas != desired_replicas {
@@ -781,40 +710,17 @@ impl<S: Storage + 'static> DeploymentController<S> {
                     .await?;
                 }
 
-                // Scale down old ReplicaSets gradually — only remove old pods
-                // when the new RS has enough available replicas to maintain
-                // the minimum availability guarantee.
-                // K8s ref: pkg/controller/deployment/rolling.go — reconcileOldReplicaSets
-                let new_rs_available = self
-                    .count_available_pods_for_rs(&active_name, namespace)
-                    .await;
-                let min_available = (desired_replicas - max_unavailable).max(0);
-                let mut can_scale_down = (new_rs_available - min_available).max(0);
-                // When new RS is fully available, ensure old RSes are scaled to 0
-                // even if maxUnavailable rounds to 0 (e.g., 25% of 1 = 0)
-                if new_rs_available >= desired_replicas && old_rs_total > 0 && can_scale_down == 0 {
-                    can_scale_down = old_rs_total; // Force scale down all old RSes
-                }
-
-                if can_scale_down > 0 {
-                    let mut remaining = can_scale_down;
-                    for rs in owned_replicasets.iter() {
-                        if rs.metadata.name != active_name && rs.spec.replicas > 0 && remaining > 0
-                        {
-                            let remove = rs.spec.replicas.min(remaining);
-                            let new_replicas = rs.spec.replicas - remove;
-                            info!(
-                                "Scaling down old ReplicaSet {}/{} from {} to {} (available={})",
-                                namespace,
-                                rs.metadata.name,
-                                rs.spec.replicas,
-                                new_replicas,
-                                new_rs_available
-                            );
-                            self.update_replicaset_replicas(rs, new_replicas).await?;
-                            remaining -= remove;
-                        }
-                    }
+                if is_rolling_update {
+                    self.scale_down_old_replica_sets(
+                        &owned_replicasets,
+                        Some(&active_name),
+                        active
+                            .status
+                            .as_ref()
+                            .map_or(0, |status| status.available_replicas),
+                        (desired_replicas - max_unavailable).max(0),
+                    )
+                    .await?;
                 }
             }
         } else {
@@ -885,29 +791,13 @@ impl<S: Storage + 'static> DeploymentController<S> {
                 self.create_replicaset_with_replicas(deployment, initial_replicas)
                     .await?;
 
-                // K8s reconcileOldReplicaSets (rolling.go:86-132):
-                // maxScaledDown = allPodsCount - minAvailable - newRSUnavailablePodCount
-                // Since new RS was just created, all its pods are unavailable.
-                // newRSUnavailablePodCount = initial_replicas (none are available yet)
-                let min_available = (desired_replicas - max_unavailable).max(0);
-                let all_pods_count = old_rs_total + initial_replicas;
-                let new_rs_unavailable = initial_replicas; // Just created, none available yet
-                let max_scaled_down = (all_pods_count - min_available - new_rs_unavailable).max(0);
-                let scale_down_by = max_scaled_down.min(old_rs_total);
-
-                let mut remaining_to_remove = scale_down_by;
-                for rs in owned_replicasets.iter() {
-                    if rs.spec.replicas > 0 && remaining_to_remove > 0 {
-                        let remove_from_this = rs.spec.replicas.min(remaining_to_remove);
-                        let new_replicas = rs.spec.replicas - remove_from_this;
-                        info!(
-                            "Rolling update: scaling down old ReplicaSet {}/{} from {} to {}",
-                            namespace, rs.metadata.name, rs.spec.replicas, new_replicas
-                        );
-                        self.update_replicaset_replicas(rs, new_replicas).await?;
-                        remaining_to_remove -= remove_from_this;
-                    }
-                }
+                self.scale_down_old_replica_sets(
+                    &owned_replicasets,
+                    None,
+                    0,
+                    (desired_replicas - max_unavailable).max(0),
+                )
+                .await?;
             } else {
                 // No old RSs: create at full desired count
                 self.create_replicaset(deployment).await?;
@@ -1373,14 +1263,13 @@ impl<S: Storage + 'static> DeploymentController<S> {
 
         // IsSaturated: when the new RS owns all the desired replicas and is
         // fully available, scale every old RS down to 0. K8s checks the
-        // desired-replicas annotation + status.available_replicas; we mirror
-        // that, falling back to spec.replicas when status isn't populated yet.
+        // desired-replicas annotation + status.available_replicas.
         if let Some(new_rs) = active_rs {
             let new_rs_available = new_rs
                 .status
                 .as_ref()
                 .map(|s| s.available_replicas)
-                .unwrap_or(new_rs.spec.replicas);
+                .unwrap_or_default();
             let new_rs_annotated_desired = new_rs
                 .metadata
                 .annotations
@@ -1604,33 +1493,52 @@ impl<S: Storage + 'static> DeploymentController<S> {
         Ok(())
     }
 
-    /// Count pods that are Ready for a given ReplicaSet
-    async fn count_available_pods_for_rs(&self, rs_name: &str, namespace: &str) -> i32 {
-        let pod_prefix = build_prefix("pods", Some(namespace));
-        let pods: Vec<Pod> = self.storage.list(&pod_prefix).await.unwrap_or_default();
-        pods.iter()
-            .filter(|pod| {
-                // Pod must be owned by this RS
-                let owned = pod
-                    .metadata
-                    .owner_references
-                    .as_ref()
-                    .map(|refs| refs.iter().any(|r| r.name == rs_name))
-                    .unwrap_or(false);
-                if !owned {
-                    return false;
-                }
-                // Pod must be Ready
-                pod.status
-                    .as_ref()
-                    .and_then(|s| s.conditions.as_ref())
-                    .map(|c| {
-                        c.iter()
-                            .any(|cond| cond.condition_type == "Ready" && cond.status == "True")
-                    })
-                    .unwrap_or(false)
-            })
-            .count() as i32
+    async fn scale_down_old_replica_sets(
+        &self,
+        sets: &[ReplicaSet],
+        active_name: Option<&str>,
+        new_available: i32,
+        min_available: i32,
+    ) -> rusternetes_common::Result<()> {
+        let mut old: Vec<_> = sets
+            .iter()
+            .filter(|rs| Some(rs.metadata.name.as_str()) != active_name && rs.spec.replicas > 0)
+            .collect();
+        old.sort_by_key(|rs| (rs.metadata.creation_timestamp, &rs.metadata.name));
+
+        let mut old_counts = Vec::with_capacity(old.len());
+        for rs in old {
+            let available = rs
+                .status
+                .as_ref()
+                .map_or(0, |status| status.available_replicas)
+                .clamp(0, rs.spec.replicas);
+            old_counts.push((rs, rs.spec.replicas - available, available));
+        }
+
+        // Clear unhealthy old replicas first, freeing surge capacity on rollover.
+        // Never remove a healthy old replica if it would break minimum availability.
+        let old_total: i32 = old_counts
+            .iter()
+            .map(|(_, unhealthy, available)| unhealthy + available)
+            .sum();
+        let available_total: i32 = old_counts.iter().map(|(_, _, available)| available).sum();
+        let mut unhealthy_budget = (old_total + new_available - min_available).max(0);
+        let mut healthy_budget = (available_total + new_available - min_available).max(0);
+
+        for (rs, unhealthy, available) in old_counts {
+            let remove_unhealthy = unhealthy.min(unhealthy_budget);
+            let remove_healthy = available.min(healthy_budget);
+            let remaining = rs.spec.replicas - remove_unhealthy - remove_healthy;
+
+            if remaining != rs.spec.replicas {
+                self.update_replicaset_replicas(rs, remaining).await?;
+                unhealthy_budget -= remove_unhealthy;
+                healthy_budget -= remove_healthy;
+            }
+        }
+
+        Ok(())
     }
 
     async fn update_deployment_status(
@@ -1988,6 +1896,61 @@ impl<S: Storage + 'static> DeploymentController<S> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn rollover_removes_unavailable_old_set_before_the_available_one() {
+        let storage = Arc::new(rusternetes_storage::memory::MemoryStorage::new());
+        let controller = DeploymentController::new(storage.clone(), 10);
+        let make_old = |name: &str, available: i32| -> ReplicaSet {
+            serde_json::from_value(serde_json::json!({
+                "apiVersion": "apps/v1",
+                "kind": "ReplicaSet",
+                "metadata": { "name": name, "namespace": "default" },
+                "spec": {
+                    "replicas": 1,
+                    "selector": {},
+                    "template": {"spec": {"containers": []}}
+                },
+                "status": {"replicas": 1, "availableReplicas": available}
+            }))
+            .unwrap()
+        };
+        let available_key = "/registry/replicasets/default/available";
+        let broken_key = "/registry/replicasets/default/broken";
+        let available = storage
+            .create(available_key, &make_old("available", 1))
+            .await
+            .unwrap();
+        let broken = storage
+            .create(broken_key, &make_old("broken", 0))
+            .await
+            .unwrap();
+
+        controller
+            .scale_down_old_replica_sets(&[available, broken], None, 0, 1)
+            .await
+            .unwrap();
+
+        let available = storage.get::<ReplicaSet>(available_key).await.unwrap();
+        let broken = storage.get::<ReplicaSet>(broken_key).await.unwrap();
+        assert_eq!(available.spec.replicas, 1);
+        assert_eq!(broken.spec.replicas, 0);
+
+        controller
+            .scale_down_old_replica_sets(&[available, broken], None, 1, 1)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            storage
+                .get::<ReplicaSet>(available_key)
+                .await
+                .unwrap()
+                .spec
+                .replicas,
+            0
+        );
+    }
 
     #[test]
     fn test_parse_int_or_percent_percentage() {
@@ -3026,8 +2989,7 @@ mod tests {
         storage.create(&dep_key, &deployment).await.unwrap();
 
         let mut rs_v3 = build_owned_rs(&deployment, "v3hash", 4, 5, 4, "v3");
-        rs_v3.metadata.creation_timestamp = Some(chrono::Utc::now());
-        rs_v3.status = Some(ReplicaSetStatus {
+        let available = ReplicaSetStatus {
             replicas: 4,
             ready_replicas: 4,
             available_replicas: 4,
@@ -3035,6 +2997,12 @@ mod tests {
             observed_generation: None,
             conditions: None,
             terminating_replicas: None,
+        };
+        rs_v3.metadata.creation_timestamp = Some(chrono::Utc::now());
+        rs_v3.status = Some(ReplicaSetStatus {
+            ready_replicas: 0,
+            available_replicas: 0,
+            ..available.clone()
         });
         let v3_key = build_key("replicasets", Some("default"), &rs_v3.metadata.name);
         storage.create(&v3_key, &rs_v3).await.unwrap();
@@ -3050,6 +3018,29 @@ mod tests {
         let v2_key = build_key("replicasets", Some("default"), &rs_v2.metadata.name);
         storage.create(&v2_key, &rs_v2).await.unwrap();
 
+        controller.reconcile_deployment(&deployment).await.unwrap();
+        assert_eq!(
+            storage
+                .get::<ReplicaSet>(&v1_key)
+                .await
+                .unwrap()
+                .spec
+                .replicas,
+            2
+        );
+        assert_eq!(
+            storage
+                .get::<ReplicaSet>(&v2_key)
+                .await
+                .unwrap()
+                .spec
+                .replicas,
+            1
+        );
+
+        let mut rs_v3: ReplicaSet = storage.get(&v3_key).await.unwrap();
+        rs_v3.status = Some(available);
+        storage.update(&v3_key, &rs_v3).await.unwrap();
         controller.reconcile_deployment(&deployment).await.unwrap();
 
         let v1_after: ReplicaSet = storage.get(&v1_key).await.unwrap();

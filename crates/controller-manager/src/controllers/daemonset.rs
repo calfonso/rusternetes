@@ -297,6 +297,10 @@ impl<S: Storage + 'static> DaemonSetController<S> {
             return self.delete_owned_pods(daemonset).await;
         }
 
+        if super::namespace::namespace_is_terminating(self.storage.as_ref(), namespace).await? {
+            return Ok(());
+        }
+
         debug!("Reconciling DaemonSet {}/{}", namespace, name);
 
         // Ensure a ControllerRevision exists for the current template.
