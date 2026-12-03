@@ -495,6 +495,49 @@ fn parse_memory_value(value: &str) -> Option<u64> {
     }
 }
 
+const MIN_WRITABLE_NODEFS_BYTES: u64 = 256 * 1024 * 1024;
+const PREFERRED_NODEFS_MOUNTS: &[&str] = &["/var/lib/containers", "/var", "/", "/etc"];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DiskCandidate<'a> {
+    mount_point: &'a std::path::Path,
+    available_space: u64,
+    total_space: u64,
+    is_read_only: bool,
+}
+
+/// Select the filesystem that best represents nodefs container/volume storage.
+///
+/// On OSTree/bootc systems (e.g. Fedora CoreOS), `/` is a tiny read-only
+/// composefs mount (0 free bytes) while writable storage lives under `/var`
+/// or `/var/lib/containers`.
+fn select_nodefs_disk<'a>(disks: &[DiskCandidate<'a>]) -> Option<DiskCandidate<'a>> {
+    let writable_disks: Vec<DiskCandidate<'a>> = disks
+        .iter()
+        .copied()
+        .filter(|d| !d.is_read_only && d.total_space >= MIN_WRITABLE_NODEFS_BYTES)
+        .collect();
+
+    PREFERRED_NODEFS_MOUNTS
+        .iter()
+        .find_map(|mount| {
+            let mount_path = std::path::Path::new(mount);
+            writable_disks
+                .iter()
+                .copied()
+                .find(|d| d.mount_point == mount_path)
+        })
+        .or_else(|| writable_disks.into_iter().max_by_key(|d| d.total_space))
+        .or_else(|| {
+            let root = std::path::Path::new("/");
+            disks
+                .iter()
+                .copied()
+                .find(|d| d.mount_point == root)
+                .or_else(|| disks.first().copied())
+        })
+}
+
 /// Get node resource statistics
 /// Queries actual system resources using sysinfo crate
 pub fn get_node_stats() -> NodeStats {
@@ -507,18 +550,27 @@ pub fn get_node_stats() -> NodeStats {
     let memory_total_bytes = sys.total_memory();
     let memory_available_bytes = sys.available_memory();
 
-    // Get disk stats for root filesystem
+    // Get disk stats for container/volume storage filesystem.
+    // On OSTree/bootc systems (e.g. Fedora CoreOS), `/` is a tiny read-only
+    // composefs mount (0 free bytes) while `/var` holds writable storage.
     let disks = sysinfo::Disks::new_with_refreshed_list();
-    let (nodefs_available_bytes, nodefs_total_bytes) = if let Some(root_disk) = disks
+    let disk_candidates: Vec<DiskCandidate<'_>> = disks
         .iter()
-        .find(|d| d.mount_point().to_str() == Some("/"))
-        .or_else(|| disks.iter().next())
-    {
-        (root_disk.available_space(), root_disk.total_space())
-    } else {
-        // Fallback if no disk found
-        (100 * 1024 * 1024 * 1024, 200 * 1024 * 1024 * 1024)
-    };
+        .map(|d| DiskCandidate {
+            mount_point: d.mount_point(),
+            available_space: d.available_space(),
+            total_space: d.total_space(),
+            is_read_only: d.is_read_only(),
+        })
+        .collect();
+
+    let (nodefs_available_bytes, nodefs_total_bytes) =
+        if let Some(root_disk) = select_nodefs_disk(&disk_candidates) {
+            (root_disk.available_space, root_disk.total_space)
+        } else {
+            // Fallback if no disk found
+            (100 * 1024 * 1024 * 1024, 200 * 1024 * 1024 * 1024)
+        };
 
     // Inode stats: not directly available from sysinfo, use estimates
     // On most filesystems, 1 inode per ~16KB is common
@@ -839,5 +891,109 @@ mod tests {
 
         let signals = manager.check_eviction_needed(&low_disk_stats);
         assert!(signals.contains(&EvictionSignal::NodeFsAvailable));
+    }
+
+    fn disk(
+        mount_point: &str,
+        available_space: u64,
+        total_space: u64,
+        is_read_only: bool,
+    ) -> DiskCandidate<'_> {
+        DiskCandidate {
+            mount_point: std::path::Path::new(mount_point),
+            available_space,
+            total_space,
+            is_read_only,
+        }
+    }
+
+    #[test]
+    fn test_select_nodefs_disk_prefers_var_over_readonly_composefs_root() {
+        let gib = 1024 * 1024 * 1024;
+        let disks = [
+            disk("/", 0, 512 * 1024 * 1024, true),
+            disk("/var", 18 * gib, 20 * gib, false),
+            disk("/boot", 400 * 1024 * 1024, 512 * 1024 * 1024, false),
+        ];
+
+        let selected = select_nodefs_disk(&disks).expect("should select writable /var");
+
+        assert_eq!(selected.mount_point, std::path::Path::new("/var"));
+        assert_eq!(selected.available_space, 18 * gib);
+        assert_eq!(selected.total_space, 20 * gib);
+    }
+
+    #[test]
+    fn test_select_nodefs_disk_prefers_var_lib_containers() {
+        let gib = 1024 * 1024 * 1024;
+        let disks = [
+            disk("/", 40 * gib, 50 * gib, false),
+            disk("/var", 15 * gib, 20 * gib, false),
+            disk("/var/lib/containers", 80 * gib, 100 * gib, false),
+        ];
+
+        let selected =
+            select_nodefs_disk(&disks).expect("should prefer /var/lib/containers over /var and /");
+
+        assert_eq!(
+            selected.mount_point,
+            std::path::Path::new("/var/lib/containers")
+        );
+        assert_eq!(selected.available_space, 80 * gib);
+        assert_eq!(selected.total_space, 100 * gib);
+    }
+
+    #[test]
+    fn test_select_nodefs_disk_standard_writable_root() {
+        let gib = 1024 * 1024 * 1024;
+        let disks = [
+            disk("/boot/efi", 100 * 1024 * 1024, 128 * 1024 * 1024, false),
+            disk("/", 70 * gib, 100 * gib, false),
+        ];
+
+        let selected = select_nodefs_disk(&disks).expect("should select writable /");
+
+        assert_eq!(selected.mount_point, std::path::Path::new("/"));
+        assert_eq!(selected.available_space, 70 * gib);
+        assert_eq!(selected.total_space, 100 * gib);
+    }
+
+    #[test]
+    fn test_select_nodefs_disk_falls_back_to_largest_writable_non_preferred_mount() {
+        let gib = 1024 * 1024 * 1024;
+        let disks = [
+            disk("/", 0, 512 * 1024 * 1024, true),
+            disk("/data", 10 * gib, 20 * gib, false),
+            disk("/mnt/storage", 30 * gib, 50 * gib, false),
+        ];
+
+        let selected =
+            select_nodefs_disk(&disks).expect("should pick largest writable disk as fallback");
+
+        assert_eq!(selected.mount_point, std::path::Path::new("/mnt/storage"));
+        assert_eq!(selected.total_space, 50 * gib);
+    }
+
+    #[test]
+    fn test_select_nodefs_disk_fallbacks_when_only_readonly_or_small_disks() {
+        let mib = 1024 * 1024;
+        let readonly_and_small_with_root = [
+            disk("/var", 64 * mib, 128 * mib, false),
+            disk("/", 0, 512 * mib, true),
+        ];
+        let only_small_without_root = [
+            disk("/tmp", 32 * mib, 64 * mib, false),
+            disk("/run", 16 * mib, 32 * mib, false),
+        ];
+
+        let fallback_root = select_nodefs_disk(&readonly_and_small_with_root)
+            .expect("should fall back to / when no eligible writable disk exists");
+        let fallback_first = select_nodefs_disk(&only_small_without_root)
+            .expect("should fall back to first disk when / is absent");
+        let empty = select_nodefs_disk(&[]);
+
+        assert_eq!(fallback_root.mount_point, std::path::Path::new("/"));
+        assert_eq!(fallback_first.mount_point, std::path::Path::new("/tmp"));
+        assert_eq!(empty, None);
     }
 }
