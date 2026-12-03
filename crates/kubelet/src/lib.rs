@@ -69,6 +69,8 @@ pub async fn run_with_backend(
     );
 
     // Discover cluster DNS if not hardcoded
+    KubeletConfiguration::check_cgroup_version(true, std::path::Path::new("/sys/fs/cgroup"))?;
+
     let cluster_dns = {
         use rusternetes_common::resources::Service;
         match storage
@@ -93,6 +95,7 @@ pub async fn run_with_backend(
     let metrics_clone = metrics.clone();
 
     let kubelet_config = KubeletConfiguration {
+        fail_cgroup_v1: Some(true),
         api_version: "kubelet.config.k8s.io/v1beta1".to_string(),
         kind: "KubeletConfiguration".to_string(),
         root_dir: None,

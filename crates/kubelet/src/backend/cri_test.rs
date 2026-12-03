@@ -191,8 +191,16 @@ impl<const IMAGE: bool> Service<http::Request<tonic::body::BoxBody>> for Mock<IM
                                 readonly: true,
                                 selinux_relabel: true,
                             ..Default::default()
+                        }, p::Mount {
+                            container_path: "/artifact".into(),
+                            readonly: true,
+                            image: Some(p::ImageSpec {
+                                image: "sha256:artifact".into(),
+                                ..Default::default()
+                            }),
+                            ..Default::default()
                         }]);
-                        assert_eq!(config.log_path, "app.log");
+                        assert_eq!(config.log_path, "app-2.log");
                         let linux = config.linux.unwrap();
                         assert_eq!(linux.resources.unwrap().memory_limit_in_bytes, 1024);
                         let security = linux.security_context.unwrap();
@@ -427,6 +435,7 @@ async fn cri_lifecycle_over_unix_socket() {
         .await
         .unwrap();
     let cfg = ContainerConfig {
+        attempt: 2,
         image: Some(image.into()),
         entrypoint: Some(vec!["/bin/app".into()]),
         cmd: Some(vec!["serve".into()]),
@@ -438,6 +447,11 @@ async fn cri_lifecycle_over_unix_socket() {
         host_config: Some(HostConfig {
             network_mode: Some(format!("container:{sandbox_id}")),
             binds: Some(vec!["/host/data:/data:ro,z".into()]),
+            mounts: Some(vec![Mount {
+                image: Some("sha256:artifact".into()),
+                target: Some("/artifact".into()),
+                ..Default::default()
+            }]),
             readonly_rootfs: Some(true),
             cap_drop: Some(vec!["ALL".into()]),
             security_opt: Some(vec!["no-new-privileges".into()]),
@@ -560,10 +574,7 @@ async fn cri_lifecycle_over_unix_socket() {
         logs,
         [
             LogOutput::StdOut {
-                message: b"par".to_vec()
-            },
-            LogOutput::StdOut {
-                message: b"tial\n".to_vec()
+                message: b"partial\n".to_vec()
             },
             LogOutput::StdErr {
                 message: b"failed\n".to_vec()
@@ -646,6 +657,28 @@ async fn cri_lifecycle_over_unix_socket() {
     assert_eq!(state.status, Some(ContainerStateStatus::Exited));
     assert_eq!(state.exit_code, Some(137));
     assert!(state.finished_at.is_some());
+    let removed = runtime
+        .garbage_collect_containers(&["web".to_owned()].into())
+        .await
+        .unwrap();
+    assert_eq!(removed, 0);
+    let completed: Vec<_> = backend
+        .timestamped_logs(
+            "web_app",
+            LogsOptions {
+                stdout: true,
+                stderr: false,
+                tail: "1".into(),
+            },
+        )
+        .collect()
+        .await;
+    assert_eq!(
+        completed.into_iter().next().unwrap().unwrap(),
+        LogOutput::StdOut {
+            message: b"2026-11-30T11:00:00Z partial\n".to_vec(),
+        }
+    );
     backend
         .remove_container("web_app", RemoveContainerOptions::default())
         .await

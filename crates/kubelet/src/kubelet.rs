@@ -86,6 +86,19 @@ fn parse_pod_watch_key(key: &str) -> Option<(&str, &str)> {
         .filter(|(ns, name)| !ns.is_empty() && !name.is_empty() && !name.contains('/'))
 }
 
+fn next_container_attempt(status: &ContainerStatus, restart_on_success: bool) -> ContainerStatus {
+    let mut next = status.clone();
+    if matches!(status.state, Some(ContainerState::Terminated { exit_code, .. })
+        if exit_code != 0 || restart_on_success)
+    {
+        next.restart_count = next.restart_count.saturating_add(1);
+        next.last_state = next.state.take();
+        next.ready = false;
+        next.started = Some(false);
+    }
+    next
+}
+
 impl Kubelet {
     const WORKER_INTERVAL: Duration = Duration::from_secs(5);
 
@@ -235,19 +248,28 @@ impl Kubelet {
             });
         }
 
-        // Channel for watch events to trigger immediate pod syncs
-        let (watch_tx, mut watch_rx) = mpsc::channel::<String>(256);
-
         // Start a background watch on pod changes to react immediately
-        // instead of waiting for the next poll cycle
-        let storage_clone = self.storage.clone();
-        let node_name = self.node_name.clone();
-        let watch_tx_clone = watch_tx.clone();
-        let recently_deleted_clone = self.recently_deleted.clone();
+        // instead of waiting for the next poll cycle. Call ensure_pod_worker
+        // directly from the watch task so pod scheduling events are never blocked
+        // behind sync_loop or update_node_status.
+        let watch_kubelet = Arc::clone(self);
         tokio::spawn(async move {
             let prefix = build_prefix("pods", None);
             loop {
-                match storage_clone.watch(&prefix).await {
+                if let Ok(pods) = watch_kubelet.storage.list::<Pod>(&prefix).await {
+                    for pod in &pods {
+                        if pod.spec.as_ref().and_then(|s| s.node_name.as_ref())
+                            == Some(&watch_kubelet.node_name)
+                        {
+                            watch_kubelet.ensure_pod_worker(
+                                pod.metadata.namespace.as_deref().unwrap_or("default"),
+                                &pod.metadata.name,
+                            );
+                        }
+                    }
+                }
+
+                match watch_kubelet.storage.watch(&prefix).await {
                     Ok(mut stream) => {
                         use futures::StreamExt;
                         while let Some(event) = stream.next().await {
@@ -262,8 +284,10 @@ impl Kubelet {
                                     {
                                         let assigned_node =
                                             pod.pointer("/spec/nodeName").and_then(|v| v.as_str());
-                                        if assigned_node == Some(&node_name) {
-                                            let _ = watch_tx_clone.try_send(key);
+                                        if assigned_node == Some(&watch_kubelet.node_name) {
+                                            if let Some((ns, name)) = parse_pod_watch_key(&key) {
+                                                watch_kubelet.ensure_pod_worker(ns, name);
+                                            }
                                         }
                                     }
                                 }
@@ -274,7 +298,7 @@ impl Kubelet {
                                     {
                                         let assigned_node =
                                             pod.pointer("/spec/nodeName").and_then(|v| v.as_str());
-                                        if assigned_node == Some(&node_name) {
+                                        if assigned_node == Some(&watch_kubelet.node_name) {
                                             // Cache the pod spec so orphan cleanup can run preStop hooks
                                             if let Some(pod_name) = pod
                                                 .pointer("/metadata/name")
@@ -282,12 +306,15 @@ impl Kubelet {
                                             {
                                                 let cached_pod =
                                                     serde_json::from_value::<Pod>(pod.clone()).ok();
-                                                recently_deleted_clone
+                                                watch_kubelet
+                                                    .recently_deleted
                                                     .lock()
                                                     .unwrap()
                                                     .insert(pod_name.to_string(), cached_pod);
                                             }
-                                            let _ = watch_tx_clone.try_send(key);
+                                            if let Some((ns, name)) = parse_pod_watch_key(&key) {
+                                                watch_kubelet.ensure_pod_worker(ns, name);
+                                            }
                                         }
                                     }
                                 }
@@ -306,10 +333,60 @@ impl Kubelet {
             }
         });
 
+        // Watch ClusterTrustBundles so pods waiting on projected trust bundles
+        // or running with projected trust bundles wake up immediately on changes.
+        let ctb_kubelet = Arc::clone(self);
+        tokio::spawn(async move {
+            let prefix = build_prefix("clustertrustbundles", None);
+            loop {
+                match ctb_kubelet.storage.watch(&prefix).await {
+                    Ok(mut stream) => {
+                        use futures::StreamExt;
+                        while let Some(event) = stream.next().await {
+                            if matches!(
+                                event,
+                                Ok(WatchEvent::Added(_, _) | WatchEvent::Modified(_, _))
+                            ) {
+                                let workers = ctb_kubelet.pod_workers.lock().unwrap();
+                                for tx in workers.values() {
+                                    let _ = tx.try_send(());
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        debug!("Failed to start clustertrustbundle watch: {}", e);
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+        });
+
         // Full sync interval is the safety net — runs less frequently
         // The watch-triggered syncs handle the fast path
         let full_sync_interval = Duration::from_secs(self.sync_interval.as_secs().max(1));
         let mut full_sync_timer = tokio::time::interval(full_sync_interval);
+
+        // Dedicated node status heartbeat in its own task so slow metrics/CRI stats
+        // never block pod worker creation or sync_loop.
+        {
+            let hb_kubelet = Arc::clone(self);
+            tokio::spawn(async move {
+                let mut heartbeat_timer = tokio::time::interval(Duration::from_secs(10));
+                heartbeat_timer.tick().await;
+                loop {
+                    heartbeat_timer.tick().await;
+                    if let Err(e) = tokio::time::timeout(
+                        Duration::from_secs(10),
+                        hb_kubelet.update_node_status(),
+                    )
+                    .await
+                    {
+                        warn!("Node status update timed out: {}", e);
+                    }
+                }
+            });
+        }
 
         // Lease-based heartbeat in a SEPARATE task.
         // K8s kubelet uses Lease objects (coordination.k8s.io/v1) for heartbeats
@@ -412,39 +489,11 @@ impl Kubelet {
         }
 
         loop {
-            tokio::select! {
-                // Watch-triggered: a specific pod changed, signal its per-pod worker
-                Some(key) = watch_rx.recv() => {
-                    // Extract pod namespace and name from key
-                    // Key format: /registry/pods/{namespace}/{name}
-                    if let Some((namespace, pod_name)) = parse_pod_watch_key(&key) {
-                        self.ensure_pod_worker(namespace, pod_name);
-                    }
-                }
-                // Periodic full sync as safety net
-                _ = full_sync_timer.tick() => {
-                    // Timeout sync_loop to prevent blocking heartbeat.
-                    // sync_loop is fire-and-forget so it should return in
-                    // <100ms, but storage.list can be slow under load.
-                    match tokio::time::timeout(
-                        Duration::from_secs(5),
-                        self.sync_loop(),
-                    ).await {
-                        Ok(Ok(())) => {},
-                        Ok(Err(e)) => error!("Error in periodic sync: {}", e),
-                        Err(_) => warn!("sync_loop timed out after 5s"),
-                    }
-                    // Always send heartbeat after sync
-                    if let Err(e) = self.update_node_status().await {
-                        error!("Error updating node status: {}", e);
-                    }
-                }
-                // Dedicated heartbeat — runs every 10s independently of sync
-                _ = tokio::time::sleep(Duration::from_secs(10)) => {
-                    if let Err(e) = self.update_node_status().await {
-                        error!("Error updating node status: {}", e);
-                    }
-                }
+            full_sync_timer.tick().await;
+            match tokio::time::timeout(Duration::from_secs(5), self.sync_loop()).await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => error!("Error in periodic sync: {}", e),
+                Err(_) => warn!("sync_loop timed out after 5s"),
             }
         }
     }
@@ -561,6 +610,18 @@ impl Kubelet {
     /// In Docker, resolves the container hostname to get the network IP.
     /// Falls back to 127.0.0.1 if detection fails.
     pub(crate) fn detect_internal_ip() -> String {
+        // Ask the kernel which local address the default IPv4 route uses.
+        // UDP connect selects a route without sending a packet. The hostname
+        // on single-node systems often resolves only to loopback.
+        if let Ok(socket) = std::net::UdpSocket::bind("0.0.0.0:0") {
+            if socket.connect("192.0.2.1:9").is_ok() {
+                if let Ok(address) = socket.local_addr() {
+                    if !address.ip().is_loopback() && !address.ip().is_unspecified() {
+                        return address.ip().to_string();
+                    }
+                }
+            }
+        }
         // Try to resolve our own hostname to get the Docker network IP
         if let Ok(hostname) = std::env::var("HOSTNAME") {
             if let Ok(addrs) = std::net::ToSocketAddrs::to_socket_addrs(&(hostname.as_str(), 0u16))
@@ -577,8 +638,12 @@ impl Kubelet {
         // Fallback: try to find a non-loopback IP from network interfaces
         if let Ok(output) = std::process::Command::new("hostname").arg("-i").output() {
             let ip_str = String::from_utf8_lossy(&output.stdout).trim().to_string();
-            if !ip_str.is_empty() && ip_str != "127.0.0.1" {
-                return ip_str;
+            if let Some(ip) = ip_str
+                .split_whitespace()
+                .filter_map(|s| s.parse::<std::net::IpAddr>().ok())
+                .find(|ip| !ip.is_loopback() && !ip.is_unspecified())
+            {
+                return ip.to_string();
             }
         }
         "127.0.0.1".to_string()
@@ -912,59 +977,6 @@ impl Kubelet {
             }
         }
 
-        // Legacy one-shot sync for backward compatibility during transition.
-        // TODO: Remove once per-pod workers are proven stable.
-        // For now, run one-shot syncs for any pod that doesn't have a worker yet.
-        for pod in &node_pods {
-            let pod = pod.clone();
-            let kubelet = Arc::clone(self);
-            let timeout_secs = 120u64;
-            tokio::spawn(async move {
-                let result = tokio::time::timeout(
-                    std::time::Duration::from_secs(timeout_secs),
-                    kubelet.sync_pod(&pod, true),
-                )
-                .await;
-                match result {
-                    Ok(Ok(())) => {}
-                    Ok(Err(e)) => {
-                        let err_str = e.to_string();
-                        if err_str.contains("Failed to create container")
-                            || err_str.contains("Failed to pull image")
-                            || err_str.contains("FailedToStart")
-                        {
-                            tracing::error!(
-                                "Fatal error syncing pod {}/{}: {}",
-                                pod.metadata.namespace.as_deref().unwrap_or(""),
-                                pod.metadata.name,
-                                err_str
-                            );
-                            let _ = kubelet.update_pod_status_error(&pod, &err_str).await;
-                        } else {
-                            tracing::warn!(
-                                "Transient error syncing pod {}/{} (will retry): {}",
-                                pod.metadata.namespace.as_deref().unwrap_or(""),
-                                pod.metadata.name,
-                                err_str
-                            );
-                        }
-                    }
-                    Err(_) => {
-                        tracing::warn!(
-                            "Pod sync timed out for {}/{} ({}s)",
-                            pod.metadata.namespace.as_deref().unwrap_or(""),
-                            pod.metadata.name,
-                            timeout_secs
-                        );
-                    }
-                }
-            });
-        }
-
-        // Pod sync tasks now run independently (fire-and-forget).
-        // Error handling is in each spawned task above.
-        // This matches K8s podWorkerLoop which runs independently per pod.
-
         // Clean up orphaned containers using the pod list we already fetched
         if let Err(e) = self
             .cleanup_orphaned_containers(&node_pods, &all_pods)
@@ -1173,16 +1185,26 @@ impl Kubelet {
                 running_pod_name
             );
             // Stop orphaned containers. K8s HandlePodCleanups kills orphaned
-            // runtime pods with a 1-second grace period. Container removal is
-            // left to the container GC.
+            // runtime pods with a 1-second grace period unless a container has
+            // a preStop hook that needs to run.
             // K8s ref: pkg/kubelet/kubelet_pods.go:1280
             if let Some(ref pod) = cached_pod {
-                // If we have a cached pod spec, run preStop hooks
-                let grace = pod
-                    .spec
-                    .as_ref()
-                    .and_then(|s| s.termination_grace_period_seconds)
-                    .unwrap_or(1); // K8s uses 1s for orphans
+                let has_pre_stop = pod.spec.as_ref().is_some_and(|s| {
+                    s.containers.iter().any(|c| {
+                        c.lifecycle
+                            .as_ref()
+                            .and_then(|l| l.pre_stop.as_ref())
+                            .is_some()
+                    })
+                });
+                let grace = if has_pre_stop {
+                    pod.spec
+                        .as_ref()
+                        .and_then(|s| s.termination_grace_period_seconds)
+                        .unwrap_or(1)
+                } else {
+                    1
+                };
                 if let Err(e) = self.runtime.stop_pod_for(pod, grace).await {
                     warn!("Failed to stop orphaned pod {}: {}", running_pod_name, e);
                 }
@@ -1216,14 +1238,11 @@ impl Kubelet {
     async fn container_gc(&self) {
         // Get pod names from etcd to distinguish deleted vs existing pods
         // K8s ref: evictContainers checks allSourcesReady
-        let existing_pods: HashSet<String> = self
-            .storage
-            .list::<Pod>("/registry/pods/")
-            .await
-            .unwrap_or_default()
-            .iter()
-            .map(|p| p.metadata.name.clone())
-            .collect();
+        let Ok(pods) = self.storage.list::<Pod>("/registry/pods/").await else {
+            warn!("Skipping container GC: pod list unavailable");
+            return;
+        };
+        let existing_pods: HashSet<String> = pods.iter().map(|p| p.metadata.name.clone()).collect();
 
         match self
             .runtime
@@ -1338,7 +1357,7 @@ impl Kubelet {
                         interval = Self::WORKER_INTERVAL;
                         match tokio::time::timeout(
                             Duration::from_secs(timeout_secs),
-                            kubelet.sync_pod(&pod, check_liveness),
+                            Box::pin(kubelet.sync_pod(&pod, check_liveness)),
                         )
                         .await
                         {
@@ -1652,6 +1671,7 @@ impl Kubelet {
                         status.phase = Some(Phase::Succeeded);
                     }
                     Self::fixup_init_container_ready(status);
+                    Self::set_sandbox_condition(status, false);
                     Self::mark_terminal_conditions_not_ready(status);
                 }
                 let fresh_statuses = self.runtime.get_container_statuses(&p).await.ok();
@@ -1883,11 +1903,14 @@ impl Kubelet {
                     // K8s ref: pkg/kubelet/kuberuntime/kuberuntime_container.go — computeInitContainerActions
                     // Check if the pause container exists (pod sandbox created).
                     let pause_name = format!("{}_pause", pod_name);
-                    let sandbox_exists = self
-                        .runtime
-                        .is_container_running(&pause_name)
-                        .await
-                        .unwrap_or(false);
+                    let sandbox_exists = if has_init_containers {
+                        self.runtime
+                            .is_container_running(&pause_name)
+                            .await
+                            .unwrap_or(false)
+                    } else {
+                        false
+                    };
 
                     if has_init_containers && sandbox_exists {
                         // Pod sandbox exists — check init container progress
@@ -1909,17 +1932,23 @@ impl Kubelet {
                                     "Init container {} failed for pod {}/{}, will retry next sync",
                                     ic.name, namespace, pod_name
                                 );
-                                // Remove failed container so it can be recreated
-                                let cname = format!("{}_{}", pod_name, ic.name);
-                                let _ = self.runtime.remove_terminated_container(&cname).await;
                                 // Update status with CrashLoopBackOff
                                 let init_statuses =
                                     self.runtime.get_init_container_statuses(pod).await;
+                                let cname = format!("{}_{}", pod_name, ic.name);
+                                let _ = self.runtime.remove_terminated_container(&cname).await;
                                 let key = build_key("pods", Some(namespace), pod_name);
                                 if let Ok(mut p) = self.storage.get::<Pod>(&key).await {
                                     if let Some(ref mut s) = p.status {
                                         s.init_container_statuses = init_statuses;
                                         s.reason = Some("PodInitializing".to_string());
+                                        s.conditions = Some(Self::init_failed_pod_conditions(
+                                            &init_containers[idx..]
+                                                .iter()
+                                                .map(|c| c.name.clone())
+                                                .collect::<Vec<_>>(),
+                                            true,
+                                        ));
                                     }
                                     let _ = self.storage.update(&key, &p).await;
                                 }
@@ -1942,24 +1971,7 @@ impl Kubelet {
                                     );
                                     return Ok(());
                                 }
-                                let volume_paths: std::collections::HashMap<String, String> = pod
-                                    .spec
-                                    .as_ref()
-                                    .and_then(|s| s.volumes.as_ref())
-                                    .map(|vols| {
-                                        vols.iter()
-                                            .map(|v| {
-                                                let path = format!(
-                                                    "{}/{}/{}",
-                                                    self.runtime.volumes_base_path(),
-                                                    pod_name,
-                                                    v.name
-                                                );
-                                                (v.name.clone(), path)
-                                            })
-                                            .collect()
-                                    })
-                                    .unwrap_or_default();
+                                let volume_paths = self.runtime.existing_volume_paths(pod).await?;
                                 let pod_ip = pod.status.as_ref().and_then(|s| s.pod_ip.as_deref());
                                 if let Err(e) = self
                                     .runtime
@@ -2002,10 +2014,10 @@ impl Kubelet {
                     debug!("Pod {}/{} already has CreateContainer(Config)Error, retrying without status reset", namespace, pod_name);
                 }
 
-                // Start the pod with timeout
+                // Start the pod with timeout (boxed to keep sync_pod's stack frame small)
                 match tokio::time::timeout(
                     std::time::Duration::from_secs(30),
-                    self.runtime.start_pod(pod),
+                    Box::pin(self.runtime.start_pod(pod)),
                 )
                 .await
                 {
@@ -2059,6 +2071,22 @@ impl Kubelet {
                                 Self::running_pod_conditions()
                             };
 
+                            if matches!(
+                                new_pod.status.as_ref().and_then(|s| s.phase.as_ref()),
+                                Some(Phase::Succeeded | Phase::Failed)
+                            ) {
+                                // start_pod already observed every container exiting.
+                                // Do not publish Running over its terminal state.
+                                if let Some(status) = &mut new_pod.status {
+                                    status.pod_ip = pod_ip;
+                                    status.pod_i_ps = pod_i_ps;
+                                    status.host_ip = Some(Self::detect_internal_ip());
+                                    Self::set_sandbox_condition(status, true);
+                                }
+                                self.storage.update(&key, &new_pod).await?;
+                                return Ok(());
+                            }
+
                             let ephemeral_container_statuses = self
                                 .runtime
                                 .get_ephemeral_container_statuses(&new_pod)
@@ -2068,7 +2096,7 @@ impl Kubelet {
                                 phase: Some(Phase::Running),
                                 message: Some("All containers started".to_string()),
                                 reason: None,
-                                host_ip: Some("127.0.0.1".to_string()),
+                                host_ip: Some(Self::detect_internal_ip()),
                                 pod_ip,
                                 conditions: Some(conditions),
                                 container_statuses,
@@ -2078,7 +2106,7 @@ impl Kubelet {
                                 resource_claim_statuses: None,
                                 observed_generation: observed_gen,
                                 host_i_ps: Some(vec![rusternetes_common::resources::pod::HostIP {
-                                    ip: "127.0.0.1".to_string(),
+                                    ip: Self::detect_internal_ip(),
                                 }]),
                                 pod_i_ps,
                                 nominated_node_name: None,
@@ -2135,6 +2163,13 @@ impl Kubelet {
                         }
                         Err(e) => {
                             let err_msg = e.to_string();
+                            if err_msg.starts_with("FailedMount:") {
+                                // A missing projection can become available later. Its
+                                // retry policy does not depend on container restartPolicy.
+                                debug!(error = %format_args!("{e:#}"), "Pod volumes are not ready");
+                                self.mark_mount_not_ready(pod).await?;
+                                return Ok(());
+                            }
 
                             // K8s retries volume mounting when secrets/configmaps
                             // aren't available yet. The pod stays Pending with
@@ -2269,7 +2304,7 @@ impl Kubelet {
                                     phase: Some(Phase::Pending),
                                     message: Some(err_msg),
                                     reason: Some(reason),
-                                    host_ip: Some("127.0.0.1".to_string()),
+                                    host_ip: Some(Self::detect_internal_ip()),
                                     pod_ip: None,
                                     conditions: None,
                                     container_statuses,
@@ -2280,7 +2315,7 @@ impl Kubelet {
                                     observed_generation: observed_gen,
                                     host_i_ps: Some(vec![
                                         rusternetes_common::resources::pod::HostIP {
-                                            ip: "127.0.0.1".to_string(),
+                                            ip: Self::detect_internal_ip(),
                                         },
                                     ]),
                                     pod_i_ps: None,
@@ -2336,7 +2371,9 @@ impl Kubelet {
                                     || err_msg.contains("bind: address already in use");
 
                                 let (phase, reason) =
-                                    if restart_policy == "Never" || is_port_conflict {
+                                    if err_msg.contains("Failed to start CRI pod sandbox") {
+                                        (Phase::Pending, "FailedCreatePodSandBox".to_string())
+                                    } else if restart_policy == "Never" || is_port_conflict {
                                         (Phase::Failed, "FailedToStart".to_string())
                                     } else {
                                         (Phase::Pending, "InitContainerFailed".to_string())
@@ -2387,8 +2424,13 @@ impl Kubelet {
                                     err_msg.clone()
                                 };
                                 // Set proper conditions for failed init containers
-                                let failed_conditions =
-                                    Self::init_failed_pod_conditions(&incomplete_inits);
+                                let failed_conditions = Self::init_failed_pod_conditions(
+                                    &incomplete_inits,
+                                    self.runtime
+                                        .is_container_running(&format!("{pod_name}_pause"))
+                                        .await
+                                        .unwrap_or(false),
+                                );
 
                                 // Build app container statuses as Waiting/PodInitializing
                                 // since init containers haven't completed, app containers were never started
@@ -2426,7 +2468,7 @@ impl Kubelet {
                                     phase: Some(phase),
                                     message: Some(status_msg),
                                     reason: Some(reason),
-                                    host_ip: Some("127.0.0.1".to_string()),
+                                    host_ip: Some(Self::detect_internal_ip()),
                                     pod_ip: None,
                                     conditions: Some(failed_conditions),
                                     container_statuses: app_container_statuses,
@@ -2437,7 +2479,7 @@ impl Kubelet {
                                     observed_generation: observed_gen,
                                     host_i_ps: Some(vec![
                                         rusternetes_common::resources::pod::HostIP {
-                                            ip: "127.0.0.1".to_string(),
+                                            ip: Self::detect_internal_ip(),
                                         },
                                     ]),
                                     pod_i_ps: None,
@@ -2543,7 +2585,7 @@ impl Kubelet {
                         phase: Some(Phase::Running),
                         message: Some("All containers started".to_string()),
                         reason: None,
-                        host_ip: Some("127.0.0.1".to_string()),
+                        host_ip: Some(Self::detect_internal_ip()),
                         pod_ip,
                         conditions: Some(conditions),
                         container_statuses,
@@ -2746,13 +2788,13 @@ impl Kubelet {
                                 "Container {} missing for running pod {}/{}, creating",
                                 container.name, namespace, pod_name
                             );
-                            let empty_binds = std::collections::HashMap::new();
+                            let volume_paths = self.runtime.existing_volume_paths(pod).await?;
                             if let Err(e) = self
                                 .runtime
                                 .start_container(
                                     pod,
                                     container,
-                                    &empty_binds,
+                                    &volume_paths,
                                     None, // netns — pod already has networking via pause
                                     None, // hosts file
                                     pod.status.as_ref().and_then(|s| s.pod_ip.as_deref()),
@@ -2994,23 +3036,8 @@ impl Kubelet {
                                 if let Some(spec) = &pod.spec {
                                     // Rebuild volume paths from existing pod volumes on disk.
                                     // Volumes were created during start_pod and persist on disk.
-                                    let volume_paths: std::collections::HashMap<String, String> =
-                                        spec.volumes
-                                            .as_ref()
-                                            .map(|vols| {
-                                                vols.iter()
-                                                    .map(|v| {
-                                                        let path = format!(
-                                                            "{}/{}/{}",
-                                                            self.runtime.volumes_base_path(),
-                                                            pod_name,
-                                                            v.name
-                                                        );
-                                                        (v.name.clone(), path)
-                                                    })
-                                                    .collect()
-                                            })
-                                            .unwrap_or_default();
+                                    let volume_paths =
+                                        self.runtime.existing_volume_paths(pod).await?;
                                     for c in &spec.containers {
                                         let cname = format!("{}_{}", pod_name, c.name);
                                         // Check if this specific container is terminated
@@ -3044,7 +3071,7 @@ impl Kubelet {
                                             if let Err(e) = self
                                                 .runtime
                                                 .start_container(
-                                                    pod,
+                                                    &new_pod,
                                                     c,
                                                     &volume_paths,
                                                     None,
@@ -3281,7 +3308,7 @@ impl Kubelet {
                                             phase: Some(Phase::Running),
                                             message: Some("Liveness probe failed".to_string()),
                                             reason: Some("Restarting".to_string()),
-                                            host_ip: Some("127.0.0.1".to_string()),
+                                            host_ip: Some(Self::detect_internal_ip()),
                                             pod_ip: None,
                                             conditions: None,
                                             container_statuses: None,
@@ -3292,7 +3319,7 @@ impl Kubelet {
                                             observed_generation: new_pod.metadata.generation,
                                             host_i_ps: Some(vec![
                                                 rusternetes_common::resources::pod::HostIP {
-                                                    ip: "127.0.0.1".to_string(),
+                                                    ip: Self::detect_internal_ip(),
                                                 },
                                             ]),
                                             pod_i_ps: None,
@@ -3432,15 +3459,29 @@ impl Kubelet {
                                         .unwrap_or(30);
                                     if let Err(e) = self.runtime.stop_pod_for(pod, grace).await {
                                         error!("Failed to stop pod for restart: {}", e);
-                                    } else if let Err(e) = self.runtime.start_pod(pod).await {
-                                        error!("Failed to restart pod: {}", e);
-                                        self.update_pod_status(
-                                            pod,
-                                            Phase::Failed,
-                                            Some("FailedToRestart"),
-                                            Some(&e.to_string()),
-                                        )
-                                        .await?;
+                                    } else {
+                                        let mut restarting = pod.clone();
+                                        if let Some(status) = &mut restarting.status {
+                                            status.container_statuses = Some(
+                                                container_statuses
+                                                    .iter()
+                                                    .map(|c| next_container_attempt(c, false))
+                                                    .collect(),
+                                            );
+                                        }
+
+                                        if let Err(e) = self.runtime.start_pod(&restarting).await {
+                                            error!("Failed to restart pod: {}", e);
+                                            self.update_pod_status(
+                                                pod,
+                                                Phase::Failed,
+                                                Some("FailedToRestart"),
+                                                Some(&e.to_string()),
+                                            )
+                                            .await?;
+                                        } else {
+                                            self.publish_restart_status(&restarting).await?;
+                                        }
                                     }
                                     return Ok(());
                                 } else {
@@ -3611,9 +3652,6 @@ impl Kubelet {
                             namespace, pod_name
                         );
 
-                        // CrashLoopBackOff: update status to show Terminated state
-                        // with the actual exit reason. Don't immediately set Waiting —
-                        // the test needs to observe the Terminated state with a reason.
                         let key = build_key("pods", Some(namespace), pod_name);
                         let mut fresh_pod: Pod = match self.storage.get(&key).await {
                             Ok(p) => p,
@@ -3630,25 +3668,11 @@ impl Kubelet {
 
                         if let Some(ref mut status) = fresh_pod.status {
                             if let Some(ref cs) = container_statuses {
-                                let updated_statuses: Vec<ContainerStatus> = cs
-                                    .iter()
-                                    .map(|c| {
-                                        let mut new_cs = c.clone();
-                                        // Preserve the Terminated state (with reason) from
-                                        // get_container_statuses. Increment restart count.
-                                        new_cs.restart_count = prev_restart + 1;
-                                        new_cs.ready = false;
-                                        new_cs.started = Some(false);
-                                        // Keep state as Terminated — tests need to observe it.
-                                        // On the NEXT sync cycle, after backoff, we'll set
-                                        // Waiting/CrashLoopBackOff and restart.
-                                        new_cs
-                                    })
-                                    .collect();
+                                let updated_statuses: Vec<ContainerStatus> =
+                                    cs.iter().map(|c| next_container_attempt(c, true)).collect();
                                 status.container_statuses = Some(updated_statuses);
                             }
                         }
-                        let _ = self.storage.update(&key, &fresh_pod).await;
 
                         // CrashLoopBackOff: compute backoff delay based on restart count
                         // K8s uses: 10s, 20s, 40s, 80s, 160s, 300s (capped at 5m)
@@ -3660,14 +3684,14 @@ impl Kubelet {
                             .as_ref()
                             .and_then(|cs| cs.first())
                             .and_then(|c| match &c.state {
-                                Some(ContainerState::Terminated { finished_at, .. }) => finished_at
-                                    .as_ref()
-                                    .map(|finished| {
-                                        let elapsed =
-                                            (chrono::Utc::now() - *finished).num_seconds();
-                                        elapsed >= backoff_secs
-                                    })
-                                    .or(Some(true)),
+                                Some(ContainerState::Terminated {
+                                    exit_code,
+                                    finished_at,
+                                    ..
+                                }) if *exit_code != 0 => finished_at.as_ref().map(|finished| {
+                                    let elapsed = (chrono::Utc::now() - *finished).num_seconds();
+                                    elapsed >= backoff_secs
+                                }),
                                 _ => Some(true),
                             })
                             .unwrap_or(true);
@@ -3680,7 +3704,7 @@ impl Kubelet {
                             return Ok(());
                         }
 
-                        if let Err(e) = self.runtime.start_pod(pod).await {
+                        if let Err(e) = self.runtime.start_pod(&fresh_pod).await {
                             error!("Failed to restart pod: {}", e);
                             self.update_pod_status(
                                 pod,
@@ -3689,6 +3713,8 @@ impl Kubelet {
                                 Some(&e.to_string()),
                             )
                             .await?;
+                        } else {
+                            self.publish_restart_status(&fresh_pod).await?;
                         }
                     }
                     "OnFailure" => {
@@ -3704,30 +3730,17 @@ impl Kubelet {
                                 Ok(p) => p,
                                 _ => pod.clone(),
                             };
-                            let original = fresh_pod.clone();
                             if let Some(ref mut status) = fresh_pod.status {
                                 if let Some(ref cs) = container_statuses {
-                                    let updated_statuses: Vec<ContainerStatus> = cs.iter().map(|c| {
-                                        let mut new_cs = c.clone();
-                                        if matches!(new_cs.state, Some(ContainerState::Terminated { exit_code, .. }) if exit_code != 0) {
-                                            new_cs.restart_count += 1;
-                                            new_cs.last_state = new_cs.state.take();
-                                            new_cs.state = Some(ContainerState::Waiting {
-                                                reason: Some("CrashLoopBackOff".to_string()),
-                                                message: None,
-                                            });
-                                            new_cs.ready = false;
-                                        }
-                                        new_cs
-                                    }).collect();
-                                    status.container_statuses = Some(updated_statuses);
+                                    status.container_statuses = Some(
+                                        cs.iter()
+                                            .map(|c| next_container_attempt(c, false))
+                                            .collect(),
+                                    );
                                 }
                             }
-                            if !pod_status_equal(&original, &fresh_pod) {
-                                let _ = self.storage.update(&key, &fresh_pod).await;
-                            }
 
-                            if let Err(e) = self.runtime.start_pod(pod).await {
+                            if let Err(e) = self.runtime.start_pod(&fresh_pod).await {
                                 error!("Failed to restart pod: {}", e);
                                 self.update_pod_status(
                                     pod,
@@ -3736,6 +3749,8 @@ impl Kubelet {
                                     Some(&e.to_string()),
                                 )
                                 .await?;
+                            } else {
+                                self.publish_restart_status(&fresh_pod).await?;
                             }
                         } else {
                             info!(
@@ -3797,9 +3812,11 @@ impl Kubelet {
                                 status.init_container_statuses = init_container_statuses;
                             }
                             Self::fixup_init_container_ready(status);
-                            if terminal_phase == Phase::Succeeded {
-                                status.conditions = Some(Self::succeeded_pod_conditions());
-                            }
+                            status.conditions = Some(if terminal_phase == Phase::Succeeded {
+                                Self::succeeded_pod_conditions()
+                            } else {
+                                Self::not_ready_pod_conditions()
+                            });
                         }
                         let key = build_key("pods", Some(namespace), pod_name);
                         let _ = self.storage.update(&key, &new_pod).await;
@@ -3828,12 +3845,102 @@ impl Kubelet {
         Ok(())
     }
 
+    /// Publish restart count, runtime state and readiness in the same status write.
+    async fn publish_restart_status(&self, attempted: &Pod) -> Result<()> {
+        let containers = self.runtime.get_container_statuses(attempted).await?;
+        let key = build_key(
+            "pods",
+            attempted.metadata.namespace.as_deref(),
+            &attempted.metadata.name,
+        );
+        let mut pod: Pod = self.storage.get(&key).await?;
+        if pod.metadata.uid != attempted.metadata.uid {
+            return Ok(());
+        }
+        if let Some(status) = &mut pod.status {
+            let ready = !containers.is_empty() && containers.iter().all(|cs| cs.ready);
+            let mut conditions = if ready {
+                Self::running_pod_conditions()
+            } else {
+                Self::not_ready_pod_conditions()
+            };
+            for condition in &mut conditions {
+                if let Some(existing) = status.conditions.iter().flatten().find(|existing| {
+                    existing.condition_type == condition.condition_type
+                        && existing.status == condition.status
+                }) {
+                    condition.last_transition_time = existing.last_transition_time;
+                }
+            }
+            status.container_statuses = Some(containers);
+            status.conditions = Some(conditions);
+            self.storage.update(&key, &pod).await?;
+        }
+        Ok(())
+    }
+
+    async fn mark_mount_not_ready(&self, pod: &Pod) -> Result<()> {
+        let key = build_key(
+            "pods",
+            pod.metadata.namespace.as_deref(),
+            &pod.metadata.name,
+        );
+        let mut current: Pod = self.storage.get(&key).await?;
+        if current.metadata.uid != pod.metadata.uid {
+            return Ok(());
+        }
+        let names = pod
+            .spec
+            .iter()
+            .flat_map(|spec| &spec.containers)
+            .map(|container| container.name.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let message = format!("containers with unready status: [{names}]");
+        let status = current.status.get_or_insert_with(PodStatus::default);
+        let conditions = status.conditions.get_or_insert_with(Vec::new);
+        let mut changed = false;
+
+        for condition_type in ["ContainersReady", "Ready"] {
+            if let Some(condition) = conditions
+                .iter_mut()
+                .find(|c| c.condition_type == condition_type)
+            {
+                if condition.status != "False" {
+                    condition.status = "False".into();
+                    condition.last_transition_time = Some(chrono::Utc::now());
+                    changed = true;
+                }
+                if condition.message.as_deref() != Some(&message)
+                    || condition.reason.as_deref() != Some("ContainersNotReady")
+                {
+                    condition.message = Some(message.clone());
+                    condition.reason = Some("ContainersNotReady".into());
+                    changed = true;
+                }
+            } else {
+                conditions.push(PodCondition {
+                    condition_type: condition_type.into(),
+                    status: "False".into(),
+                    message: Some(message.clone()),
+                    reason: Some("ContainersNotReady".into()),
+                    last_transition_time: Some(chrono::Utc::now()),
+                    observed_generation: None,
+                });
+                changed = true;
+            }
+        }
+        if changed {
+            self.storage.update(&key, &current).await?;
+        }
+        Ok(())
+    }
+
     /// Build the standard pod conditions for a Running pod.
-    /// Real Kubernetes sets Initialized, PodScheduled, ContainersReady, and Ready=True
-    /// when all containers are running. The e2e conformance suite checks these conditions.
     fn running_pod_conditions() -> Vec<PodCondition> {
         let now = Some(chrono::Utc::now());
         vec![
+            Self::sandbox_condition(true),
             PodCondition {
                 condition_type: "Initialized".to_string(),
                 status: "True".to_string(),
@@ -3872,6 +3979,7 @@ impl Kubelet {
     fn not_ready_pod_conditions() -> Vec<PodCondition> {
         let now = Some(chrono::Utc::now());
         vec![
+            Self::sandbox_condition(true),
             PodCondition {
                 condition_type: "Initialized".to_string(),
                 status: "True".to_string(),
@@ -3994,8 +4102,36 @@ impl Kubelet {
         }
     }
 
-    /// Build conditions for a pod whose init containers failed.
-    fn init_failed_pod_conditions(incomplete_init_names: &[String]) -> Vec<PodCondition> {
+    fn sandbox_condition(ready: bool) -> PodCondition {
+        PodCondition {
+            condition_type: "PodReadyToStartContainers".into(),
+            status: if ready { "True" } else { "False" }.into(),
+            reason: None,
+            message: (!ready).then(|| "No ready pod sandbox exists".into()),
+            last_transition_time: Some(chrono::Utc::now()),
+            observed_generation: None,
+        }
+    }
+
+    fn set_sandbox_condition(status: &mut PodStatus, ready: bool) {
+        let conditions = status.conditions.get_or_insert_with(Vec::new);
+        let next = Self::sandbox_condition(ready);
+        if let Some(current) = conditions
+            .iter_mut()
+            .find(|c| c.condition_type == next.condition_type)
+        {
+            if current.status != next.status {
+                *current = next;
+            }
+        } else {
+            conditions.push(next);
+        }
+    }
+
+    pub(crate) fn init_failed_pod_conditions(
+        incomplete_init_names: &[String],
+        sandbox_ready: bool,
+    ) -> Vec<PodCondition> {
         let now = Some(chrono::Utc::now());
         let msg = if !incomplete_init_names.is_empty() {
             format!(
@@ -4006,6 +4142,7 @@ impl Kubelet {
             "Init container failed".to_string()
         };
         vec![
+            Self::sandbox_condition(sandbox_ready),
             PodCondition {
                 condition_type: "Initialized".to_string(),
                 status: "False".to_string(),
@@ -4184,6 +4321,13 @@ impl Kubelet {
         }
 
         let mut status = new_pod.status.take().unwrap_or_default();
+        if phase == Phase::Pending {
+            let ready = self
+                .runtime
+                .is_container_running(&format!("{}_pause", pod.metadata.name))
+                .await?;
+            Self::set_sandbox_condition(&mut status, ready);
+        }
         status.phase = Some(phase);
         status.reason = reason.map(|s| s.to_string());
         status.message = message.map(|s| s.to_string());
@@ -5305,5 +5449,177 @@ mod tests {
         assert_eq!(cond_ts("PodScheduled"), initial_ts);
         assert!(cond_ts("Ready") > initial_ts);
         assert!(cond_ts("ContainersReady") > initial_ts);
+    }
+
+    #[tokio::test]
+    async fn missing_required_projection_keeps_never_restart_pod_pending() {
+        use rusternetes_storage::Storage;
+
+        let (_volumes, kubelet, backend) = worker_fixture().await;
+        let pod: Pod = serde_json::from_value(serde_json::json!({
+            "apiVersion": "v1", "kind": "Pod",
+            "metadata": {"namespace": "demo", "name": "wait-for-mount", "uid": "test-uid"},
+            "spec": {
+                "nodeName": "node-1", "restartPolicy": "Never", "automountServiceAccountToken": false,
+                "containers": [{"name": "app", "image": "example"}],
+                "volumes": [{"name": "ca", "projected": {"sources": [
+                    {"clusterTrustBundle": {"name": "missing", "path": "ca.pem", "optional": false}}
+                ]}}]
+            }
+        }))
+        .unwrap();
+        let key = "/registry/pods/demo/wait-for-mount";
+        let pod = kubelet.storage.create(key, &pod).await.unwrap();
+
+        Box::pin(kubelet.sync_pod(&pod, false)).await.unwrap();
+
+        let stored: Pod = kubelet.storage.get(key).await.unwrap();
+        let status = stored.status.unwrap();
+        assert_eq!(status.phase, Some(Phase::Pending));
+        let conditions = status.conditions.unwrap();
+        let ready = conditions
+            .iter()
+            .find(|c| c.condition_type == "Ready")
+            .unwrap();
+        assert_eq!(ready.status, "False");
+        assert_eq!(ready.reason.as_deref(), Some("ContainersNotReady"));
+        assert_eq!(
+            ready.message.as_deref(),
+            Some("containers with unready status: [app]")
+        );
+        assert!(backend.calls().is_empty());
+
+        let ctb_pem = "-----BEGIN CERTIFICATE-----\nYQ==\n-----END CERTIFICATE-----\n";
+        let ctb = rusternetes_common::resources::ClusterTrustBundle::new(
+            "missing",
+            None,
+            ctb_pem.to_string(),
+        );
+        kubelet
+            .storage
+            .create("/registry/clustertrustbundles/missing", &ctb)
+            .await
+            .unwrap();
+
+        let latest_pod: Pod = kubelet.storage.get(key).await.unwrap();
+        Box::pin(kubelet.sync_pod(&latest_pod, false))
+            .await
+            .unwrap();
+
+        let recovered: Pod = kubelet.storage.get(key).await.unwrap();
+        let recovered_status = recovered.status.unwrap();
+        assert_eq!(recovered_status.phase, Some(Phase::Running));
+        let ready_after = recovered_status
+            .conditions
+            .unwrap()
+            .into_iter()
+            .find(|c| c.condition_type == "Ready")
+            .unwrap();
+        assert_eq!(ready_after.status, "True");
+    }
+
+    #[tokio::test]
+    async fn exited_container_publishes_restart_count_with_new_state() {
+        use rusternetes_storage::Storage;
+
+        for (policy, code, previous_restarts, phase, restarts, ready) in [
+            ("Always", 0, 1, Phase::Running, 2, true),
+            ("OnFailure", 1, 0, Phase::Running, 1, true),
+            ("OnFailure", 0, 1, Phase::Succeeded, 1, false),
+            ("Never", 1, 0, Phase::Failed, 0, false),
+        ] {
+            let (_volumes, kubelet, backend) = worker_fixture().await;
+            let mut pod = make_pod("exited", "demo", None);
+            let spec = pod.spec.as_mut().unwrap();
+            spec.restart_policy = Some(policy.into());
+            spec.automount_service_account_token = Some(false);
+            spec.node_name = Some("node-1".into());
+            let mut previous = make_running_container_status("app");
+            previous.restart_count = previous_restarts;
+            pod.status = Some(PodStatus {
+                phase: Some(Phase::Running),
+                conditions: Some(super::Kubelet::running_pod_conditions()),
+                container_statuses: Some(vec![previous]),
+                ..Default::default()
+            });
+            let key = "/registry/pods/demo/exited";
+            let pod = kubelet.storage.create(key, &pod).await.unwrap();
+            backend.add("exited_app", "exited", 0);
+            backend
+                .state
+                .lock()
+                .unwrap()
+                .containers
+                .get_mut("exited_app")
+                .unwrap()
+                .exit_code = Some(code);
+
+            Box::pin(kubelet.sync_pod(&pod, false)).await.unwrap();
+
+            let result: Pod = kubelet.storage.get(key).await.unwrap();
+            let status = result.status.unwrap();
+            let container = &status.container_statuses.unwrap()[0];
+            assert_eq!(status.phase, Some(phase), "{policy}");
+            assert_eq!(container.restart_count, restarts, "{policy}");
+            assert_eq!(container.ready, ready, "{policy}");
+            let conditions = status.conditions.unwrap();
+            assert_eq!(
+                conditions
+                    .iter()
+                    .find(|c| c.condition_type == "Ready")
+                    .unwrap()
+                    .status,
+                if ready { "True" } else { "False" },
+                "{policy}"
+            );
+            if ready {
+                assert!(matches!(
+                    container.state,
+                    Some(ContainerState::Running { .. })
+                ));
+                assert!(matches!(
+                    container.last_state,
+                    Some(ContainerState::Terminated { exit_code, .. }) if i64::from(exit_code) == code
+                ));
+                assert_eq!(
+                    backend.state.lock().unwrap().containers["exited_app"]
+                        .config
+                        .attempt,
+                    restarts
+                );
+            } else {
+                assert!(
+                    matches!(container.state, Some(ContainerState::Terminated { exit_code, .. }) if i64::from(exit_code) == code)
+                );
+                assert!(backend.calls().is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn sandbox_transition_is_independent_of_container_readiness() {
+        let mut status = PodStatus {
+            conditions: Some(super::Kubelet::not_ready_pod_conditions()),
+            ..Default::default()
+        };
+        let current = |s: &PodStatus| {
+            s.conditions
+                .as_ref()
+                .unwrap()
+                .iter()
+                .find(|c| c.condition_type == "PodReadyToStartContainers")
+                .unwrap()
+                .clone()
+        };
+
+        assert_eq!(current(&status).status, "True");
+        super::Kubelet::set_sandbox_condition(&mut status, false);
+        let stopped = current(&status);
+        assert_eq!(stopped.status, "False");
+        super::Kubelet::set_sandbox_condition(&mut status, false);
+        assert_eq!(
+            current(&status).last_transition_time,
+            stopped.last_transition_time
+        );
     }
 }

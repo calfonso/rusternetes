@@ -111,7 +111,9 @@ impl LocalPodRuntime for NodeCri {
             .transpose()
             .context("Negative log byte limit")?;
 
-        let mut logs = self.backend.logs(
+        // The HTTP handler uses the timestamp to apply sinceSeconds/sinceTime,
+        // then removes it unless the caller requested timestamps.
+        let mut logs = self.backend.timestamped_logs(
             &id,
             LogsOptions {
                 stdout: true,
