@@ -136,17 +136,9 @@ fn init_basic_tracing(config: &TracingConfig) -> Result<()> {
     Ok(())
 }
 
-/// Shutdown tracing gracefully
-#[cfg(feature = "tracing-full")]
-pub fn shutdown_tracing() {
-    opentelemetry::global::shutdown_tracer_provider();
-}
-
-/// Shutdown tracing gracefully (no-op without features)
-#[cfg(not(feature = "tracing-full"))]
-pub fn shutdown_tracing() {
-    // No-op when OpenTelemetry is not enabled
-}
+/// Shut down tracing. Initialization currently installs no OpenTelemetry
+/// provider, even with `tracing-full`, so there is nothing to flush.
+pub fn shutdown_tracing() {}
 
 #[cfg(test)]
 mod tests {
@@ -177,5 +169,10 @@ mod tests {
 
         let config2 = TracingConfig::default().with_sample_rate(-0.5);
         assert_eq!(config2.sample_rate, 0.0);
+    }
+
+    #[test]
+    fn test_shutdown_tracing_is_safe() {
+        shutdown_tracing();
     }
 }
