@@ -2,7 +2,11 @@
 set -e
 
 # Conformance test runner for Rusternetes
-# This script handles the full lifecycle of running Kubernetes conformance tests
+# This script handles the full lifecycle of running Kubernetes conformance tests.
+#
+# Optional overrides (default remains Kubernetes v1.35.0):
+#   CONFORMANCE_VERSION=v1.37.2 bash scripts/run-conformance.sh
+#   CONFORMANCE_IMAGE=registry.k8s.io/conformance:v1.37.2 bash scripts/run-conformance.sh
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
@@ -57,28 +61,42 @@ fi
 # Step 5: Pre-pull required images
 # sonobuoy CLI v0.57.4 doesn't have a published container image — use v0.57.3
 echo "[5/7] Pre-pulling required container images..."
+CUSTOM_CONFORMANCE_IMAGE=false
+if [ -n "${CONFORMANCE_IMAGE:-}" ] || [ -n "${CONFORMANCE_VERSION:-}" ]; then
+    CUSTOM_CONFORMANCE_IMAGE=true
+fi
+CONFORMANCE_VERSION="${CONFORMANCE_VERSION:-v1.35.0}"
+CONFORMANCE_IMAGE="${CONFORMANCE_IMAGE:-registry.k8s.io/conformance:${CONFORMANCE_VERSION}}"
 SONOBUOY_IMAGE_TAG="v0.57.3"
 CONTAINER_RUNTIME="${CONTAINER_RUNTIME:-$(command -v podman >/dev/null 2>&1 && echo podman || echo docker)}"
 $CONTAINER_RUNTIME pull "docker.io/sonobuoy/sonobuoy:${SONOBUOY_IMAGE_TAG}" 2>/dev/null || true
 $CONTAINER_RUNTIME tag "docker.io/sonobuoy/sonobuoy:${SONOBUOY_IMAGE_TAG}" "docker.io/sonobuoy/sonobuoy:v0.57.4" 2>/dev/null || true
 $CONTAINER_RUNTIME pull docker.io/sonobuoy/systemd-logs:v0.4 2>/dev/null || true
-$CONTAINER_RUNTIME pull registry.k8s.io/conformance:v1.35.0 2>/dev/null || true
-echo "✓ Images pre-pulled"
+$CONTAINER_RUNTIME pull "${CONFORMANCE_IMAGE}" 2>/dev/null || true
+echo "✓ Images pre-pulled (conformance image: ${CONFORMANCE_IMAGE})"
 
 # Step 6: Run conformance tests
 # Accept an optional mode argument (default: certified-conformance)
 SONOBUOY_MODE="${1:-certified-conformance}"
+SONOBUOY_ARGS=(
+    run
+    --mode="${SONOBUOY_MODE}"
+    --timeout 86400
+    --plugin-env "e2e.E2E_EXTRA_ARGS=--progress-report-url=http://localhost:8099/progress --kube-api-content-type=application/json"
+    --wait
+)
+if [ "$CUSTOM_CONFORMANCE_IMAGE" = "true" ]; then
+    SONOBUOY_ARGS+=(--kube-conformance-image "${CONFORMANCE_IMAGE}")
+fi
+
 echo "[6/7] Starting conformance tests (this will take several minutes)..."
-echo "Running: sonobuoy run --mode=${SONOBUOY_MODE} --wait"
+echo "Running: sonobuoy ${SONOBUOY_ARGS[*]}"
 echo ""
 
 # Run sonobuoy and capture output
 # Force JSON encoding (rusternetes doesn't support protobuf, which is client-go's default)
 # The --kube-api-content-type flag tells the e2e test binary to use JSON for all API requests
-if sonobuoy run --mode="${SONOBUOY_MODE}" \
-    --timeout 86400 \
-    --plugin-env "e2e.E2E_EXTRA_ARGS=--progress-report-url=http://localhost:8099/progress --kube-api-content-type=application/json" \
-    --wait 2>&1 | tee /tmp/sonobuoy-latest.log; then
+if sonobuoy "${SONOBUOY_ARGS[@]}" 2>&1 | tee /tmp/sonobuoy-latest.log; then
     TEST_RESULT="PASSED"
 else
     TEST_RESULT="FAILED"
