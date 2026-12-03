@@ -7,6 +7,7 @@ pub mod csi;
 pub mod eviction;
 pub mod kubelet;
 pub mod netns;
+mod pod_dns;
 pub mod runtime;
 
 pub use kubelet::PodWorkerState;

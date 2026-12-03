@@ -10,6 +10,7 @@ mod eviction;
 mod kubelet;
 #[allow(dead_code)]
 mod netns;
+mod pod_dns;
 mod runtime;
 
 use anyhow::Result;
@@ -94,9 +95,7 @@ struct Args {
     #[arg(long, default_value = "./data/rusternetes.db")]
     data_dir: String,
 
-    /// By default, a pod's resolv.conf lists this node's own DNS server first
-    /// so pods can resolve sibling container names under Docker Compose.
-    /// Set this flag outside Compose so pods resolve cluster Service names.
+    /// Deprecated: ClusterFirst pods always use cluster DNS first.
     #[arg(long, default_value = "false")]
     pod_prefer_cluster_dns: bool,
 }
