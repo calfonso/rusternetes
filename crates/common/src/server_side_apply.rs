@@ -256,6 +256,27 @@ fn field_owned_by(field: &str, fields_v1: &Value) -> bool {
     false
 }
 
+/// Recursively merge JSON objects for Server-Side Apply, preserving keys not
+/// present in the incoming apply payload and deleting keys explicitly set to null.
+fn deep_merge_json(target: &mut Value, patch: &Value) {
+    match (target, patch) {
+        (Value::Object(target_map), Value::Object(patch_map)) => {
+            for (k, v) in patch_map {
+                if v.is_null() {
+                    target_map.remove(k);
+                } else if let Some(existing) = target_map.get_mut(k) {
+                    deep_merge_json(existing, v);
+                } else {
+                    target_map.insert(k.clone(), v.clone());
+                }
+            }
+        }
+        (target_slot, patch_val) => {
+            *target_slot = patch_val.clone();
+        }
+    }
+}
+
 /// Merge modified fields into the result
 fn merge_fields(
     target: &mut Value,
@@ -267,6 +288,10 @@ fn merge_fields(
             if key == "metadata" {
                 // Special handling for metadata - merge carefully
                 merge_metadata(target_obj, source)?;
+            } else if value.is_null() {
+                target_obj.remove(key);
+            } else if let Some(existing) = target_obj.get_mut(key) {
+                deep_merge_json(existing, value);
             } else {
                 target_obj.insert(key.clone(), value.clone());
             }
@@ -276,7 +301,7 @@ fn merge_fields(
     Ok(())
 }
 
-/// Merge metadata fields carefully (preserve system fields)
+/// Merge metadata fields carefully (preserve system fields and merge maps)
 fn merge_metadata(
     target_obj: &mut serde_json::Map<String, Value>,
     source: &Value,
@@ -303,8 +328,34 @@ fn merge_metadata(
                 "managedFields" => {
                     // Don't copy from source - we'll compute it
                 }
-                // User-controllable fields
-                "labels" | "annotations" | "finalizers" | "ownerReferences" => {
+                // Map fields: merge keys rather than replacing the entire map so
+                // labels/annotations owned by other managers (e.g. informer selector
+                // labels) are preserved during Server-Side Apply.
+                "labels" | "annotations" => {
+                    if value.is_null() {
+                        target_metadata.remove(key);
+                    } else if let Some(patch_map) = value.as_object() {
+                        let existing_entry = target_metadata
+                            .entry(key.clone())
+                            .or_insert_with(|| Value::Object(serde_json::Map::new()));
+
+                        if !existing_entry.is_object() {
+                            *existing_entry = Value::Object(serde_json::Map::new());
+                        }
+
+                        if let Some(existing_map) = existing_entry.as_object_mut() {
+                            for (k, v) in patch_map {
+                                if v.is_null() {
+                                    existing_map.remove(k);
+                                } else {
+                                    existing_map.insert(k.clone(), v.clone());
+                                }
+                            }
+                        }
+                    }
+                }
+                // Other user-controllable fields
+                "finalizers" | "ownerReferences" => {
                     target_metadata.insert(key.clone(), value.clone());
                 }
                 _ => {
@@ -602,6 +653,118 @@ mod tests {
                 assert_eq!(resource["metadata"]["resourceVersion"], "100");
                 // User fields applied
                 assert_eq!(resource["metadata"]["labels"]["app"], "test");
+            }
+            ApplyResult::Conflicts(_) => panic!("Unexpected conflicts"),
+        }
+    }
+
+    #[test]
+    fn test_metadata_merge_preserves_existing_labels_and_annotations() {
+        let current = json!({
+            "apiVersion": "certificates.k8s.io/v1",
+            "kind": "PodCertificateRequest",
+            "metadata": {
+                "name": "test",
+                "namespace": "ns-1",
+                "uid": "abc-123",
+                "labels": {
+                    "e2e-test.kubernetes.io": "podcertificaterequest-5304",
+                    "drop-me": "old"
+                },
+                "annotations": {
+                    "existing": "keep"
+                }
+            }
+        });
+
+        let desired = json!({
+            "apiVersion": "certificates.k8s.io/v1",
+            "kind": "PodCertificateRequest",
+            "metadata": {
+                "name": "test",
+                "namespace": "ns-1",
+                "uid": "abc-123",
+                "labels": {
+                    "test.podcertificaterequest.example.com": "test",
+                    "drop-me": null
+                },
+                "annotations": {
+                    "added": "yes"
+                }
+            }
+        });
+
+        let params = ApplyParams::new("test-apply".to_string());
+        let result = server_side_apply(Some(&current), &desired, &params).unwrap();
+
+        match result {
+            ApplyResult::Success(resource) => {
+                let labels = resource["metadata"]["labels"].as_object().unwrap();
+                assert_eq!(
+                    labels.get("e2e-test.kubernetes.io"),
+                    Some(&json!("podcertificaterequest-5304"))
+                );
+                assert_eq!(
+                    labels.get("test.podcertificaterequest.example.com"),
+                    Some(&json!("test"))
+                );
+                assert!(!labels.contains_key("drop-me"));
+
+                let annotations = resource["metadata"]["annotations"].as_object().unwrap();
+                assert_eq!(annotations.get("existing"), Some(&json!("keep")));
+                assert_eq!(annotations.get("added"), Some(&json!("yes")));
+            }
+            ApplyResult::Conflicts(_) => panic!("Unexpected conflicts"),
+        }
+    }
+
+    #[test]
+    fn test_deep_merge_preserves_nested_fields_and_removes_nulls() {
+        let current = json!({
+            "apiVersion": "v1",
+            "kind": "ConfigMap",
+            "metadata": {
+                "name": "test-cm",
+                "labels": {
+                    "a": "1"
+                }
+            },
+            "data": {
+                "keep": "yes",
+                "nested": {
+                    "existing": "value",
+                    "removeMe": "old"
+                }
+            }
+        });
+
+        let desired = json!({
+            "apiVersion": "v1",
+            "kind": "ConfigMap",
+            "metadata": {
+                "name": "test-cm",
+                "labels": null
+            },
+            "data": {
+                "added": "new",
+                "nested": {
+                    "updated": "ok",
+                    "removeMe": null
+                }
+            }
+        });
+
+        let params = ApplyParams::new("test-apply".to_string());
+        let result = server_side_apply(Some(&current), &desired, &params).unwrap();
+
+        match result {
+            ApplyResult::Success(resource) => {
+                assert!(resource["metadata"].get("labels").is_none());
+                assert_eq!(resource["data"]["keep"], json!("yes"));
+                assert_eq!(resource["data"]["added"], json!("new"));
+                assert_eq!(resource["data"]["nested"]["existing"], json!("value"));
+                assert_eq!(resource["data"]["nested"]["updated"], json!("ok"));
+                assert!(resource["data"]["nested"].get("removeMe").is_none());
             }
             ApplyResult::Conflicts(_) => panic!("Unexpected conflicts"),
         }
