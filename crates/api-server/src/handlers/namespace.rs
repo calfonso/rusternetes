@@ -101,51 +101,17 @@ pub async fn create(
         }
     }
 
-    // Create kube-root-ca.crt ConfigMap (required by Kubernetes conformance)
-    let ca_cert = match tokio::fs::read_to_string("/etc/kubernetes/pki/ca.crt").await {
-        Ok(s) => s,
-        Err(_) => match tokio::fs::read_to_string("/etc/kubernetes/pki/api-server.crt").await {
-            Ok(s) => s,
-            Err(_) => tokio::fs::read_to_string("/root/.rusternetes/certs/ca.crt")
-                .await
-                .unwrap_or_default(),
-        },
-    };
-
-    info!(
-        "kube-root-ca.crt for namespace {}: cert_len={}, ns_name={}",
-        ns_name,
-        ca_cert.len(),
-        namespace.metadata.name
-    );
-
-    if !ca_cert.is_empty() {
-        let ca_cm = rusternetes_common::resources::ConfigMap {
-            type_meta: rusternetes_common::types::TypeMeta {
-                kind: "ConfigMap".to_string(),
-                api_version: "v1".to_string(),
-            },
-            metadata: rusternetes_common::types::ObjectMeta::new("kube-root-ca.crt")
-                .with_namespace(ns_name.clone()),
-            data: Some(std::collections::HashMap::from([(
-                "ca.crt".to_string(),
-                ca_cert,
-            )])),
-            binary_data: None,
-            immutable: None,
-        };
-        let cm_key = build_key("configmaps", Some(&ns_name), "kube-root-ca.crt");
-        match state.storage.create(&cm_key, &ca_cm).await {
-            Ok(_) => info!("Created kube-root-ca.crt in namespace {}", ns_name),
-            Err(e) => warn!(
-                "Failed to create kube-root-ca.crt in namespace {}: {}",
-                ns_name, e
-            ),
-        }
-    } else {
+    // Publish kube-root-ca.crt ConfigMap from the API server's configured root CA.
+    if let Err(e) = crate::bootstrap::publish_root_ca(
+        state.storage.as_ref(),
+        &ns_name,
+        state.ca_cert_pem.as_deref(),
+    )
+    .await
+    {
         warn!(
-            "CA cert is empty, skipping kube-root-ca.crt for namespace {}",
-            ns_name
+            "Failed to publish kube-root-ca.crt in namespace {}: {}",
+            ns_name, e
         );
     }
 
@@ -691,4 +657,71 @@ pub async fn deletecollection_namespaces(
         deleted_count
     );
     Ok(StatusCode::OK)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rusternetes_common::{
+        auth::{TokenManager, UserInfo},
+        authz::AlwaysAllowAuthorizer,
+        observability::MetricsRegistry,
+        resources::ConfigMap,
+    };
+    use rusternetes_storage::StorageBackend;
+
+    #[tokio::test]
+    async fn create_namespace_publishes_configured_client_ca_without_default_ca_path() {
+        let path = std::env::temp_dir().join(format!("rusternetes-ns-ca-{}", uuid::Uuid::new_v4()));
+        let expected_ca =
+            "-----BEGIN CERTIFICATE-----\nconfigured-namespace-ca\n-----END CERTIFICATE-----\n";
+        std::fs::write(&path, expected_ca).unwrap();
+
+        let ca_pem = crate::bootstrap::root_ca_pem(path.to_str(), None).unwrap();
+        std::fs::remove_file(&path).unwrap();
+
+        let storage = Arc::new(StorageBackend::new_memory());
+        let state = Arc::new(
+            ApiServerState::new(
+                storage.clone(),
+                Arc::new(TokenManager::new(b"test-secret")),
+                Arc::new(AlwaysAllowAuthorizer),
+                Arc::new(MetricsRegistry::new()),
+                true,
+            )
+            .with_ca_cert(ca_pem),
+        );
+        let auth_ctx = AuthContext {
+            user: UserInfo {
+                username: "system:admin".to_string(),
+                uid: "admin".to_string(),
+                groups: vec!["system:masters".to_string()],
+                extra: HashMap::new(),
+            },
+        };
+
+        let (status, _) = create(
+            State(state),
+            Extension(auth_ctx),
+            Query(HashMap::new()),
+            Json(Namespace::new("custom-ns")),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(status, StatusCode::CREATED);
+
+        let cm: ConfigMap = storage
+            .get("/registry/configmaps/custom-ns/kube-root-ca.crt")
+            .await
+            .unwrap();
+        assert_eq!(
+            cm.data
+                .as_ref()
+                .and_then(|d| d.get("ca.crt"))
+                .map(String::as_str),
+            Some(expected_ca)
+        );
+        assert!(!cm.metadata.uid.is_empty());
+    }
 }
