@@ -359,6 +359,7 @@ pub async fn create(
         .await;
 
     pod.metadata.namespace = Some(namespace.clone());
+    state.admit_pod(&mut pod).await?;
     validate_certificate_projections(&mut pod)?;
 
     // Apply LimitRange defaults and validate constraints (reuse already-fetched list)
@@ -974,6 +975,7 @@ pub async fn update(
     }
 
     pod.metadata.namespace = Some(namespace.clone());
+    state.admit_pod(&mut pod).await?;
     validate_certificate_projections(&mut pod)?;
 
     // Run validating webhooks
@@ -1471,6 +1473,7 @@ pub async fn patch(
                     // Ensure metadata matches URL
                     applied_pod.metadata.name = name.clone();
                     applied_pod.metadata.namespace = Some(namespace.clone());
+                    state.admit_pod(&mut applied_pod).await?;
 
                     validate_certificate_projections(&mut applied_pod)?;
 
@@ -1576,6 +1579,7 @@ pub async fn patch(
         )?;
         subresource.prepare(&current_pod, &mut patched_pod)?;
     }
+    state.admit_pod(&mut patched_pod).await?;
 
     validate_certificate_projections(&mut patched_pod)?;
 

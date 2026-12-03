@@ -34,6 +34,8 @@ pub mod volume_expansion;
 pub mod volume_snapshot;
 pub mod vpa;
 
+use rusternetes_common::admission::{admit_pod, PodAdmissionPlugins};
+
 /// Check ResourceQuota before creating a pod in a namespace.
 /// Returns Ok(()) if quota allows, Err with quota exceeded message otherwise.
 pub async fn check_resource_quota<S: rusternetes_storage::Storage>(

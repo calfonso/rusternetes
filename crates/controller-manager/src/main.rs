@@ -1,4 +1,4 @@
-mod controllers;
+use rusternetes_controller_manager::controllers;
 
 use anyhow::Result;
 use clap::Parser;

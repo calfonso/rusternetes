@@ -939,6 +939,31 @@ pub async fn set_default_storage_class<S: Storage>(
     Ok(())
 }
 
+/// Apply the built-in ServiceAccount admission to pods written by embedded controllers.
+#[allow(dead_code)] // Used by embedding binaries, not the standalone api-server binary.
+pub struct ServiceAccountTokenAdmission;
+
+impl<S: Storage> rusternetes_common::admission::PodAdmissionPlugin<S>
+    for ServiceAccountTokenAdmission
+{
+    fn admit_pod<'a>(
+        &'a self,
+        storage: &'a S,
+        pod: &'a mut Pod,
+    ) -> rusternetes_common::admission::PodAdmissionFuture<'a> {
+        Box::pin(async move {
+            let namespace = pod
+                .metadata
+                .namespace
+                .as_deref()
+                .unwrap_or("default")
+                .to_owned();
+            inject_service_account_token(storage, &namespace, pod).await;
+            Ok(())
+        })
+    }
+}
+
 /// ServiceAccount admission controller - injects service account token volumes into pods
 /// This is a built-in admission controller that:
 /// 1. Sets serviceAccountName to "default" if not specified

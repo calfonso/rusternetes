@@ -43,6 +43,7 @@ fn pod_available(pod: &Pod, min_ready_seconds: i32, now: chrono::DateTime<chrono
 }
 
 pub struct StatefulSetController<S: Storage> {
+    admission: super::PodAdmissionPlugins<S>,
     storage: Arc<S>,
 }
 
@@ -86,7 +87,16 @@ fn with_claim_volumes(statefulset: &StatefulSet, ordinal: i32, mut spec: PodSpec
 
 impl<S: Storage + 'static> StatefulSetController<S> {
     pub fn new(storage: Arc<S>) -> Self {
-        Self { storage }
+        Self {
+            storage,
+            admission: Vec::new(),
+        }
+    }
+
+    pub fn with_admission_plugins(mut self, mut plugins: super::PodAdmissionPlugins<S>) -> Self {
+        plugins.append(&mut self.admission);
+        self.admission = plugins;
+        self
     }
 
     /// Re-read the pod, apply `mutate`, and write it back. On a resource-version
@@ -1173,7 +1183,7 @@ impl<S: Storage + 'static> StatefulSetController<S> {
             }
         }
 
-        let pod = Pod {
+        let mut pod = Pod {
             type_meta: rusternetes_common::types::TypeMeta {
                 kind: "Pod".to_string(),
                 api_version: "v1".to_string(),
@@ -1204,6 +1214,8 @@ impl<S: Storage + 'static> StatefulSetController<S> {
                 start_time: None,
             }),
         };
+
+        super::admit_pod(&self.admission, &*self.storage, &mut pod).await?;
 
         // Check ResourceQuota before creating pod
         super::check_resource_quota(&*self.storage, namespace).await?;
@@ -1262,7 +1274,7 @@ impl<S: Storage + 'static> StatefulSetController<S> {
             }
         }
 
-        let pod = Pod {
+        let mut pod = Pod {
             type_meta: rusternetes_common::types::TypeMeta {
                 kind: "Pod".to_string(),
                 api_version: "v1".to_string(),
@@ -1294,6 +1306,7 @@ impl<S: Storage + 'static> StatefulSetController<S> {
             }),
         };
 
+        super::admit_pod(&self.admission, &*self.storage, &mut pod).await?;
         super::check_resource_quota(&*self.storage, namespace).await?;
 
         let key = format!("/registry/pods/{}/{}", namespace, pod_name);

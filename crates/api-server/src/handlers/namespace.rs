@@ -22,7 +22,7 @@ pub async fn create(
     State(state): State<Arc<ApiServerState>>,
     Extension(auth_ctx): Extension<AuthContext>,
     Query(params): Query<HashMap<String, String>>,
-    Json(mut namespace): Json<Namespace>,
+    Json(namespace): Json<Namespace>,
 ) -> Result<(StatusCode, Json<Namespace>)> {
     info!("Creating namespace: {}", namespace.metadata.name);
 
@@ -39,6 +39,16 @@ pub async fn create(
         }
     }
 
+    let created = create_namespace(&state, namespace, is_dry_run).await?;
+    Ok((StatusCode::CREATED, Json(created)))
+}
+
+/// Create a namespace after the caller has authorized the request.
+pub async fn create_namespace(
+    state: &Arc<ApiServerState>,
+    mut namespace: Namespace,
+    is_dry_run: bool,
+) -> Result<Namespace> {
     // Enrich metadata with system fields
     namespace.metadata.ensure_uid();
     namespace.metadata.ensure_creation_timestamp();
@@ -71,7 +81,7 @@ pub async fn create(
             "Dry-run: Namespace {} validated successfully (not created)",
             namespace.metadata.name
         );
-        return Ok((StatusCode::CREATED, Json(namespace)));
+        return Ok(namespace);
     }
 
     let created = state.storage.create(&key, &namespace).await?;
@@ -80,7 +90,7 @@ pub async fn create(
     let ns_name = created.metadata.name.clone();
     info!("Creating default ServiceAccount for namespace: {}", ns_name);
 
-    match create_default_service_account(&state, &ns_name).await {
+    match create_default_service_account(state, &ns_name).await {
         Ok(_) => {
             info!(
                 "Successfully created default ServiceAccount for namespace: {}",
@@ -192,7 +202,7 @@ pub async fn create(
         }
     }
 
-    Ok((StatusCode::CREATED, Json(created)))
+    Ok(created)
 }
 
 pub async fn get(

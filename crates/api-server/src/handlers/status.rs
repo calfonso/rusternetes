@@ -46,6 +46,26 @@ fn extract_resource_type_from_uri(uri: &Uri) -> String {
     }
 }
 
+fn api_group_version(uri: &Uri) -> (&str, &str) {
+    let mut parts = uri.path().trim_start_matches('/').split('/');
+    if parts.next() == Some("apis") {
+        (
+            parts.next().unwrap_or_default(),
+            parts.next().unwrap_or_default(),
+        )
+    } else {
+        ("", "v1")
+    }
+}
+
+fn status_kind(state: &ApiServerState, uri: &Uri, resource: &str) -> (String, String) {
+    let (group, version) = api_group_version(uri);
+    state
+        .extensions
+        .resource_kind(group, Some(version), resource)
+        .unwrap_or_else(|| resource_type_to_kind_api_version(resource))
+}
+
 /// Map resource type to Kind and apiVersion for TypeMeta injection.
 fn resource_type_to_kind_api_version(resource_type: &str) -> (String, String) {
     match resource_type {
@@ -121,6 +141,7 @@ pub async fn update_status(
 
     // Check authorization - use 'update' verb with '/status' subresource
     let attrs = RequestAttributes::new(auth_ctx.user, "update", &resource_type)
+        .with_api_group(api_group_version(&uri).0)
         .with_namespace(&namespace)
         .with_name(&name)
         .with_subresource("status");
@@ -173,7 +194,7 @@ pub async fn update_status(
             result_obj.remove("resourceVersion");
             // Ensure TypeMeta
             if !result_obj.contains_key("kind") || !result_obj.contains_key("apiVersion") {
-                let (kind, api_version) = resource_type_to_kind_api_version(&resource_type);
+                let (kind, api_version) = status_kind(&state, &uri, &resource_type);
                 result_obj
                     .entry("kind".to_string())
                     .or_insert_with(|| Value::String(kind));
@@ -186,7 +207,7 @@ pub async fn update_status(
         let mut saved: Value = state.storage.update(&key, &result).await?;
         // Ensure kind/apiVersion in response
         if let Some(obj) = saved.as_object_mut() {
-            let (kind, api_version) = resource_type_to_kind_api_version(&resource_type);
+            let (kind, api_version) = status_kind(&state, &uri, &resource_type);
             obj.entry("kind".to_string())
                 .or_insert_with(|| Value::String(kind));
             obj.entry("apiVersion".to_string())
@@ -301,7 +322,7 @@ pub async fn update_status(
     // may strip kind/apiVersion and K8s clients require them in responses.
     if let Some(obj) = updated_resource.as_object_mut() {
         if !obj.contains_key("kind") || !obj.contains_key("apiVersion") {
-            let (kind, api_version) = resource_type_to_kind_api_version(&resource_type);
+            let (kind, api_version) = status_kind(&state, &uri, &resource_type);
             obj.entry("kind".to_string())
                 .or_insert_with(|| Value::String(kind));
             obj.entry("apiVersion".to_string())
@@ -315,7 +336,7 @@ pub async fn update_status(
     // Ensure kind/apiVersion are always present in the response — the storage round-trip
     // may strip them if the original stored resource was missing TypeMeta fields.
     if let Some(obj) = saved.as_object_mut() {
-        let (kind, api_version) = resource_type_to_kind_api_version(&resource_type);
+        let (kind, api_version) = status_kind(&state, &uri, &resource_type);
         obj.entry("kind".to_string())
             .or_insert_with(|| Value::String(kind));
         obj.entry("apiVersion".to_string())
@@ -353,6 +374,7 @@ pub async fn update_cluster_status(
     // Check authorization
     let attrs = RequestAttributes::new(auth_ctx.user, "update", &resource_type)
         .with_name(&name)
+        .with_api_group(api_group_version(&uri).0)
         .with_subresource("status");
 
     match state.authorizer.authorize(&attrs).await? {
@@ -440,7 +462,7 @@ async fn update_cluster_status_once(
             result_obj.remove("resourceVersion");
             // Ensure TypeMeta
             if !result_obj.contains_key("kind") || !result_obj.contains_key("apiVersion") {
-                let (kind, api_version) = resource_type_to_kind_api_version(&resource_type);
+                let (kind, api_version) = status_kind(state, uri, &resource_type);
                 result_obj
                     .entry("kind".to_string())
                     .or_insert_with(|| Value::String(kind));
@@ -453,7 +475,7 @@ async fn update_cluster_status_once(
         let mut saved: Value = state.storage.update(key, &result).await?;
         // Ensure kind/apiVersion in response
         if let Some(obj) = saved.as_object_mut() {
-            let (kind, api_version) = resource_type_to_kind_api_version(&resource_type);
+            let (kind, api_version) = status_kind(state, uri, &resource_type);
             obj.entry("kind".to_string())
                 .or_insert_with(|| Value::String(kind));
             obj.entry("apiVersion".to_string())
@@ -587,7 +609,7 @@ async fn update_cluster_status_once(
     // Ensure TypeMeta fields are present
     if let Some(obj) = updated_resource.as_object_mut() {
         if !obj.contains_key("kind") || !obj.contains_key("apiVersion") {
-            let (kind, api_version) = resource_type_to_kind_api_version(&resource_type);
+            let (kind, api_version) = status_kind(state, uri, &resource_type);
             obj.entry("kind".to_string())
                 .or_insert_with(|| Value::String(kind));
             obj.entry("apiVersion".to_string())
@@ -600,7 +622,7 @@ async fn update_cluster_status_once(
 
     // Ensure kind/apiVersion are always present in the response
     if let Some(obj) = saved.as_object_mut() {
-        let (kind, api_version) = resource_type_to_kind_api_version(&resource_type);
+        let (kind, api_version) = status_kind(state, uri, &resource_type);
         obj.entry("kind".to_string())
             .or_insert_with(|| Value::String(kind));
         obj.entry("apiVersion".to_string())
@@ -625,6 +647,7 @@ pub async fn get_status(
 
     // Check authorization
     let attrs = RequestAttributes::new(auth_ctx.user, "get", &resource_type)
+        .with_api_group(api_group_version(&uri).0)
         .with_namespace(&namespace)
         .with_name(&name)
         .with_subresource("status");
@@ -641,7 +664,7 @@ pub async fn get_status(
 
     // Ensure kind/apiVersion are present in the response
     if let Some(obj) = resource.as_object_mut() {
-        let (kind, api_version) = resource_type_to_kind_api_version(&resource_type);
+        let (kind, api_version) = status_kind(&state, &uri, &resource_type);
         obj.entry("kind".to_string())
             .or_insert_with(|| Value::String(kind));
         obj.entry("apiVersion".to_string())
@@ -663,6 +686,7 @@ pub async fn get_cluster_status(
 
     // Check authorization
     let attrs = RequestAttributes::new(auth_ctx.user, "get", &resource_type)
+        .with_api_group(api_group_version(&uri).0)
         .with_name(&name)
         .with_subresource("status");
 
@@ -678,7 +702,7 @@ pub async fn get_cluster_status(
 
     // Ensure kind/apiVersion are present in the response
     if let Some(obj) = resource.as_object_mut() {
-        let (kind, api_version) = resource_type_to_kind_api_version(&resource_type);
+        let (kind, api_version) = status_kind(&state, &uri, &resource_type);
         obj.entry("kind".to_string())
             .or_insert_with(|| Value::String(kind));
         obj.entry("apiVersion".to_string())
