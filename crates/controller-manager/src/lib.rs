@@ -15,8 +15,9 @@ use controllers::{
     replicaset::ReplicaSetController, replicationcontroller::ReplicationControllerController,
     resource_quota::ResourceQuotaController, service::ServiceController,
     serviceaccount::ServiceAccountController, statefulset::StatefulSetController,
-    ttl_controller::TTLController, volume_expansion::VolumeExpansionController,
-    volume_snapshot::VolumeSnapshotController, vpa::VerticalPodAutoscalerController,
+    storage_version_migration::StorageVersionMigrationController, ttl_controller::TTLController,
+    volume_expansion::VolumeExpansionController, volume_snapshot::VolumeSnapshotController,
+    vpa::VerticalPodAutoscalerController,
 };
 use rusternetes_storage::StorageBackend;
 use std::sync::Arc;
@@ -284,6 +285,14 @@ pub async fn run(
         let c = Arc::new(APIServiceAvailabilityController::new(s));
         if let Err(e) = c.run().await {
             error!("APIService availability controller error: {}", e);
+        }
+    });
+
+    let s = storage.clone();
+    tokio::spawn(async move {
+        let c = Arc::new(StorageVersionMigrationController::new(s));
+        if let Err(e) = c.run().await {
+            error!("StorageVersionMigration controller error: {}", e);
         }
     });
 

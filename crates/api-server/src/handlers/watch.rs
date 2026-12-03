@@ -1395,6 +1395,7 @@ fn resource_type_to_kind_and_version(resource_type: &str, api_group: &str) -> (S
         "validatingadmissionpolicies" => "ValidatingAdmissionPolicy",
         "validatingadmissionpolicybindings" => "ValidatingAdmissionPolicyBinding",
         "certificatesigningrequests" => "CertificateSigningRequest",
+        "storageversionmigrations" => "StorageVersionMigration",
         "flowschemas" => "FlowSchema",
         "prioritylevelconfigurations" => "PriorityLevelConfiguration",
         "servicecidrs" => "ServiceCIDR",
@@ -1505,6 +1506,7 @@ impl_has_metadata!(
     rusternetes_common::resources::Role,
     rusternetes_common::resources::RoleBinding,
     rusternetes_common::resources::CertificateSigningRequest,
+    rusternetes_common::resources::StorageVersionMigration,
     rusternetes_common::resources::FlowSchema,
     rusternetes_common::resources::PriorityLevelConfiguration,
     rusternetes_common::resources::IngressClass,
@@ -1955,6 +1957,22 @@ pub async fn watch_validatingadmissionpolicybindings(
         auth_ctx,
         "validatingadmissionpolicybindings",
         "admissionregistration.k8s.io",
+        params,
+    )
+    .await
+}
+
+/// Watch storageversionmigrations (cluster-scoped)
+pub async fn watch_storageversionmigrations(
+    State(state): State<Arc<ApiServerState>>,
+    Extension(auth_ctx): Extension<AuthContext>,
+    Query(params): Query<WatchParams>,
+) -> Result<Response> {
+    watch_cluster_scoped::<rusternetes_common::resources::StorageVersionMigration>(
+        state,
+        auth_ctx,
+        "storageversionmigrations",
+        "storagemigration.k8s.io",
         params,
     )
     .await
