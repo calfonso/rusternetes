@@ -1,7 +1,68 @@
-use crate::client::ApiClient;
+use crate::client::{ApiClient, GetError};
 use crate::types::TopCommands;
 use anyhow::Result;
 use serde::Deserialize;
+
+pub const METRICS_V1_GROUP_VERSION: &str = "metrics.k8s.io/v1";
+pub const METRICS_V1BETA1_GROUP_VERSION: &str = "metrics.k8s.io/v1beta1";
+
+/// Build `(v1_path, v1beta1_path)` for node metrics endpoints (KEP-5207 GA in 1.37).
+pub fn node_metrics_paths(name: Option<&str>) -> (String, String) {
+    if let Some(n) = name {
+        (
+            format!("/apis/{}/nodes/{}", METRICS_V1_GROUP_VERSION, n),
+            format!("/apis/{}/nodes/{}", METRICS_V1BETA1_GROUP_VERSION, n),
+        )
+    } else {
+        (
+            format!("/apis/{}/nodes", METRICS_V1_GROUP_VERSION),
+            format!("/apis/{}/nodes", METRICS_V1BETA1_GROUP_VERSION),
+        )
+    }
+}
+
+/// Build `(v1_path, v1beta1_path)` for pod metrics endpoints (KEP-5207 GA in 1.37).
+pub fn pod_metrics_paths(namespace: Option<&str>, name: Option<&str>) -> (String, String) {
+    if let Some(n) = name {
+        let ns = namespace.unwrap_or("default");
+        (
+            format!(
+                "/apis/{}/namespaces/{}/pods/{}",
+                METRICS_V1_GROUP_VERSION, ns, n
+            ),
+            format!(
+                "/apis/{}/namespaces/{}/pods/{}",
+                METRICS_V1BETA1_GROUP_VERSION, ns, n
+            ),
+        )
+    } else if let Some(ns) = namespace {
+        (
+            format!("/apis/{}/namespaces/{}/pods", METRICS_V1_GROUP_VERSION, ns),
+            format!(
+                "/apis/{}/namespaces/{}/pods",
+                METRICS_V1BETA1_GROUP_VERSION, ns
+            ),
+        )
+    } else {
+        (
+            format!("/apis/{}/pods", METRICS_V1_GROUP_VERSION),
+            format!("/apis/{}/pods", METRICS_V1BETA1_GROUP_VERSION),
+        )
+    }
+}
+
+/// Query `metrics.k8s.io/v1` first and fall back to `metrics.k8s.io/v1beta1` on `404 NotFound`.
+pub async fn fetch_metrics_with_fallback(
+    client: &ApiClient,
+    v1_path: &str,
+    v1beta1_path: &str,
+) -> Result<serde_json::Value, GetError> {
+    match client.get::<serde_json::Value>(v1_path).await {
+        Ok(response) => Ok(response),
+        Err(GetError::NotFound) => client.get::<serde_json::Value>(v1beta1_path).await,
+        Err(err) => Err(err),
+    }
+}
 
 #[derive(Deserialize)]
 struct NodeMetrics {
@@ -40,14 +101,10 @@ pub async fn execute(
 ) -> Result<()> {
     match command {
         TopCommands::Node { name, selector: _ } => {
-            // Try to fetch node metrics from metrics server API
-            let path = if let Some(n) = name {
-                format!("/apis/metrics.k8s.io/v1beta1/nodes/{}", n)
-            } else {
-                "/apis/metrics.k8s.io/v1beta1/nodes".to_string()
-            };
+            // Query metrics.k8s.io/v1 first and fall back to metrics.k8s.io/v1beta1 on 404 NotFound
+            let (v1_path, v1beta1_path) = node_metrics_paths(name.as_deref());
 
-            match client.get::<serde_json::Value>(&path).await {
+            match fetch_metrics_with_fallback(client, &v1_path, &v1beta1_path).await {
                 Ok(response) => {
                     if let Some(items) = response.get("items").and_then(|i| i.as_array()) {
                         println!(
@@ -95,19 +152,9 @@ pub async fn execute(
                 Some(namespace.as_deref().unwrap_or(default_namespace))
             };
 
-            let path = if let Some(n) = name {
-                format!(
-                    "/apis/metrics.k8s.io/v1beta1/namespaces/{}/pods/{}",
-                    ns.unwrap_or("default"),
-                    n
-                )
-            } else if let Some(namespace) = ns {
-                format!("/apis/metrics.k8s.io/v1beta1/namespaces/{}/pods", namespace)
-            } else {
-                "/apis/metrics.k8s.io/v1beta1/pods".to_string()
-            };
+            let (v1_path, v1beta1_path) = pod_metrics_paths(ns, name.as_deref());
 
-            match client.get::<serde_json::Value>(&path).await {
+            match fetch_metrics_with_fallback(client, &v1_path, &v1beta1_path).await {
                 Ok(response) => {
                     if let Some(items) = response.get("items").and_then(|i| i.as_array()) {
                         if containers {
@@ -231,22 +278,121 @@ mod tests {
 
     #[test]
     fn test_metrics_api_path_node() {
-        let path = "/apis/metrics.k8s.io/v1beta1/nodes";
-        assert!(path.contains("metrics.k8s.io"));
+        let (v1, v1beta1) = node_metrics_paths(None);
+        assert_eq!(v1, "/apis/metrics.k8s.io/v1/nodes");
+        assert_eq!(v1beta1, "/apis/metrics.k8s.io/v1beta1/nodes");
     }
 
     #[test]
     fn test_metrics_api_path_specific_node() {
-        let name = "node-1";
-        let path = format!("/apis/metrics.k8s.io/v1beta1/nodes/{}", name);
-        assert_eq!(path, "/apis/metrics.k8s.io/v1beta1/nodes/node-1");
+        let (v1, v1beta1) = node_metrics_paths(Some("node-1"));
+        assert_eq!(v1, "/apis/metrics.k8s.io/v1/nodes/node-1");
+        assert_eq!(v1beta1, "/apis/metrics.k8s.io/v1beta1/nodes/node-1");
     }
 
     #[test]
     fn test_metrics_api_path_pod_in_namespace() {
-        let ns = "default";
-        let path = format!("/apis/metrics.k8s.io/v1beta1/namespaces/{}/pods", ns);
-        assert_eq!(path, "/apis/metrics.k8s.io/v1beta1/namespaces/default/pods");
+        let (v1, v1beta1) = pod_metrics_paths(Some("default"), None);
+        assert_eq!(v1, "/apis/metrics.k8s.io/v1/namespaces/default/pods");
+        assert_eq!(
+            v1beta1,
+            "/apis/metrics.k8s.io/v1beta1/namespaces/default/pods"
+        );
+
+        let (v1_named, v1beta1_named) = pod_metrics_paths(Some("default"), Some("web-pod"));
+        assert_eq!(
+            v1_named,
+            "/apis/metrics.k8s.io/v1/namespaces/default/pods/web-pod"
+        );
+        assert_eq!(
+            v1beta1_named,
+            "/apis/metrics.k8s.io/v1beta1/namespaces/default/pods/web-pod"
+        );
+
+        let (v1_all, v1beta1_all) = pod_metrics_paths(None, None);
+        assert_eq!(v1_all, "/apis/metrics.k8s.io/v1/pods");
+        assert_eq!(v1beta1_all, "/apis/metrics.k8s.io/v1beta1/pods");
+    }
+
+    #[tokio::test]
+    async fn test_fetch_metrics_v1_to_v1beta1_fallback_on_404() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            // First request: /apis/metrics.k8s.io/v1/nodes -> 404 NotFound
+            let (mut stream1, _) = listener.accept().await.unwrap();
+            let mut buf1 = [0u8; 1024];
+            let n1 = stream1.read(&mut buf1).await.unwrap();
+            let req1 = String::from_utf8_lossy(&buf1[..n1]);
+            assert!(req1.starts_with("GET /apis/metrics.k8s.io/v1/nodes "));
+            let resp1 = "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: 2\r\n\r\n{}";
+            stream1.write_all(resp1.as_bytes()).await.unwrap();
+
+            // Second request: /apis/metrics.k8s.io/v1beta1/nodes -> 200 OK
+            let (mut stream2, _) = listener.accept().await.unwrap();
+            let mut buf2 = [0u8; 1024];
+            let n2 = stream2.read(&mut buf2).await.unwrap();
+            let req2 = String::from_utf8_lossy(&buf2[..n2]);
+            assert!(req2.starts_with("GET /apis/metrics.k8s.io/v1beta1/nodes "));
+            let body2 = r#"{"kind":"NodeMetricsList","apiVersion":"metrics.k8s.io/v1beta1","items":[{"metadata":{"name":"node-1"},"usage":{"cpu":"125m","memory":"512Mi"}}]}"#;
+            let resp2 = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
+                body2.len(),
+                body2
+            );
+            stream2.write_all(resp2.as_bytes()).await.unwrap();
+        });
+
+        let client = ApiClient::new(&format!("http://{}", addr), false, None).unwrap();
+        let (v1_path, v1beta1_path) = node_metrics_paths(None);
+        let value = fetch_metrics_with_fallback(&client, &v1_path, &v1beta1_path)
+            .await
+            .unwrap();
+
+        assert_eq!(value["apiVersion"], "metrics.k8s.io/v1beta1");
+        assert_eq!(value["items"][0]["metadata"]["name"], "node-1");
+
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_fetch_metrics_prefers_v1_when_available() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            // First request: /apis/metrics.k8s.io/v1/namespaces/default/pods -> 200 OK
+            let (mut stream1, _) = listener.accept().await.unwrap();
+            let mut buf1 = [0u8; 1024];
+            let n1 = stream1.read(&mut buf1).await.unwrap();
+            let req1 = String::from_utf8_lossy(&buf1[..n1]);
+            assert!(req1.starts_with("GET /apis/metrics.k8s.io/v1/namespaces/default/pods "));
+            let body1 = r#"{"kind":"PodMetricsList","apiVersion":"metrics.k8s.io/v1","items":[{"metadata":{"name":"pod-1"},"containers":[{"name":"app","usage":{"cpu":"50m","memory":"64Mi"}}]}]}"#;
+            let resp1 = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
+                body1.len(),
+                body1
+            );
+            stream1.write_all(resp1.as_bytes()).await.unwrap();
+        });
+
+        let client = ApiClient::new(&format!("http://{}", addr), false, None).unwrap();
+        let (v1_path, v1beta1_path) = pod_metrics_paths(Some("default"), None);
+        let value = fetch_metrics_with_fallback(&client, &v1_path, &v1beta1_path)
+            .await
+            .unwrap();
+
+        assert_eq!(value["apiVersion"], "metrics.k8s.io/v1");
+        assert_eq!(value["items"][0]["metadata"]["name"], "pod-1");
+
+        server.await.unwrap();
     }
 
     #[test]

@@ -267,6 +267,11 @@ fn format_output(result: &ApplyResult, options: &ApplyOptions) {
                 print!("{}", yaml);
             }
         }
+        Some("kyaml") => {
+            if let Ok(kyaml) = crate::kyaml::to_kyaml(&result.response) {
+                print!("{}", kyaml);
+            }
+        }
         Some("name") => {
             println!("{}", result.resource_label());
         }
@@ -975,6 +980,11 @@ pub async fn execute_subcommand(
                             let parsed: Value = serde_json::from_str(config)
                                 .unwrap_or_else(|_| Value::String(config.to_string()));
                             println!("{}", serde_json::to_string_pretty(&parsed)?);
+                        }
+                        "kyaml" => {
+                            let parsed: Value = serde_json::from_str(config)
+                                .unwrap_or_else(|_| Value::String(config.to_string()));
+                            print!("{}", crate::kyaml::to_kyaml(&parsed)?);
                         }
                         _ => {
                             // Convert JSON annotation to YAML

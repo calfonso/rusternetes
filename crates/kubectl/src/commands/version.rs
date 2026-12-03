@@ -53,6 +53,12 @@ pub async fn execute(client: &ApiClient, client_only: bool, output: Option<&str>
                 });
                 println!("{}", serde_yaml::to_string(&version_info)?);
             }
+            Some("kyaml") => {
+                let version_info = json!({
+                    "clientVersion": client_version
+                });
+                print!("{}", crate::kyaml::to_kyaml(&version_info)?);
+            }
             _ => {
                 println!("Client Version: v{}", CLIENT_VERSION);
                 println!("Kustomize Version: v5.0.0");
@@ -95,6 +101,17 @@ pub async fn execute(client: &ApiClient, client_only: bool, output: Option<&str>
                     }
                 });
                 println!("{}", serde_yaml::to_string(&version_info)?);
+            }
+            Some("kyaml") => {
+                let version_info = json!({
+                    "clientVersion": client_version,
+                    "serverVersion": {
+                        "major": server_version.major,
+                        "minor": server_version.minor,
+                        "gitVersion": server_version.git_version,
+                    }
+                });
+                print!("{}", crate::kyaml::to_kyaml(&version_info)?);
             }
             _ => {
                 println!("Client Version: v{}", CLIENT_VERSION);

@@ -3,8 +3,43 @@ use anyhow::{Context, Result};
 use serde_json::json;
 use std::collections::HashMap;
 
+pub const FILENAME_DEPRECATION_WARNING: &str =
+    "Warning: flag --filename/-f is deprecated and will be removed in a future release. Use kubectl create -f or kubectl apply -f instead.";
+
+/// Returns the Kubernetes 1.37 deprecation warning if `--filename` / `-f` was passed to `kubectl run`.
+pub fn check_filename_deprecation(filenames: &[String]) -> Option<&'static str> {
+    if filenames.is_empty() {
+        None
+    } else {
+        Some(FILENAME_DEPRECATION_WARNING)
+    }
+}
+
+/// Emits the Kubernetes 1.37 deprecation warning to stderr if `--filename` / `-f` was passed to `kubectl run`.
+pub fn emit_filename_deprecation_warning(filenames: &[String]) -> bool {
+    if let Some(warning) = check_filename_deprecation(filenames) {
+        eprintln!("{}", warning);
+        true
+    } else {
+        false
+    }
+}
+
+/// Format a pod object for `kubectl run` output (`yaml`, `kyaml`, `json`).
+pub fn format_pod_output(pod: &serde_json::Value, output: Option<&str>) -> Result<String> {
+    match output {
+        Some("json") => Ok(format!("{}\n", serde_json::to_string_pretty(pod)?)),
+        Some("kyaml") => crate::kyaml::to_kyaml(pod),
+        Some("yaml") | None => Ok(serde_yaml::to_string(pod)?),
+        Some(other) => anyhow::bail!(
+            "Unknown output format: {}. Supported formats: json, yaml, kyaml",
+            other
+        ),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-pub async fn execute(
+pub async fn execute_with_options(
     client: &ApiClient,
     name: &str,
     namespace: &str,
@@ -16,7 +51,11 @@ pub async fn execute(
     command: &[String],
     args: &[String],
     dry_run: Option<&str>,
+    filenames: &[String],
+    output: Option<&str>,
 ) -> Result<()> {
+    emit_filename_deprecation_warning(filenames);
+
     // Build labels map
     let mut label_map: HashMap<String, String> = HashMap::new();
     label_map.insert("run".to_string(), name.to_string());
@@ -90,8 +129,8 @@ pub async fn execute(
     if let Some(dr) = dry_run {
         if dr == "client" {
             // Just print the resource
-            let yaml = serde_yaml::to_string(&pod)?;
-            print!("{}", yaml);
+            let formatted = format_pod_output(&pod, output)?;
+            print!("{}", formatted);
             return Ok(());
         }
     }
@@ -107,12 +146,17 @@ pub async fn execute(
         path
     };
 
-    let _result: serde_json::Value = client
+    let result: serde_json::Value = client
         .post(&query, &pod)
         .await
         .context("Failed to create pod")?;
 
-    println!("pod/{} created", name);
+    if let Some(out_fmt) = output {
+        let formatted = format_pod_output(&result, Some(out_fmt))?;
+        print!("{}", formatted);
+    } else {
+        println!("pod/{} created", name);
+    }
     Ok(())
 }
 
@@ -245,5 +289,46 @@ mod tests {
             path.clone()
         };
         assert_eq!(query, "/api/v1/namespaces/default/pods?dryRun=All");
+    }
+
+    #[test]
+    fn test_filename_deprecation_warning() {
+        use super::{
+            check_filename_deprecation, emit_filename_deprecation_warning,
+            FILENAME_DEPRECATION_WARNING,
+        };
+
+        assert!(check_filename_deprecation(&[]).is_none());
+        assert!(!emit_filename_deprecation_warning(&[]));
+
+        let files = vec!["pod.yaml".to_string()];
+        let warning = check_filename_deprecation(&files).unwrap();
+        assert_eq!(warning, FILENAME_DEPRECATION_WARNING);
+        assert!(warning.contains("--filename/-f"));
+        assert!(warning.contains("deprecated"));
+        assert!(emit_filename_deprecation_warning(&files));
+    }
+
+    #[test]
+    fn test_format_pod_output_kyaml_and_yaml() {
+        use super::format_pod_output;
+
+        let pod = json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": {
+                "name": "nginx",
+                "namespace": "default"
+            }
+        });
+
+        let kyaml = format_pod_output(&pod, Some("kyaml")).unwrap();
+        assert!(kyaml.starts_with("---\n{\n"));
+        let parsed: serde_json::Value = serde_yaml::from_str(&kyaml).unwrap();
+        assert_eq!(parsed, pod);
+
+        let yaml = format_pod_output(&pod, Some("yaml")).unwrap();
+        let parsed_yaml: serde_json::Value = serde_yaml::from_str(&yaml).unwrap();
+        assert_eq!(parsed_yaml, pod);
     }
 }
