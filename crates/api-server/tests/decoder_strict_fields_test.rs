@@ -227,6 +227,22 @@ async fn test_field_validation_strict_deployment_unknown_field_rejected() {
 }
 
 #[tokio::test]
+async fn test_field_validation_strict_deployment_accepts_empty_objectmeta_uids() {
+    let (_mem, router) = spawn_router();
+    let mut stub = deployment_stub("svc-latency-rc");
+    stub["metadata"]["uid"] = json!("");
+    stub["spec"]["template"]["metadata"]["uid"] = json!("");
+    let uri = format!("{}?fieldValidation=Strict", deployment_uri());
+
+    let (status, _headers, body) = send_json(router, Method::POST, &uri, &stub).await;
+
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert!(body["metadata"]["uid"]
+        .as_str()
+        .is_some_and(|uid| !uid.is_empty()));
+}
+
+#[tokio::test]
 #[ignore = "blocked on issue #TBD: Service handler does not call validate_strict_fields; \
             unknown fields are silently dropped instead of rejected"]
 async fn test_field_validation_strict_service_unknown_field_rejected() {
