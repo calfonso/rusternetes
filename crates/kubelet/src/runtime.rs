@@ -753,6 +753,7 @@ impl ContainerRuntime {
                             secret: None,
                             downward_api: None,
                             cluster_trust_bundle: None,
+                            pod_certificate: None,
                         }]),
                         default_mode: Some(0o644),
                     }),

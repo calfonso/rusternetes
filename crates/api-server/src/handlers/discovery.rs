@@ -222,6 +222,18 @@ pub async fn get_api_groups(
                         "freshness": "Current"
                     }),
                 ],
+                "certificates.k8s.io" => vec![
+                    serde_json::json!({
+                        "version": "v1",
+                        "resources": get_aggregated_resources_for_group("certificates.k8s.io", "v1"),
+                        "freshness": "Current"
+                    }),
+                    serde_json::json!({
+                        "version": "v1beta1",
+                        "resources": get_aggregated_resources_for_group("certificates.k8s.io", "v1beta1"),
+                        "freshness": "Current"
+                    }),
+                ],
                 _ => vec![serde_json::json!({
                     "version": version,
                     "resources": get_aggregated_resources_for_group(name, version),
@@ -496,10 +508,16 @@ pub async fn get_api_groups(
         // certificates.k8s.io API group
         APIGroup {
             name: "certificates.k8s.io".to_string(),
-            versions: vec![GroupVersionForDiscovery {
-                group_version: "certificates.k8s.io/v1".to_string(),
-                version: "v1".to_string(),
-            }],
+            versions: vec![
+                GroupVersionForDiscovery {
+                    group_version: "certificates.k8s.io/v1".to_string(),
+                    version: "v1".to_string(),
+                },
+                GroupVersionForDiscovery {
+                    group_version: "certificates.k8s.io/v1beta1".to_string(),
+                    version: "v1beta1".to_string(),
+                },
+            ],
             preferred_version: GroupVersionForDiscovery {
                 group_version: "certificates.k8s.io/v1".to_string(),
                 version: "v1".to_string(),
@@ -1235,21 +1253,57 @@ fn get_aggregated_resources_for_group(group: &str, version: &str) -> Vec<serde_j
             vec![sub("status", "CustomResourceDefinition", status_verbs)],
         )],
         "coordination.k8s.io" => vec![res("leases", "lease", "Lease", true, all_verbs, vec![])],
-        "certificates.k8s.io" => vec![res(
-            "certificatesigningrequests",
-            "certificatesigningrequest",
-            "CertificateSigningRequest",
-            false,
-            all_verbs,
-            vec![
-                sub("status", "CertificateSigningRequest", status_verbs),
-                sub(
-                    "approval",
-                    "CertificateSigningRequest",
-                    &["get", "patch", "update"],
-                ),
-            ],
-        )],
+        "certificates.k8s.io" if version == "v1beta1" => vec![
+            res(
+                "clustertrustbundles",
+                "clustertrustbundle",
+                "ClusterTrustBundle",
+                false,
+                all_verbs,
+                vec![],
+            ),
+            res(
+                "podcertificaterequests",
+                "podcertificaterequest",
+                "PodCertificateRequest",
+                true,
+                all_verbs,
+                vec![sub("status", "PodCertificateRequest", status_verbs)],
+            ),
+        ],
+        "certificates.k8s.io" => vec![
+            res(
+                "certificatesigningrequests",
+                "certificatesigningrequest",
+                "CertificateSigningRequest",
+                false,
+                all_verbs,
+                vec![
+                    sub("status", "CertificateSigningRequest", status_verbs),
+                    sub(
+                        "approval",
+                        "CertificateSigningRequest",
+                        &["get", "patch", "update"],
+                    ),
+                ],
+            ),
+            res(
+                "clustertrustbundles",
+                "clustertrustbundle",
+                "ClusterTrustBundle",
+                false,
+                all_verbs,
+                vec![],
+            ),
+            res(
+                "podcertificaterequests",
+                "podcertificaterequest",
+                "PodCertificateRequest",
+                true,
+                all_verbs,
+                vec![sub("status", "PodCertificateRequest", status_verbs)],
+            ),
+        ],
         "discovery.k8s.io" => vec![res(
             "endpointslices",
             "endpointslice",
@@ -1459,7 +1513,7 @@ pub async fn get_api_group(
                     version: "v1".to_string(),
                 },
             ],
-            "metrics.k8s.io" => vec![
+            "metrics.k8s.io" | "certificates.k8s.io" => vec![
                 GroupVersionForDiscovery {
                     group_version: format!("{}/v1", name),
                     version: "v1".to_string(),
@@ -3075,12 +3129,142 @@ pub async fn get_certificates_v1_resources() -> (StatusCode, Json<APIResourceLis
             categories: None,
             storage_version_hash: None,
         },
+        APIResource {
+            name: "clustertrustbundles".to_string(),
+            singular_name: "clustertrustbundle".to_string(),
+            namespaced: false,
+            kind: "ClusterTrustBundle".to_string(),
+            verbs: [
+                "create",
+                "delete",
+                "deletecollection",
+                "get",
+                "list",
+                "patch",
+                "update",
+                "watch",
+            ]
+            .iter()
+            .map(|s| s.to_string())
+            .collect(),
+            short_names: None,
+            categories: None,
+            storage_version_hash: None,
+        },
+        APIResource {
+            name: "podcertificaterequests".to_string(),
+            singular_name: "podcertificaterequest".to_string(),
+            namespaced: true,
+            kind: "PodCertificateRequest".to_string(),
+            verbs: [
+                "create",
+                "delete",
+                "deletecollection",
+                "get",
+                "list",
+                "patch",
+                "update",
+                "watch",
+            ]
+            .iter()
+            .map(|s| s.to_string())
+            .collect(),
+            short_names: None,
+            categories: None,
+            storage_version_hash: None,
+        },
+        APIResource {
+            name: "podcertificaterequests/status".to_string(),
+            singular_name: "".to_string(),
+            namespaced: true,
+            kind: "PodCertificateRequest".to_string(),
+            verbs: ["get", "patch", "update"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
+            short_names: None,
+            categories: None,
+            storage_version_hash: None,
+        },
     ];
 
     let resource_list = APIResourceList {
         kind: "APIResourceList".to_string(),
         api_version: "v1".to_string(),
         group_version: "certificates.k8s.io/v1".to_string(),
+        resources,
+    };
+
+    (StatusCode::OK, Json(resource_list))
+}
+
+/// GET /apis/certificates.k8s.io/v1beta1
+/// Returns the list of resources available in the certificates.k8s.io/v1beta1 API
+pub async fn get_certificates_v1beta1_resources() -> (StatusCode, Json<APIResourceList>) {
+    let resources = vec![
+        APIResource {
+            name: "clustertrustbundles".to_string(),
+            singular_name: "clustertrustbundle".to_string(),
+            namespaced: false,
+            kind: "ClusterTrustBundle".to_string(),
+            verbs: [
+                "create",
+                "delete",
+                "deletecollection",
+                "get",
+                "list",
+                "patch",
+                "update",
+                "watch",
+            ]
+            .iter()
+            .map(|s| s.to_string())
+            .collect(),
+            short_names: None,
+            categories: None,
+            storage_version_hash: None,
+        },
+        APIResource {
+            name: "podcertificaterequests".to_string(),
+            singular_name: "podcertificaterequest".to_string(),
+            namespaced: true,
+            kind: "PodCertificateRequest".to_string(),
+            verbs: [
+                "create",
+                "delete",
+                "deletecollection",
+                "get",
+                "list",
+                "patch",
+                "update",
+                "watch",
+            ]
+            .iter()
+            .map(|s| s.to_string())
+            .collect(),
+            short_names: None,
+            categories: None,
+            storage_version_hash: None,
+        },
+        APIResource {
+            name: "podcertificaterequests/status".to_string(),
+            singular_name: "".to_string(),
+            namespaced: true,
+            kind: "PodCertificateRequest".to_string(),
+            verbs: ["get", "patch", "update"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
+            short_names: None,
+            categories: None,
+            storage_version_hash: None,
+        },
+    ];
+
+    let resource_list = APIResourceList {
+        kind: "APIResourceList".to_string(),
+        api_version: "v1".to_string(),
+        group_version: "certificates.k8s.io/v1beta1".to_string(),
         resources,
     };
 

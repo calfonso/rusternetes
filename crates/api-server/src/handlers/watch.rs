@@ -1396,6 +1396,8 @@ fn resource_type_to_kind_and_version(resource_type: &str, api_group: &str) -> (S
         "validatingadmissionpolicybindings" => "ValidatingAdmissionPolicyBinding",
         "certificatesigningrequests" => "CertificateSigningRequest",
         "storageversionmigrations" => "StorageVersionMigration",
+        "clustertrustbundles" => "ClusterTrustBundle",
+        "podcertificaterequests" => "PodCertificateRequest",
         "flowschemas" => "FlowSchema",
         "prioritylevelconfigurations" => "PriorityLevelConfiguration",
         "servicecidrs" => "ServiceCIDR",
@@ -1507,6 +1509,8 @@ impl_has_metadata!(
     rusternetes_common::resources::RoleBinding,
     rusternetes_common::resources::CertificateSigningRequest,
     rusternetes_common::resources::StorageVersionMigration,
+    rusternetes_common::resources::ClusterTrustBundle,
+    rusternetes_common::resources::PodCertificateRequest,
     rusternetes_common::resources::FlowSchema,
     rusternetes_common::resources::PriorityLevelConfiguration,
     rusternetes_common::resources::IngressClass,
@@ -2230,6 +2234,56 @@ pub async fn watch_certificatesigningrequests(
         state,
         auth_ctx,
         "certificatesigningrequests",
+        "certificates.k8s.io",
+        params,
+    )
+    .await
+}
+
+/// Watch clustertrustbundles (cluster-scoped)
+pub async fn watch_clustertrustbundles(
+    State(state): State<Arc<ApiServerState>>,
+    Extension(auth_ctx): Extension<AuthContext>,
+    Query(params): Query<WatchParams>,
+) -> Result<Response> {
+    watch_cluster_scoped::<rusternetes_common::resources::ClusterTrustBundle>(
+        state,
+        auth_ctx,
+        "clustertrustbundles",
+        "certificates.k8s.io",
+        params,
+    )
+    .await
+}
+
+/// Watch podcertificaterequests in a namespace
+pub async fn watch_podcertificaterequests(
+    State(state): State<Arc<ApiServerState>>,
+    Extension(auth_ctx): Extension<AuthContext>,
+    Path(namespace): Path<String>,
+    Query(params): Query<WatchParams>,
+) -> Result<Response> {
+    watch_namespaced::<rusternetes_common::resources::PodCertificateRequest>(
+        state,
+        auth_ctx,
+        namespace,
+        "podcertificaterequests",
+        "certificates.k8s.io",
+        params,
+    )
+    .await
+}
+
+/// Watch podcertificaterequests across all namespaces
+pub async fn watch_podcertificaterequests_all(
+    State(state): State<Arc<ApiServerState>>,
+    Extension(auth_ctx): Extension<AuthContext>,
+    Query(params): Query<WatchParams>,
+) -> Result<Response> {
+    watch_cluster_scoped::<rusternetes_common::resources::PodCertificateRequest>(
+        state,
+        auth_ctx,
+        "podcertificaterequests",
         "certificates.k8s.io",
         params,
     )
