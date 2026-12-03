@@ -1,4 +1,5 @@
 pub mod iptables;
+pub mod network_policy;
 pub mod proxy;
 
 use futures::StreamExt;
@@ -71,12 +72,14 @@ pub async fn run(storage: Arc<StorageBackend>, config: KubeProxyConfig) -> anyho
     loop {
         queue.add(RECONCILE_ALL_SENTINEL.into()).await;
 
-        // Watch services, endpoints, AND endpointslices for fast iptables updates.
-        // K8s kube-proxy watches all three resource types to react immediately
-        // when backends change.
+        // Watch services, endpoints, endpointslices, networkpolicies, pods, and
+        // namespaces for fast iptables NAT and NetworkPolicy filter updates.
         let svc_watch = storage.watch("/registry/services/").await;
         let ep_watch = storage.watch("/registry/endpoints/").await;
         let es_watch = storage.watch("/registry/endpointslices/").await;
+        let np_watch = storage.watch("/registry/networkpolicies/").await;
+        let pod_watch = storage.watch("/registry/pods/").await;
+        let ns_watch = storage.watch("/registry/namespaces/").await;
 
         let mut svc_watch = match svc_watch {
             Ok(w) => w,
@@ -98,6 +101,30 @@ pub async fn run(storage: Arc<StorageBackend>, config: KubeProxyConfig) -> anyho
             Ok(w) => w,
             Err(e) => {
                 tracing::error!("Failed to establish endpointslice watch: {}, retrying", e);
+                tokio::time::sleep(sync_interval).await;
+                continue;
+            }
+        };
+        let mut np_watch = match np_watch {
+            Ok(w) => w,
+            Err(e) => {
+                tracing::error!("Failed to establish networkpolicy watch: {}, retrying", e);
+                tokio::time::sleep(sync_interval).await;
+                continue;
+            }
+        };
+        let mut pod_watch = match pod_watch {
+            Ok(w) => w,
+            Err(e) => {
+                tracing::error!("Failed to establish pods watch: {}, retrying", e);
+                tokio::time::sleep(sync_interval).await;
+                continue;
+            }
+        };
+        let mut ns_watch = match ns_watch {
+            Ok(w) => w,
+            Err(e) => {
+                tracing::error!("Failed to establish namespaces watch: {}, retrying", e);
                 tokio::time::sleep(sync_interval).await;
                 continue;
             }
@@ -152,6 +179,51 @@ pub async fn run(storage: Arc<StorageBackend>, config: KubeProxyConfig) -> anyho
                         }
                         None => {
                             tracing::warn!("EndpointSlice watch stream ended, reconnecting");
+                            watch_broken = true;
+                        }
+                    }
+                }
+                event = np_watch.next() => {
+                    match event {
+                        Some(Ok(_)) => {
+                            queue.add(RECONCILE_ALL_SENTINEL.into()).await;
+                        }
+                        Some(Err(e)) => {
+                            tracing::warn!("NetworkPolicy watch error: {}, reconnecting", e);
+                            watch_broken = true;
+                        }
+                        None => {
+                            tracing::warn!("NetworkPolicy watch stream ended, reconnecting");
+                            watch_broken = true;
+                        }
+                    }
+                }
+                event = pod_watch.next() => {
+                    match event {
+                        Some(Ok(_)) => {
+                            queue.add(RECONCILE_ALL_SENTINEL.into()).await;
+                        }
+                        Some(Err(e)) => {
+                            tracing::warn!("Pods watch error: {}, reconnecting", e);
+                            watch_broken = true;
+                        }
+                        None => {
+                            tracing::warn!("Pods watch stream ended, reconnecting");
+                            watch_broken = true;
+                        }
+                    }
+                }
+                event = ns_watch.next() => {
+                    match event {
+                        Some(Ok(_)) => {
+                            queue.add(RECONCILE_ALL_SENTINEL.into()).await;
+                        }
+                        Some(Err(e)) => {
+                            tracing::warn!("Namespaces watch error: {}, reconnecting", e);
+                            watch_broken = true;
+                        }
+                        None => {
+                            tracing::warn!("Namespaces watch stream ended, reconnecting");
                             watch_broken = true;
                         }
                     }

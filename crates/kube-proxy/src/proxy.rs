@@ -1,13 +1,16 @@
 use anyhow::{Context, Result};
-use rusternetes_common::resources::{EndpointSlice, Endpoints, Service, ServiceType};
+use rusternetes_common::resources::{
+    EndpointSlice, Endpoints, Namespace, NetworkPolicy, Pod, Service, ServiceType,
+};
 use rusternetes_storage::{Storage, StorageBackend};
 use std::collections::HashMap;
 use std::sync::Arc;
 use tracing::{debug, error, info};
 
 use crate::iptables::IptablesManager;
+use crate::network_policy::compile_network_policy_rules;
 
-/// KubeProxy manages service networking through iptables rules
+/// KubeProxy manages service networking and NetworkPolicy filtering through iptables rules
 pub struct KubeProxy {
     storage: Arc<StorageBackend>,
     iptables: IptablesManager,
@@ -15,6 +18,8 @@ pub struct KubeProxy {
     /// K8s uses iptables-restore for atomic updates; we approximate by skipping
     /// sync when state hasn't changed, eliminating the flush gap.
     last_sync_hash: u64,
+    /// Last applied canonical NetworkPolicy filter ruleset for idempotent sync.
+    last_netpol_rules: Option<String>,
 }
 
 impl KubeProxy {
@@ -26,13 +31,20 @@ impl KubeProxy {
             storage,
             iptables,
             last_sync_hash: 0,
+            last_netpol_rules: None,
         })
     }
 
-    /// Sync all services and their endpoints
+    /// Sync all services, endpoints, and network policies
     pub async fn sync(&mut self) -> Result<()> {
         info!("Starting kube-proxy sync");
 
+        self.sync_services().await?;
+        self.sync_network_policies().await
+    }
+
+    /// Sync all services and their endpoints into NAT rules
+    async fn sync_services(&mut self) -> Result<()> {
         // Get all services
         let services: Vec<Service> = self
             .storage
@@ -223,7 +235,49 @@ impl KubeProxy {
             }
         }
 
-        debug!("Kube-proxy sync completed");
+        debug!("Kube-proxy NAT sync completed");
+        Ok(())
+    }
+
+    /// Compile and atomically apply Kubernetes `NetworkPolicy` `filter` table rules.
+    async fn sync_network_policies(&mut self) -> Result<()> {
+        let network_policies: Vec<NetworkPolicy> = self
+            .storage
+            .list("/registry/networkpolicies/")
+            .await
+            .context("Failed to list networkpolicies")?;
+
+        let pods: Vec<Pod> = self
+            .storage
+            .list("/registry/pods/")
+            .await
+            .context("Failed to list pods")?;
+
+        let namespaces: Vec<Namespace> = self
+            .storage
+            .list("/registry/namespaces/")
+            .await
+            .context("Failed to list namespaces")?;
+
+        let compiled = compile_network_policy_rules(&network_policies, &pods, &namespaces);
+
+        if self.last_netpol_rules.as_deref() == Some(compiled.iptables_restore_rules.as_str()) {
+            debug!("Kube-proxy: NetworkPolicy rules unchanged, skipping filter sync");
+            return Ok(());
+        }
+
+        info!(
+            "Kube-proxy NetworkPolicy sync: {} policies, {} pods ({} ingress-isolated, {} egress-isolated), {} bytes of filter rules",
+            network_policies.len(),
+            pods.len(),
+            compiled.isolated_ingress_pods,
+            compiled.isolated_egress_pods,
+            compiled.iptables_restore_rules.len(),
+        );
+
+        self.iptables.apply_filter_rules_atomic(&compiled)?;
+        self.last_netpol_rules = Some(compiled.iptables_restore_rules);
+        debug!("Kube-proxy NetworkPolicy sync completed");
         Ok(())
     }
 
