@@ -87,6 +87,76 @@ fn parse_pod_watch_key(key: &str) -> Option<(&str, &str)> {
 }
 
 impl Kubelet {
+    const WORKER_INTERVAL: Duration = Duration::from_secs(5);
+
+    fn awaiting_readiness(pod: &Pod) -> bool {
+        pod.spec
+            .iter()
+            .flat_map(|s| &s.containers)
+            .any(|c| c.readiness_probe.is_some())
+            && !pod
+                .status
+                .iter()
+                .flat_map(|s| s.conditions.iter().flatten())
+                .any(|c| c.condition_type == "Ready" && c.status == "True")
+    }
+
+    fn readiness_interval(
+        pod: &Pod,
+        now: chrono::DateTime<chrono::Utc>,
+        fast_checks: &mut u8,
+    ) -> Duration {
+        let (Some(status), Some(spec)) = (&pod.status, &pod.spec) else {
+            return Self::WORKER_INTERVAL;
+        };
+
+        if status.phase != Some(Phase::Running) || !Self::awaiting_readiness(pod) {
+            *fast_checks = 0;
+            return Self::WORKER_INTERVAL;
+        }
+
+        let fast = Duration::from_millis(300);
+        let interval = spec
+            .containers
+            .iter()
+            .filter_map(|c| {
+                let probe = c.readiness_probe.as_ref()?;
+                let steady =
+                    Duration::from_secs(probe.period_seconds.unwrap_or(10).clamp(1, 5) as u64);
+                let started = status
+                    .container_statuses
+                    .iter()
+                    .flatten()
+                    .find(|s| s.name == c.name)
+                    .and_then(|s| match &s.state {
+                        Some(ContainerState::Running { started_at }) => *started_at,
+                        _ => None,
+                    })
+                    .or(status.start_time);
+                let delay = probe.initial_delay_seconds.unwrap_or(0);
+                if delay > 0 {
+                    let Some(started) = started else {
+                        return Some(steady);
+                    };
+                    let remaining = chrono::Duration::seconds(i64::from(delay))
+                        - now.signed_duration_since(started);
+                    if let Ok(wait) = remaining.to_std() {
+                        return Some(wait.clamp(fast, Self::WORKER_INTERVAL));
+                    }
+                }
+
+                Some(if *fast_checks < 3 { fast } else { steady })
+            })
+            .min()
+            .unwrap_or(Self::WORKER_INTERVAL);
+
+        if interval == fast {
+            *fast_checks = fast_checks.saturating_add(1);
+        }
+
+        interval
+    }
+
     /// The container backend this kubelet's runtime drives.
     pub fn backend(&self) -> Arc<dyn crate::backend::ContainerBackend> {
         self.runtime.backend().clone()
@@ -852,7 +922,7 @@ impl Kubelet {
             tokio::spawn(async move {
                 let result = tokio::time::timeout(
                     std::time::Duration::from_secs(timeout_secs),
-                    kubelet.sync_pod(&pod),
+                    kubelet.sync_pod(&pod, true),
                 )
                 .await;
                 match result {
@@ -1216,13 +1286,12 @@ impl Kubelet {
 
         tokio::spawn(async move {
             // Per-pod worker loop — stays alive for the lifetime of the pod
+            let mut interval = Self::WORKER_INTERVAL;
+            let mut fast_checks = 0;
+            let mut next_liveness = tokio::time::Instant::now();
             loop {
                 // Wait for signal (or timeout for periodic re-check)
-                let signaled = tokio::time::timeout(
-                    Duration::from_secs(5), // periodic fallback re-sync
-                    rx.recv(),
-                )
-                .await;
+                let signaled = tokio::time::timeout(interval, rx.recv()).await;
 
                 // If channel closed, this worker's entry was already removed or replaced.
                 if matches!(signaled, Ok(None)) {
@@ -1246,6 +1315,7 @@ impl Kubelet {
                     Ok(_) | Err(Error::NotFound(_)) => None,
                     Err(e) => {
                         debug!("Pod worker {}: storage error: {}", worker_key, e);
+                        interval = Self::WORKER_INTERVAL;
                         continue;
                     }
                 };
@@ -1259,13 +1329,33 @@ impl Kubelet {
                         //   plus preStop hook execution time.
                         // 120s is generous enough for container startup + probes.
                         let timeout_secs = 120u64;
+                        // Extra readiness timer ticks must not count as extra liveness failures.
+                        let now = tokio::time::Instant::now();
+                        let check_liveness = signaled.is_ok() || now >= next_liveness;
+                        if check_liveness {
+                            next_liveness = now + Self::WORKER_INTERVAL;
+                        }
+                        interval = Self::WORKER_INTERVAL;
                         match tokio::time::timeout(
                             Duration::from_secs(timeout_secs),
-                            kubelet.sync_pod(&pod),
+                            kubelet.sync_pod(&pod, check_liveness),
                         )
                         .await
                         {
-                            Ok(Ok(())) => {}
+                            Ok(Ok(())) => {
+                                // sync_pod may just have written Pending -> Running or Ready=True.
+                                if Self::awaiting_readiness(&pod) {
+                                    if let Ok(fresh) = kubelet.storage.get::<Pod>(&key).await {
+                                        interval = Self::readiness_interval(
+                                            &fresh,
+                                            chrono::Utc::now(),
+                                            &mut fast_checks,
+                                        );
+                                    }
+                                } else {
+                                    fast_checks = 0;
+                                }
+                            }
                             Ok(Err(e)) => {
                                 let err_str = e.to_string();
                                 if err_str.contains("Failed to create container")
@@ -1298,7 +1388,7 @@ impl Kubelet {
         });
     }
 
-    async fn sync_pod(&self, pod: &Pod) -> Result<()> {
+    async fn sync_pod(&self, pod: &Pod, check_liveness: bool) -> Result<()> {
         let pod_name = &pod.metadata.name;
         let namespace = pod.metadata.namespace.as_deref().unwrap_or("default");
         let pod_uid = &pod.metadata.uid;
@@ -3096,7 +3186,8 @@ impl Kubelet {
                 // Check liveness probes
                 // check_liveness may error on transient probe failures — treat errors as "no restart needed"
                 // to ensure the status update branch always runs
-                let needs_restart = self.runtime.check_liveness(pod).await.unwrap_or(false);
+                let needs_restart =
+                    check_liveness && self.runtime.check_liveness(pod).await.unwrap_or(false);
                 {
                     if needs_restart {
                         let restart_policy = pod
@@ -3422,11 +3513,26 @@ impl Kubelet {
                                 }
                                 if all_ready {
                                     status.message = Some("All containers ready".to_string());
-                                    status.conditions = Some(Self::running_pod_conditions());
                                 } else {
                                     status.message = Some("Some containers not ready".to_string());
-                                    status.conditions = Some(Self::not_ready_pod_conditions());
                                 }
+                                let mut conditions = if all_ready {
+                                    Self::running_pod_conditions()
+                                } else {
+                                    Self::not_ready_pod_conditions()
+                                };
+                                // Do not wake the worker via its own watch for an unchanged probe.
+                                for c in &mut conditions {
+                                    if let Some(old) =
+                                        status.conditions.iter().flatten().find(|old| {
+                                            old.condition_type == c.condition_type
+                                                && old.status == c.status
+                                        })
+                                    {
+                                        c.last_transition_time = old.last_transition_time;
+                                    }
+                                }
+                                status.conditions = Some(conditions);
                             }
 
                             // Skip update if status hasn't changed — avoids unnecessary
@@ -4966,7 +5072,7 @@ mod tests {
         backend.add("ss-0_app", "running", 0);
 
         // First sync: transitions SyncPod -> TerminatingPod -> TerminatedPod and stops running containers.
-        Box::pin(kubelet.sync_pod(&pod)).await.unwrap();
+        Box::pin(kubelet.sync_pod(&pod, true)).await.unwrap();
 
         let after_first: Pod = kubelet.storage.get(key).await.unwrap();
         let status = after_first.status.as_ref().unwrap();
@@ -4994,12 +5100,210 @@ mod tests {
         );
 
         // Second sync (in TerminatedPod state): pod remains in storage with Phase::Failed.
-        Box::pin(kubelet.sync_pod(&after_first)).await.unwrap();
+        Box::pin(kubelet.sync_pod(&after_first, true))
+            .await
+            .unwrap();
 
         let after_second: Pod = kubelet.storage.get(key).await.unwrap();
         assert_eq!(
             after_second.status.as_ref().unwrap().phase,
             Some(Phase::Failed)
         );
+    }
+
+    #[tokio::test]
+    async fn pod_worker_checks_initial_readiness_without_watch_signal() {
+        use axum::{http::StatusCode, routing::get, Router};
+        use rusternetes_storage::Storage;
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let requests = Arc::new(AtomicUsize::new(0));
+        let count = requests.clone();
+        let app = Router::new().route(
+            "/healthz",
+            get(move || {
+                // The server is not ready on the startup sync; the worker must retry.
+                let first = count.fetch_add(1, Ordering::SeqCst) == 0;
+                async move {
+                    if first {
+                        StatusCode::SERVICE_UNAVAILABLE
+                    } else {
+                        StatusCode::OK
+                    }
+                }
+            }),
+        );
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let (_volumes, kubelet, backend) = worker_fixture().await;
+        let key = "/registry/pods/ns-a/web";
+        let mut pod = make_pod("web", "ns-a", None);
+        let spec = pod.spec.as_mut().unwrap();
+        spec.node_name = Some("node-1".into());
+        spec.containers[0].readiness_probe = Some(
+            serde_json::from_value(serde_json::json!({
+                "httpGet": {"host": "127.0.0.1", "path": "/healthz", "port": port}
+            }))
+            .unwrap(),
+        );
+        backend.add("web_app", "running", 0);
+        kubelet.storage.create(key, &pod).await.unwrap();
+
+        kubelet.ensure_pod_worker("ns-a", "web");
+        wait_for_ready(&kubelet, key).await;
+
+        assert!(requests.load(Ordering::SeqCst) >= 2);
+    }
+
+    #[test]
+    fn pod_worker_honors_probe_delay_then_backs_off() {
+        use std::time::Duration;
+
+        let now = chrono::Utc::now();
+        let mut pod = make_pod("web", "ns-a", None);
+        pod.spec.as_mut().unwrap().containers[0].readiness_probe = Some(
+            serde_json::from_value(serde_json::json!({
+                "initialDelaySeconds": 3, "periodSeconds": 2, "exec": {"command": ["check-health"]}
+            }))
+            .unwrap(),
+        );
+        pod.status = Some(PodStatus {
+            phase: Some(Phase::Running),
+            start_time: Some(now),
+            conditions: Some(super::Kubelet::not_ready_pod_conditions()),
+            ..Default::default()
+        });
+
+        let mut fast_checks = 0;
+        assert_eq!(
+            super::Kubelet::readiness_interval(&pod, now, &mut fast_checks),
+            Duration::from_secs(3)
+        );
+
+        let eligible = now + chrono::Duration::seconds(3);
+        for i in 0..3 {
+            assert_eq!(
+                super::Kubelet::readiness_interval(
+                    &pod,
+                    eligible + chrono::Duration::milliseconds(300 * i),
+                    &mut fast_checks
+                ),
+                Duration::from_millis(300)
+            );
+        }
+        assert_eq!(
+            super::Kubelet::readiness_interval(
+                &pod,
+                eligible + chrono::Duration::seconds(1),
+                &mut fast_checks
+            ),
+            Duration::from_secs(2)
+        );
+
+        pod.status.as_mut().unwrap().conditions = Some(super::Kubelet::running_pod_conditions());
+        assert_eq!(
+            super::Kubelet::readiness_interval(&pod, eligible, &mut fast_checks),
+            Duration::from_secs(5)
+        );
+    }
+
+    #[tokio::test]
+    async fn pod_worker_fast_ticks_skip_liveness_and_preserve_condition_timestamps() {
+        use axum::{http::StatusCode, routing::get, Router};
+        use rusternetes_storage::Storage;
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let readiness_hits = Arc::new(AtomicUsize::new(0));
+        let liveness_hits = Arc::new(AtomicUsize::new(0));
+        let ready_count = readiness_hits.clone();
+        let live_count = liveness_hits.clone();
+
+        let app = Router::new()
+            .route(
+                "/readyz",
+                get(move || {
+                    let n = ready_count.fetch_add(1, Ordering::SeqCst);
+                    async move {
+                        if n < 2 {
+                            StatusCode::SERVICE_UNAVAILABLE
+                        } else {
+                            StatusCode::OK
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/livez",
+                get(move || {
+                    live_count.fetch_add(1, Ordering::SeqCst);
+                    async { StatusCode::OK }
+                }),
+            );
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let (_volumes, kubelet, backend) = worker_fixture().await;
+        let key = "/registry/pods/ns-a/web";
+        let initial_ts: chrono::DateTime<chrono::Utc> = "2024-01-01T00:00:00Z".parse().unwrap();
+        let mut conditions = super::Kubelet::not_ready_pod_conditions();
+        for c in &mut conditions {
+            c.last_transition_time = Some(initial_ts);
+        }
+
+        let mut pod = make_pod("web", "ns-a", None);
+        let spec = pod.spec.as_mut().unwrap();
+        spec.node_name = Some("node-1".into());
+        spec.containers[0].readiness_probe = Some(
+            serde_json::from_value(serde_json::json!({
+                "httpGet": {"host": "127.0.0.1", "path": "/readyz", "port": port}
+            }))
+            .unwrap(),
+        );
+        spec.containers[0].liveness_probe = Some(
+            serde_json::from_value(serde_json::json!({
+                "httpGet": {"host": "127.0.0.1", "path": "/livez", "port": port}
+            }))
+            .unwrap(),
+        );
+        pod.status = Some(PodStatus {
+            phase: Some(Phase::Running),
+            conditions: Some(conditions),
+            container_statuses: Some(vec![make_running_container_status("app")]),
+            ..Default::default()
+        });
+
+        backend.add("web_app", "running", 0);
+        kubelet.storage.create(key, &pod).await.unwrap();
+
+        kubelet.ensure_pod_worker("ns-a", "web");
+        wait_for_ready(&kubelet, key).await;
+
+        assert!(readiness_hits.load(Ordering::SeqCst) >= 3);
+        // Liveness ran on the initial signaled sync, not on the fast 300ms readiness retries.
+        assert_eq!(liveness_hits.load(Ordering::SeqCst), 1);
+
+        let updated: Pod = kubelet.storage.get(key).await.unwrap();
+        let final_conditions = updated.status.unwrap().conditions.unwrap();
+        let cond_ts = |kind: &str| {
+            final_conditions
+                .iter()
+                .find(|c| c.condition_type == kind)
+                .unwrap()
+                .last_transition_time
+                .unwrap()
+        };
+        assert_eq!(cond_ts("Initialized"), initial_ts);
+        assert_eq!(cond_ts("PodScheduled"), initial_ts);
+        assert!(cond_ts("Ready") > initial_ts);
+        assert!(cond_ts("ContainersReady") > initial_ts);
     }
 }
