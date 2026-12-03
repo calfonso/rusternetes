@@ -634,3 +634,131 @@ async fn test_pdb_multiple_namespaces() {
     storage.delete(&key1).await.unwrap();
     storage.delete(&key2).await.unwrap();
 }
+
+#[tokio::test]
+async fn test_pdb_status_update_and_merge_patch_disrupted_pods() {
+    use axum::{
+        body::Body,
+        http::{Request, StatusCode},
+    };
+    use rusternetes_api_server::{router::build_router, state::ApiServerState};
+    use rusternetes_common::{
+        auth::TokenManager, authz::AlwaysAllowAuthorizer, observability::MetricsRegistry,
+    };
+    use rusternetes_storage::StorageBackend;
+    use tower::ServiceExt;
+
+    let storage = Arc::new(StorageBackend::Memory(Arc::new(MemoryStorage::new())));
+    let state = ApiServerState::new(
+        storage,
+        Arc::new(TokenManager::new(b"test-secret")),
+        Arc::new(AlwaysAllowAuthorizer),
+        Arc::new(MetricsRegistry::new()),
+        true,
+    );
+    let app = build_router(Arc::new(state), None);
+
+    let create_body = serde_json::json!({
+        "metadata": {
+            "name": "foo",
+            "namespace": "default",
+            "labels": {"foo": "bar"}
+        },
+        "spec": {
+            "minAvailable": 1,
+            "selector": {"matchLabels": {"foo": "bar"}}
+        }
+    });
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/apis/policy/v1/namespaces/default/poddisruptionbudgets")
+                .header("content-type", "application/json")
+                .body(Body::from(create_body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let created_bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let mut pdb: serde_json::Value = serde_json::from_slice(&created_bytes).unwrap();
+    assert_eq!(pdb["kind"], "PodDisruptionBudget");
+    assert_eq!(pdb["apiVersion"], "policy/v1");
+    assert_eq!(pdb["metadata"]["generation"], 1);
+
+    pdb["status"] = serde_json::json!({
+        "currentHealthy": 1,
+        "desiredHealthy": 1,
+        "disruptionsAllowed": 0,
+        "expectedPods": 1,
+        "observedGeneration": 1,
+        "disruptedPods": {
+            "pod-0": "2026-12-01T21:53:35Z"
+        }
+    });
+
+    let put_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/apis/policy/v1/namespaces/default/poddisruptionbudgets/foo/status")
+                .header("content-type", "application/json")
+                .body(Body::from(pdb.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(put_resp.status(), StatusCode::OK);
+
+    let get_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/apis/policy/v1/namespaces/default/poddisruptionbudgets/foo/status")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(get_resp.status(), StatusCode::OK);
+    let get_bytes = axum::body::to_bytes(get_resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let fetched: serde_json::Value = serde_json::from_slice(&get_bytes).unwrap();
+    assert_eq!(fetched["kind"], "PodDisruptionBudget");
+    assert_eq!(fetched["apiVersion"], "policy/v1");
+    assert_eq!(
+        fetched["status"]["disruptedPods"]["pod-0"],
+        "2026-12-01T21:53:35Z"
+    );
+
+    let patch_body = serde_json::json!({
+        "status": {
+            "disruptedPods": null
+        }
+    });
+    let patch_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PATCH")
+                .uri("/apis/policy/v1/namespaces/default/poddisruptionbudgets/foo/status")
+                .header("content-type", "application/merge-patch+json")
+                .body(Body::from(patch_body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(patch_resp.status(), StatusCode::OK);
+    let patched_bytes = axum::body::to_bytes(patch_resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let patched: serde_json::Value = serde_json::from_slice(&patched_bytes).unwrap();
+    assert!(patched["status"].get("disruptedPods").is_none());
+}
