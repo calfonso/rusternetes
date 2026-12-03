@@ -316,7 +316,7 @@ pub enum AllocationConfigSource {
     FromClaim,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct AllocatedDeviceStatus {
     /// Device references one device instance
@@ -328,9 +328,47 @@ pub struct AllocatedDeviceStatus {
     /// Pool is the name of the device pool
     pub pool: String,
 
+    /// ShareID uniquely identifies an individual allocation share of the device
+    #[serde(rename = "shareID", default, skip_serializing_if = "Option::is_none")]
+    pub share_id: Option<String>,
+
     /// Conditions represents the latest observation of the device
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub conditions: Vec<DeviceCondition>,
+
+    /// Data contains arbitrary driver-specific data for the allocated device
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data: Option<serde_json::Value>,
+
+    /// NetworkData contains network-related information specific to the device
+    #[serde(
+        rename = "networkData",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub network_data: Option<NetworkDeviceData>,
+}
+
+/// NetworkDeviceData provides network-related details for the allocated device.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct NetworkDeviceData {
+    #[serde(
+        rename = "interfaceName",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub interface_name: Option<String>,
+
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ips: Vec<String>,
+
+    #[serde(
+        rename = "hardwareAddress",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub hardware_address: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -445,6 +483,15 @@ pub struct DeviceClassSpec {
         skip_serializing_if = "Option::is_none"
     )]
     pub suitable_nodes: Option<NodeSelector>,
+
+    /// ExtendedResourceName is the extended resource name for the devices of this class
+    /// (KEP-5004, K8s 1.37 GA)
+    #[serde(
+        rename = "extendedResourceName",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub extended_resource_name: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -610,6 +657,51 @@ pub struct Device {
         skip_serializing_if = "Option::is_none"
     )]
     pub allow_multiple_allocations: Option<bool>,
+
+    /// NumaNode identifies the NUMA node associated with this device (K8s 1.37 GA)
+    #[serde(rename = "numaNode", default, skip_serializing_if = "Option::is_none")]
+    pub numa_node: Option<i64>,
+
+    /// Basic holds basic device attributes/capacity/numaNode for compatibility with v1beta1 BasicDevice
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub basic: Option<BasicDevice>,
+}
+
+/// BasicDevice defines one device instance (also used for v1beta1 compatibility).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct BasicDevice {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attributes: Option<BTreeMap<String, DeviceAttribute>>,
+
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capacity: Option<BTreeMap<String, DeviceCapacity>>,
+
+    #[serde(
+        rename = "consumesCounters",
+        default,
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub consumes_counters: Vec<DeviceCounterConsumption>,
+
+    #[serde(rename = "nodeName", default, skip_serializing_if = "Option::is_none")]
+    pub node_name: Option<String>,
+
+    #[serde(
+        rename = "nodeSelector",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub node_selector: Option<NodeSelector>,
+
+    #[serde(rename = "allNodes", default, skip_serializing_if = "Option::is_none")]
+    pub all_nodes: Option<bool>,
+
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub taints: Vec<DeviceTaint>,
+
+    #[serde(rename = "numaNode", default, skip_serializing_if = "Option::is_none")]
+    pub numa_node: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -738,6 +830,100 @@ pub struct CounterSet {
 pub struct Counter {
     /// Value defines how much of a counter is available
     pub value: String, // resource.Quantity as string
+}
+
+// =============================================================================
+// DeviceTaintRule (resource.k8s.io/v1 & resource.k8s.io/v1alpha3, K8s 1.37)
+// =============================================================================
+
+/// DeviceTaintRule adds one taint to all devices which match the selector.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct DeviceTaintRule {
+    #[serde(
+        rename = "apiVersion",
+        default,
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub api_version: String,
+
+    #[serde(rename = "kind", default, skip_serializing_if = "String::is_empty")]
+    pub kind: String,
+
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<ObjectMeta>,
+
+    pub spec: DeviceTaintRuleSpec,
+
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<DeviceTaintRuleStatus>,
+}
+
+/// DeviceTaintRuleSpec specifies the selector and one taint.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct DeviceTaintRuleSpec {
+    /// DeviceSelector defines which device(s) the taint is applied to.
+    #[serde(
+        rename = "deviceSelector",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub device_selector: Option<DeviceTaintSelector>,
+
+    /// The taint that gets applied to matching devices.
+    pub taint: DeviceTaint,
+}
+
+/// DeviceTaintSelector defines which device(s) a DeviceTaintRule applies to.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct DeviceTaintSelector {
+    #[serde(
+        rename = "deviceClassName",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub device_class_name: Option<String>,
+
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub driver: Option<String>,
+
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pool: Option<String>,
+
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<String>,
+
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub selectors: Vec<DeviceSelector>,
+}
+
+/// DeviceTaintRuleStatus provides information about an on-going pod eviction.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct DeviceTaintRuleStatus {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub conditions: Vec<DeviceCondition>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeviceTaintRuleList {
+    #[serde(
+        rename = "apiVersion",
+        default,
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub api_version: String,
+
+    #[serde(rename = "kind", default, skip_serializing_if = "String::is_empty")]
+    pub kind: String,
+
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<ListMeta>,
+
+    pub items: Vec<DeviceTaintRule>,
 }
 
 // =============================================================================
@@ -972,12 +1158,93 @@ mod tests {
                 selectors: vec![],
                 config: vec![],
                 suitable_nodes: None,
+                extended_resource_name: Some("example.com/gpu".to_string()),
             },
         };
 
         let json = serde_json::to_string(&device_class).unwrap();
+        assert!(json.contains("\"extendedResourceName\":\"example.com/gpu\""));
         let deserialized: DeviceClass = serde_json::from_str(&json).unwrap();
         assert_eq!(device_class, deserialized);
+    }
+
+    #[test]
+    fn test_dra_137_fields_and_device_taint_rule() {
+        let rule = DeviceTaintRule {
+            api_version: "resource.k8s.io/v1".to_string(),
+            kind: "DeviceTaintRule".to_string(),
+            metadata: Some(ObjectMeta {
+                name: Some("taint-bad-gpu".to_string()),
+                ..Default::default()
+            }),
+            spec: DeviceTaintRuleSpec {
+                device_selector: Some(DeviceTaintSelector {
+                    device_class_name: Some("gpu-class".to_string()),
+                    driver: Some("gpu.example.com".to_string()),
+                    pool: Some("node-1".to_string()),
+                    device: Some("gpu-0".to_string()),
+                    selectors: vec![],
+                }),
+                taint: DeviceTaint {
+                    key: "gpu.example.com/unhealthy".to_string(),
+                    value: Some("true".to_string()),
+                    effect: DeviceTaintEffect::NoSchedule,
+                    time_added: None,
+                },
+            },
+            status: Some(DeviceTaintRuleStatus { conditions: vec![] }),
+        };
+
+        let json = serde_json::to_string(&rule).unwrap();
+        assert!(json.contains("\"kind\":\"DeviceTaintRule\""));
+        assert!(json.contains("\"deviceSelector\""));
+        let decoded: DeviceTaintRule = serde_json::from_str(&json).unwrap();
+        assert_eq!(rule, decoded);
+
+        let device = Device {
+            name: "gpu-0".to_string(),
+            attributes: None,
+            capacity: None,
+            consumes_counters: vec![],
+            node_name: Some("node-1".to_string()),
+            node_selector: None,
+            all_nodes: None,
+            taints: vec![],
+            binds_to_node: None,
+            binding_conditions: vec![],
+            binding_failure_conditions: vec![],
+            allow_multiple_allocations: None,
+            numa_node: Some(1),
+            basic: Some(BasicDevice {
+                numa_node: Some(1),
+                ..Default::default()
+            }),
+        };
+
+        let dev_json = serde_json::to_string(&device).unwrap();
+        assert!(dev_json.contains("\"numaNode\":1"));
+        let dev_decoded: Device = serde_json::from_str(&dev_json).unwrap();
+        assert_eq!(device, dev_decoded);
+
+        let status = AllocatedDeviceStatus {
+            device: "gpu-0".to_string(),
+            driver: "gpu.example.com".to_string(),
+            pool: "node-1".to_string(),
+            share_id: Some("share-1".to_string()),
+            conditions: vec![],
+            data: Some(serde_json::json!({"pciBusID": "0000:01:00.0"})),
+            network_data: Some(NetworkDeviceData {
+                interface_name: Some("eth1".to_string()),
+                ips: vec!["10.0.0.5/24".to_string()],
+                hardware_address: Some("00:11:22:33:44:55".to_string()),
+            }),
+        };
+
+        let st_json = serde_json::to_string(&status).unwrap();
+        assert!(st_json.contains("\"shareID\":\"share-1\""));
+        assert!(st_json.contains("\"networkData\""));
+        let st_decoded: AllocatedDeviceStatus = serde_json::from_str(&st_json).unwrap();
+        assert_eq!(status, st_decoded);
     }
 
     #[test]

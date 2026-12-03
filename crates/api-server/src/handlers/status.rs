@@ -83,6 +83,7 @@ fn resource_type_to_kind_api_version(resource_type: &str) -> (String, String) {
             "certificates.k8s.io/v1".into(),
         ),
         "poddisruptionbudgets" => ("PodDisruptionBudget".into(), "policy/v1".into()),
+        "devicetaintrules" => ("DeviceTaintRule".into(), "resource.k8s.io/v1".into()),
         _ => {
             let s = resource_type.strip_suffix('s').unwrap_or(resource_type);
             let kind = format!("{}{}", &s[..1].to_uppercase(), &s[1..]);
