@@ -1,23 +1,39 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
 use rusternetes_common::resources::volume::{
-    PersistentVolumeClaimPhase, PersistentVolumeClaimStatus, PersistentVolumePhase,
+    HostPathType, PersistentVolumeClaimPhase, PersistentVolumeClaimStatus, PersistentVolumePhase,
+    PersistentVolumeReclaimPolicy,
 };
 use rusternetes_common::resources::{
     PersistentVolume, PersistentVolumeClaim, PersistentVolumeStatus,
 };
+use rusternetes_common::Error;
 use rusternetes_storage::{build_key, extract_key, Storage, WorkQueue};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::time;
-use tracing::{debug, error, info};
+use tracing::{debug, error, info, warn};
 
 pub struct PVBinderController<S: Storage> {
     storage: Arc<S>,
+    dynamic_roots: Vec<PathBuf>,
 }
 
 impl<S: Storage + 'static> PVBinderController<S> {
     pub fn new(storage: Arc<S>) -> Self {
-        Self { storage }
+        Self {
+            storage,
+            dynamic_roots: vec![
+                "/tmp/rusternetes/dynamic-pvs".into(),
+                "/var/lib/rusternetes/dynamic-pvs".into(),
+            ],
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn with_dynamic_root(mut self, root: PathBuf) -> Self {
+        self.dynamic_roots.push(root);
+        self
     }
 
     pub async fn run(self: Arc<Self>) -> Result<()> {
@@ -111,6 +127,10 @@ impl<S: Storage + 'static> PVBinderController<S> {
     }
 
     async fn enqueue_all(&self, queue: &WorkQueue) {
+        if let Err(e) = self.reclaim_volumes().await {
+            error!("Failed to list persistentvolumes for reclaim: {}", e);
+        }
+
         match self
             .storage
             .list::<PersistentVolumeClaim>("/registry/persistentvolumeclaims/")
@@ -131,6 +151,8 @@ impl<S: Storage + 'static> PVBinderController<S> {
 
     #[allow(dead_code)]
     pub async fn reconcile_all(&self) -> Result<()> {
+        self.reclaim_volumes().await?;
+
         // Get all PVCs
         let pvcs: Vec<PersistentVolumeClaim> = self
             .storage
@@ -144,6 +166,91 @@ impl<S: Storage + 'static> PVBinderController<S> {
         }
 
         Ok(())
+    }
+
+    async fn reclaim_volumes(&self) -> Result<()> {
+        let volumes: Vec<PersistentVolume> =
+            self.storage.list("/registry/persistentvolumes/").await?;
+
+        for pv in volumes {
+            if let Err(e) = self.reclaim_volume(&pv).await {
+                error!("Failed to reclaim PV {}: {}", pv.metadata.name, e);
+            }
+        }
+
+        Ok(())
+    }
+
+    async fn reclaim_volume(&self, pv: &PersistentVolume) -> Result<()> {
+        if pv.spec.persistent_volume_reclaim_policy != Some(PersistentVolumeReclaimPolicy::Delete)
+            || !pv.status.as_ref().is_some_and(|s| {
+                matches!(
+                    s.phase,
+                    PersistentVolumePhase::Bound | PersistentVolumePhase::Released
+                )
+            })
+            || !pv
+                .metadata
+                .annotations
+                .as_ref()
+                .is_some_and(|a| a.contains_key("pv.kubernetes.io/provisioned-by"))
+        {
+            return Ok(());
+        }
+
+        let Some(host_path) = &pv.spec.host_path else {
+            return Ok(());
+        };
+        if host_path.r#type != Some(HostPathType::DirectoryOrCreate) {
+            return Ok(());
+        }
+
+        let Some(claim) = &pv.spec.claim_ref else {
+            return Ok(());
+        };
+        let (Some(ns), Some(name)) = (&claim.namespace, &claim.name) else {
+            return Ok(());
+        };
+
+        let claim_key = build_key("persistentvolumeclaims", Some(ns), name);
+        match self.storage.get::<PersistentVolumeClaim>(&claim_key).await {
+            // A replacement PVC with the same name is not the bound claim.
+            Ok(pvc)
+                if claim
+                    .uid
+                    .as_ref()
+                    .is_none_or(|uid| *uid == pvc.metadata.uid) =>
+            {
+                return Ok(());
+            }
+            Ok(_) | Err(Error::NotFound(_)) => {}
+            Err(e) => return Err(e.into()),
+        }
+
+        let path = Path::new(&host_path.path);
+        let name = &pv.metadata.name;
+        // StorageClass parameters and hostPath are API inputs. Only a root
+        // configured by the local process may authorize directory removal.
+        let managed_root = path
+            .parent()
+            .filter(|parent| {
+                self.dynamic_roots
+                    .iter()
+                    .any(|root| root.as_path() == *parent)
+            })
+            .filter(|_| path.file_name() == Some(std::ffi::OsStr::new(name)));
+
+        if let Some(root) = managed_root {
+            remove_dynamic_directory(root, path).await?;
+        } else {
+            warn!("Reclaiming PV {name} without removing unmanaged hostPath {path:?}");
+        }
+
+        let key = build_key("persistentvolumes", None, name);
+        match self.storage.delete(&key).await {
+            Ok(()) | Err(Error::NotFound(_)) => Ok(()),
+            Err(e) => Err(e.into()),
+        }
     }
 
     async fn bind_pvc(&self, pvc: &mut PersistentVolumeClaim) -> Result<()> {
@@ -344,10 +451,166 @@ impl<S: Storage + 'static> PVBinderController<S> {
     }
 }
 
+async fn remove_dynamic_directory(root: &Path, path: &Path) -> Result<()> {
+    use std::io::ErrorKind::NotFound;
+    use tokio::fs;
+
+    // Never follow a symlink at the root or at the PV directory. remove_dir_all
+    // also does not follow symlinks inside the volume.
+    let root_info = match fs::symlink_metadata(root).await {
+        Ok(info) => info,
+        Err(e) if e.kind() == NotFound => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+    let path_info = match fs::symlink_metadata(path).await {
+        Ok(info) => info,
+        Err(e) if e.kind() == NotFound => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+
+    if !root_info.is_dir() || !path_info.is_dir() {
+        warn!("Not removing PV directory {path:?}: path or root is not a plain directory");
+        return Ok(());
+    }
+
+    let canonical_root = fs::canonicalize(root).await?;
+    let canonical_path = fs::canonicalize(path).await?;
+    if canonical_root != root || canonical_path != path {
+        warn!("Not removing PV directory {path:?}: it does not resolve inside {root:?}");
+        return Ok(());
+    }
+
+    match fs::remove_dir_all(&canonical_path).await {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == NotFound => Ok(()),
+        Err(e) => Err(e).with_context(|| format!("remove PV directory {path:?}")),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use rusternetes_storage::memory::MemoryStorage;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn reclaim_does_not_remove_unmanaged_directories() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let managed = root.join("volumes-persistent");
+        let outside = root.join("outside");
+        let target = outside.join("pvc-data");
+        std::fs::create_dir_all(&managed).unwrap();
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(target.join("data"), "keep").unwrap();
+        symlink(&target, managed.join("pvc-data")).unwrap();
+        let alias = root.join("alias");
+        symlink(&root, &alias).unwrap();
+
+        let storage = Arc::new(MemoryStorage::new());
+        let binder = PVBinderController::new(storage.clone())
+            .with_dynamic_root(managed.clone())
+            .with_dynamic_root(alias.join("outside"));
+        let key = "/registry/persistentvolumes/pvc-data";
+
+        for path in [
+            target.clone(),
+            managed.join("pvc-data"),
+            alias.join("outside/pvc-data"),
+        ] {
+            let pv: PersistentVolume = serde_json::from_value(serde_json::json!({
+                "apiVersion": "v1",
+                "kind": "PersistentVolume",
+                "metadata": {
+                    "name": "pvc-data",
+                    "annotations": {"pv.kubernetes.io/provisioned-by": "rusternetes.io/hostpath"}
+                },
+                "spec": {
+                    "capacity": {"storage": "1Gi"},
+                    "accessModes": ["ReadWriteOnce"],
+                    "persistentVolumeReclaimPolicy": "Delete",
+                    "claimRef": {"name": "removed", "namespace": "demo"},
+                    "hostPath": {"path": path, "type": "DirectoryOrCreate"}
+                },
+                "status": {"phase": "Released"}
+            }))
+            .unwrap();
+            storage.create(key, &pv).await.unwrap();
+
+            binder.reconcile_all().await.unwrap();
+
+            assert!(target.join("data").is_file());
+            assert!(matches!(
+                storage.get::<PersistentVolume>(key).await,
+                Err(Error::NotFound(_))
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn retain_policy_pv_and_directory_are_preserved_when_pvc_is_deleted() {
+        let temp = tempfile::tempdir().unwrap();
+        let managed = temp
+            .path()
+            .canonicalize()
+            .unwrap()
+            .join("volumes-persistent");
+        let volume = managed.join("pvc-retain");
+        std::fs::create_dir_all(&volume).unwrap();
+        std::fs::write(volume.join("data"), "keep").unwrap();
+
+        let storage = Arc::new(MemoryStorage::new());
+        let binder = PVBinderController::new(storage.clone()).with_dynamic_root(managed);
+        let pv_key = "/registry/persistentvolumes/pvc-retain";
+        let claim_key = "/registry/persistentvolumeclaims/demo/keep-data";
+
+        let pv: PersistentVolume = serde_json::from_value(serde_json::json!({
+            "apiVersion": "v1",
+            "kind": "PersistentVolume",
+            "metadata": {
+                "name": "pvc-retain",
+                "annotations": {"pv.kubernetes.io/provisioned-by": "rusternetes.io/hostpath"}
+            },
+            "spec": {
+                "capacity": {"storage": "1Gi"},
+                "accessModes": ["ReadWriteOnce"],
+                "persistentVolumeReclaimPolicy": "Retain",
+                "storageClassName": "local",
+                "hostPath": {"path": volume, "type": "DirectoryOrCreate"}
+            },
+            "status": {"phase": "Available"}
+        }))
+        .unwrap();
+        let claim: PersistentVolumeClaim = serde_json::from_value(serde_json::json!({
+            "apiVersion": "v1",
+            "kind": "PersistentVolumeClaim",
+            "metadata": {"name": "keep-data", "namespace": "demo", "uid": "retain-claim"},
+            "spec": {
+                "accessModes": ["ReadWriteOnce"],
+                "resources": {"requests": {"storage": "1Gi"}},
+                "storageClassName": "local"
+            }
+        }))
+        .unwrap();
+
+        storage.create(pv_key, &pv).await.unwrap();
+        storage.create(claim_key, &claim).await.unwrap();
+        binder.reconcile_all().await.unwrap();
+
+        let bound_pv: PersistentVolume = storage.get(pv_key).await.unwrap();
+        assert_eq!(
+            bound_pv.status.as_ref().unwrap().phase,
+            PersistentVolumePhase::Bound
+        );
+
+        storage.delete(claim_key).await.unwrap();
+        binder.reconcile_all().await.unwrap();
+
+        assert!(volume.join("data").is_file());
+        assert!(storage.get::<PersistentVolume>(pv_key).await.is_ok());
+    }
 
     #[test]
     fn test_storage_comparison() {

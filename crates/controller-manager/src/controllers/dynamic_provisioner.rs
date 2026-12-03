@@ -477,6 +477,69 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn deleted_claim_reclaims_the_managed_hostpath_volume() {
+        use crate::controllers::pv_binder::PVBinderController;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir
+            .path()
+            .canonicalize()
+            .unwrap()
+            .join("volumes-persistent");
+        let storage = Arc::new(MemoryStorage::new());
+        let provisioner = DynamicProvisionerController::new(storage.clone());
+        let binder = PVBinderController::new(storage.clone()).with_dynamic_root(root.clone());
+
+        let class: StorageClass = serde_json::from_value(serde_json::json!({
+            "apiVersion": "storage.k8s.io/v1",
+            "kind": "StorageClass",
+            "metadata": {"name": "local"},
+            "provisioner": "rusternetes.io/hostpath",
+            "parameters": {"path": root}
+        }))
+        .unwrap();
+        let claim: PersistentVolumeClaim = serde_json::from_value(serde_json::json!({
+            "apiVersion": "v1",
+            "kind": "PersistentVolumeClaim",
+            "metadata": {"name": "data", "namespace": "demo", "uid": "first-claim"},
+            "spec": {
+                "accessModes": ["ReadWriteOnce"],
+                "resources": {"requests": {"storage": "1Gi"}},
+                "storageClassName": "local"
+            }
+        }))
+        .unwrap();
+
+        let claim_key = "/registry/persistentvolumeclaims/demo/data";
+        storage
+            .create("/registry/storageclasses/local", &class)
+            .await
+            .unwrap();
+        storage.create(claim_key, &claim).await.unwrap();
+        provisioner.provision_volume(&claim).await.unwrap();
+        binder.reconcile_all().await.unwrap();
+
+        let claim: PersistentVolumeClaim = storage.get(claim_key).await.unwrap();
+        let name = claim.spec.volume_name.unwrap();
+        let pv_key = build_key("persistentvolumes", None, &name);
+        let volume = root.join(&name);
+        std::fs::create_dir_all(&volume).unwrap();
+        std::fs::write(volume.join("data"), "test").unwrap();
+
+        binder.reconcile_all().await.unwrap();
+        assert!(volume.join("data").is_file());
+
+        storage.delete(claim_key).await.unwrap();
+        binder.reconcile_all().await.unwrap();
+
+        assert!(!volume.exists());
+        assert!(matches!(
+            storage.get::<PersistentVolume>(&pv_key).await,
+            Err(rusternetes_common::Error::NotFound(_))
+        ));
+    }
+
+    #[tokio::test]
     async fn test_create_pv_for_pvc() {
         // Use MemoryStorage for testing
         let storage = Arc::new(MemoryStorage::new());
