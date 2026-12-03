@@ -1,5 +1,9 @@
 use anyhow::{Context, Result};
-use rusternetes_common::resources::{EndpointSlice, Endpoints};
+use rusternetes_common::resources::{
+    service::{ServicePort, ServiceSpec},
+    EndpointSlice, Endpoints, IntOrString, Service, ServiceType,
+};
+use rusternetes_common::Error;
 use rusternetes_storage::Storage;
 use rusternetes_storage::StorageBackend;
 use std::sync::Arc;
@@ -76,6 +80,8 @@ pub async fn bootstrap_kubernetes_service(
     api_server_port: u16,
 ) -> Result<()> {
     info!("Bootstrapping kubernetes Service and Endpoints");
+
+    ensure_kubernetes_service(storage.as_ref(), api_server_port).await?;
 
     // Get the API server's IP address
     let api_server_ip = get_api_server_ip().context("Failed to discover API server IP address")?;
@@ -259,9 +265,72 @@ pub async fn bootstrap_kubernetes_service(
     Ok(())
 }
 
+async fn ensure_kubernetes_service(storage: &impl Storage, api_server_port: u16) -> Result<()> {
+    const KEY: &str = "/registry/services/default/kubernetes";
+    const CLUSTER_IP: &str = "10.96.0.1";
+
+    match storage.get::<Service>(KEY).await {
+        Ok(_) => return Ok(()),
+        Err(Error::NotFound(_)) => {}
+        Err(e) => return Err(e.into()),
+    }
+
+    let services = storage.list::<Service>("/registry/services/").await?;
+    anyhow::ensure!(
+        !services.iter().any(|service| {
+            service.spec.cluster_ip.as_deref() == Some(CLUSTER_IP)
+                || service
+                    .spec
+                    .cluster_ips
+                    .iter()
+                    .flatten()
+                    .any(|ip| ip == CLUSTER_IP)
+        }),
+        "Cannot bootstrap default/kubernetes: ClusterIP {CLUSTER_IP} is in use"
+    );
+
+    let mut service = Service::new(
+        "kubernetes",
+        ServiceSpec {
+            cluster_ip: Some(CLUSTER_IP.into()),
+            cluster_ips: Some(vec![CLUSTER_IP.into()]),
+            service_type: Some(ServiceType::ClusterIP),
+            ports: vec![ServicePort {
+                name: Some("https".into()),
+                port: 443,
+                target_port: Some(IntOrString::Int(api_server_port.into())),
+                protocol: Some("TCP".into()),
+                node_port: None,
+                app_protocol: None,
+            }],
+            ..Default::default()
+        },
+    );
+    service.metadata.namespace = Some("default".into());
+    service.metadata.labels = Some(std::collections::HashMap::from([
+        ("component".into(), "apiserver".into()),
+        ("provider".into(), "kubernetes".into()),
+    ]));
+    service.metadata.ensure_uid();
+    service.metadata.ensure_creation_timestamp();
+
+    match storage.create(KEY, &service).await {
+        Ok(_) => {
+            info!(
+                "Created kubernetes Service with ClusterIP {} -> port {}",
+                CLUSTER_IP, api_server_port
+            );
+            Ok(())
+        }
+        Err(Error::AlreadyExists(_)) => Ok(()),
+        Err(e) => Err(e).context("Failed to create kubernetes Service"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ip_allocator::ClusterIPAllocator;
     use rusternetes_common::resources::Namespace;
 
     #[tokio::test]
@@ -278,5 +347,73 @@ mod tests {
             let phase = ns.status.and_then(|s| s.phase);
             assert_eq!(phase, Some(rusternetes_common::types::Phase::Active));
         }
+    }
+
+    #[tokio::test]
+    async fn empty_storage_gets_kubernetes_service_and_restart_preserves_it() {
+        let storage = StorageBackend::new_memory();
+        let key = "/registry/services/default/kubernetes";
+
+        ensure_kubernetes_service(&storage, 6443).await.unwrap();
+        let service: Service = storage.get(key).await.unwrap();
+        ensure_kubernetes_service(&storage, 6443).await.unwrap();
+        let after: Service = storage.get(key).await.unwrap();
+
+        assert_eq!(service.metadata.uid, after.metadata.uid);
+        assert_eq!(service.metadata.namespace.as_deref(), Some("default"));
+        assert_eq!(service.spec.cluster_ip.as_deref(), Some("10.96.0.1"));
+        assert_eq!(service.spec.cluster_ips, Some(vec!["10.96.0.1".into()]));
+        assert_eq!(service.spec.ports[0].port, 443);
+        assert_eq!(
+            service.spec.ports[0].target_port,
+            Some(IntOrString::Int(6443))
+        );
+        let labels = service.metadata.labels.as_ref().unwrap();
+        assert_eq!(
+            labels.get("component").map(String::as_str),
+            Some("apiserver")
+        );
+        assert_eq!(
+            labels.get("provider").map(String::as_str),
+            Some("kubernetes")
+        );
+    }
+
+    #[tokio::test]
+    async fn bootstrap_fails_when_another_service_holds_cluster_ip() {
+        let storage = StorageBackend::new_memory();
+        let mut other = Service::new(
+            "existing",
+            ServiceSpec {
+                cluster_ip: Some("10.96.0.1".into()),
+                ..Default::default()
+            },
+        );
+        other.metadata.namespace = Some("default".into());
+        storage
+            .create("/registry/services/default/existing", &other)
+            .await
+            .unwrap();
+
+        let err = ensure_kubernetes_service(&storage, 6443).await.unwrap_err();
+        assert!(err.to_string().contains("10.96.0.1"));
+    }
+
+    #[tokio::test]
+    async fn bootstrapped_kubernetes_service_reserves_first_cluster_ip_in_allocator() {
+        let storage = StorageBackend::new_memory();
+        ensure_kubernetes_service(&storage, 6443).await.unwrap();
+
+        let allocator = ClusterIPAllocator::new();
+        let services: Vec<Service> = storage.list("/registry/services/").await.unwrap();
+        for svc in &services {
+            if let Some(ref ip) = svc.spec.cluster_ip {
+                if ip != "None" && !ip.is_empty() {
+                    allocator.mark_allocated(ip.clone());
+                }
+            }
+        }
+
+        assert_eq!(allocator.allocate().as_deref(), Some("10.96.0.2"));
     }
 }
