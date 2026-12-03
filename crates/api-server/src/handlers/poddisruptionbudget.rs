@@ -42,9 +42,12 @@ pub async fn create(
         }
     }
 
+    pdb.type_meta.kind = "PodDisruptionBudget".to_string();
+    pdb.type_meta.api_version = "policy/v1".to_string();
     pdb.metadata.namespace = Some(namespace.clone());
     pdb.metadata.ensure_uid();
     pdb.metadata.ensure_creation_timestamp();
+    pdb.metadata.ensure_generation();
 
     let key = build_key("poddisruptionbudgets", Some(&namespace), &pdb.metadata.name);
 
@@ -57,7 +60,9 @@ pub async fn create(
         return Ok((StatusCode::CREATED, Json(pdb)));
     }
 
-    let created = state.storage.create(&key, &pdb).await?;
+    let mut created: PodDisruptionBudget = state.storage.create(&key, &pdb).await?;
+    created.type_meta.kind = "PodDisruptionBudget".to_string();
+    created.type_meta.api_version = "policy/v1".to_string();
 
     Ok((StatusCode::CREATED, Json(created)))
 }
@@ -83,7 +88,9 @@ pub async fn get(
     }
 
     let key = build_key("poddisruptionbudgets", Some(&namespace), &name);
-    let pdb = state.storage.get(&key).await?;
+    let mut pdb: PodDisruptionBudget = state.storage.get(&key).await?;
+    pdb.type_meta.kind = "PodDisruptionBudget".to_string();
+    pdb.type_meta.api_version = "policy/v1".to_string();
 
     Ok(Json(pdb))
 }
@@ -113,10 +120,22 @@ pub async fn update(
         }
     }
 
+    pdb.type_meta.kind = "PodDisruptionBudget".to_string();
+    pdb.type_meta.api_version = "policy/v1".to_string();
     pdb.metadata.name = name.clone();
     pdb.metadata.namespace = Some(namespace.clone());
 
     let key = build_key("poddisruptionbudgets", Some(&namespace), &name);
+
+    if let Ok(existing) = state.storage.get::<PodDisruptionBudget>(&key).await {
+        if pdb.status.is_none() {
+            pdb.status = existing.status;
+        }
+        let prev_gen = existing.metadata.generation.unwrap_or(1);
+        pdb.metadata.generation = Some(prev_gen + 1);
+    } else {
+        pdb.metadata.ensure_generation();
+    }
 
     // If dry-run, skip storage operation but return the validated resource
     if is_dry_run {
@@ -128,11 +147,13 @@ pub async fn update(
     }
 
     // Try to update first, if not found then create (upsert behavior)
-    let result = match state.storage.update(&key, &pdb).await {
+    let mut result: PodDisruptionBudget = match state.storage.update(&key, &pdb).await {
         Ok(updated) => updated,
         Err(rusternetes_common::Error::NotFound(_)) => state.storage.create(&key, &pdb).await?,
         Err(e) => return Err(e),
     };
+    result.type_meta.kind = "PodDisruptionBudget".to_string();
+    result.type_meta.api_version = "policy/v1".to_string();
 
     Ok(Json(result))
 }
@@ -336,7 +357,9 @@ pub async fn get_status(
     }
 
     let key = build_key("poddisruptionbudgets", Some(&namespace), &name);
-    let pdb = state.storage.get(&key).await?;
+    let mut pdb: PodDisruptionBudget = state.storage.get(&key).await?;
+    pdb.type_meta.kind = "PodDisruptionBudget".to_string();
+    pdb.type_meta.api_version = "policy/v1".to_string();
 
     Ok(Json(pdb))
 }
@@ -345,7 +368,7 @@ pub async fn update_status(
     State(state): State<Arc<ApiServerState>>,
     Extension(auth_ctx): Extension<AuthContext>,
     Path((namespace, name)): Path<(String, String)>,
-    Json(pdb): Json<PodDisruptionBudget>,
+    Json(mut pdb): Json<PodDisruptionBudget>,
 ) -> Result<Json<PodDisruptionBudget>> {
     info!(
         "Updating poddisruptionbudget status: {}/{}",
@@ -370,10 +393,31 @@ pub async fn update_status(
     // Get existing PDB to preserve spec
     let mut existing: PodDisruptionBudget = state.storage.get(&key).await?;
 
+    if let Some(ref incoming_rv) = pdb.metadata.resource_version {
+        if !incoming_rv.is_empty()
+            && existing.metadata.resource_version.as_ref() != Some(incoming_rv)
+        {
+            return Err(rusternetes_common::Error::Conflict(format!(
+                "resourceVersion mismatch: resource was modified (expected: {}, current: {:?})",
+                incoming_rv, existing.metadata.resource_version
+            )));
+        }
+    }
+
+    if let Some(ref mut status) = pdb.status {
+        if status.disrupted_pods.as_ref().is_some_and(|m| m.is_empty()) {
+            status.disrupted_pods = None;
+        }
+    }
+
     // Update only the status field
+    existing.type_meta.kind = "PodDisruptionBudget".to_string();
+    existing.type_meta.api_version = "policy/v1".to_string();
     existing.status = pdb.status;
 
-    let updated = state.storage.update(&key, &existing).await?;
+    let mut updated: PodDisruptionBudget = state.storage.update(&key, &existing).await?;
+    updated.type_meta.kind = "PodDisruptionBudget".to_string();
+    updated.type_meta.api_version = "policy/v1".to_string();
 
     Ok(Json(updated))
 }

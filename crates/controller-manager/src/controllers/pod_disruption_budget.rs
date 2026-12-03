@@ -1,10 +1,17 @@
+use chrono::{DateTime, Utc};
 use rusternetes_common::resources::{
     IntOrString, Pod, PodDisruptionBudget, PodDisruptionBudgetStatus,
 };
 use rusternetes_common::types::LabelSelector;
 use rusternetes_storage::{build_key, build_prefix, extract_key, Storage, WorkQueue};
+use std::collections::HashMap;
 use std::sync::Arc;
 use tracing::{debug, error, info, warn};
+
+/// Kubernetes DeletionTimeout (2 minutes) — how long a pod remains in
+/// `status.disruptedPods` waiting for its deletion to be observed.
+/// K8s ref: pkg/controller/disruption/disruption.go — DeletionTimeout
+const DELETION_TIMEOUT_SECS: i64 = 120;
 
 pub struct PodDisruptionBudgetController<S: Storage> {
     storage: Arc<S>,
@@ -42,7 +49,10 @@ impl<S: Storage + 'static> PodDisruptionBudgetController<S> {
                 }
             };
 
-            let mut resync = tokio::time::interval(std::time::Duration::from_secs(30));
+            let pods_prefix = build_prefix("pods", None);
+            let mut pod_watch = self.storage.watch(&pods_prefix).await.ok();
+
+            let mut resync = tokio::time::interval(std::time::Duration::from_secs(10));
             resync.tick().await;
 
             let mut watch_broken = false;
@@ -61,6 +71,25 @@ impl<S: Storage + 'static> PodDisruptionBudgetController<S> {
                             None => {
                                 warn!("Watch stream ended, reconnecting");
                                 watch_broken = true;
+                            }
+                        }
+                    }
+                    pod_event = async {
+                        match &mut pod_watch {
+                            Some(pw) => pw.next().await,
+                            None => std::future::pending().await,
+                        }
+                    } => {
+                        match pod_event {
+                            Some(Ok(ev)) => {
+                                let pod_key = extract_key(&ev);
+                                let parts: Vec<&str> = pod_key.splitn(3, '/').collect();
+                                if parts.len() == 3 {
+                                    self.enqueue_namespace(&queue, parts[1]).await;
+                                }
+                            }
+                            Some(Err(_)) | None => {
+                                pod_watch = None;
                             }
                         }
                     }
@@ -96,6 +125,21 @@ impl<S: Storage + 'static> PodDisruptionBudgetController<S> {
                 }
             }
             queue.done(&key).await;
+        }
+    }
+
+    async fn enqueue_namespace(&self, queue: &WorkQueue, namespace: &str) {
+        let prefix = build_prefix("poddisruptionbudgets", Some(namespace));
+        if let Ok(items) = self.storage.list::<PodDisruptionBudget>(&prefix).await {
+            for item in &items {
+                let ns = item.metadata.namespace.as_deref().unwrap_or(namespace);
+                queue
+                    .add(format!(
+                        "poddisruptionbudgets/{}/{}",
+                        ns, item.metadata.name
+                    ))
+                    .await;
+            }
         }
     }
 
@@ -155,22 +199,34 @@ impl<S: Storage + 'static> PodDisruptionBudgetController<S> {
             .filter(|p| self.pod_matches_selector(p, &pdb.spec.selector))
             .collect();
 
-        // 3. Count healthy vs unhealthy pods
+        // 3. Reconcile status.disruptedPods (K8s buildDisruptedPodMap)
+        // Keep pods that still exist, have not yet been marked for deletion,
+        // and were disrupted within the 2-minute DeletionTimeout.
+        let now = Utc::now();
+        let active_disrupted = self.build_disrupted_pod_map(&matching_pods, pdb, now);
+
+        // 4. Count healthy vs unhealthy pods (K8s countHealthyPods)
+        // Pods in disruptedPods or marked for deletion are not counted as healthy.
         let total_pods = matching_pods.len() as i32;
         let healthy_pods = matching_pods
             .iter()
-            .filter(|p| self.is_pod_healthy(p))
+            .filter(|p| {
+                p.metadata.deletion_timestamp.is_none()
+                    && !active_disrupted.contains_key(&p.metadata.name)
+                    && self.is_pod_healthy(p)
+            })
             .count() as i32;
+        let disrupted_pods = (!active_disrupted.is_empty()).then_some(active_disrupted);
 
         debug!(
             "PDB {}/{}: total={}, healthy={}",
             namespace, pdb.metadata.name, total_pods, healthy_pods
         );
 
-        // 4. Calculate desired_healthy based on min_available or max_unavailable
+        // 5. Calculate desired_healthy based on min_available or max_unavailable
         let desired_healthy = self.calculate_desired_healthy(pdb, total_pods)?;
 
-        // 5. Calculate disruptions_allowed
+        // 6. Calculate disruptions_allowed
         //
         // A budget that is already breached allows no further disruption; it does
         // not allow a negative number of them. Consumers read this as a count —
@@ -193,7 +249,7 @@ impl<S: Storage + 'static> PodDisruptionBudgetController<S> {
             namespace, pdb.metadata.name, desired_healthy, disruptions_allowed
         );
 
-        // 6. Build desired status
+        // 7. Build desired status
         let new_status = PodDisruptionBudgetStatus {
             current_healthy: healthy_pods,
             desired_healthy,
@@ -201,23 +257,50 @@ impl<S: Storage + 'static> PodDisruptionBudgetController<S> {
             expected_pods: total_pods,
             observed_generation: pdb.metadata.generation,
             conditions: pdb.status.as_ref().and_then(|s| s.conditions.clone()),
-            disrupted_pods: pdb.status.as_ref().and_then(|s| s.disrupted_pods.clone()),
+            disrupted_pods,
         };
 
-        // Only write if status actually changed to avoid unnecessary storage writes
-        // that cause resourceVersion conflicts with concurrent test PATCH operations
+        // Only write if status actually changed to avoid unnecessary storage writes.
+        // Use the reconciled PDB's resourceVersion so concurrent /status PUT or PATCH
+        // updates are never overwritten with stale disruptedPods; on conflict the worker
+        // requeues and reconciles the fresh object.
         if pdb.status.as_ref() != Some(&new_status) {
             let key = build_key("poddisruptionbudgets", Some(namespace), &pdb.metadata.name);
-            // Re-read from storage for fresh resourceVersion to avoid CAS conflicts
-            let mut fresh_pdb: PodDisruptionBudget = match self.storage.get(&key).await {
-                Ok(p) => p,
-                Err(_) => pdb.clone(),
-            };
-            fresh_pdb.status = Some(new_status);
-            self.storage.update(&key, &fresh_pdb).await?;
+            let mut updated_pdb = pdb.clone();
+            updated_pdb.status = Some(new_status);
+            self.storage.update(&key, &updated_pdb).await?;
         }
 
         Ok(())
+    }
+
+    fn build_disrupted_pod_map(
+        &self,
+        matching_pods: &[Pod],
+        pdb: &PodDisruptionBudget,
+        now: DateTime<Utc>,
+    ) -> HashMap<String, DateTime<Utc>> {
+        let Some(existing) = pdb.status.as_ref().and_then(|s| s.disrupted_pods.as_ref()) else {
+            return HashMap::new();
+        };
+
+        let mut active = HashMap::new();
+        for (pod_name, disrupted_at) in existing {
+            let Some(pod) = matching_pods.iter().find(|p| &p.metadata.name == pod_name) else {
+                continue;
+            };
+            if pod.metadata.deletion_timestamp.is_some() {
+                continue;
+            }
+            if now.signed_duration_since(*disrupted_at)
+                > chrono::Duration::seconds(DELETION_TIMEOUT_SECS)
+            {
+                continue;
+            }
+            active.insert(pod_name.clone(), *disrupted_at);
+        }
+
+        active
     }
 
     /// Calculate desired_healthy based on min_available or max_unavailable

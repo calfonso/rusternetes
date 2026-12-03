@@ -688,3 +688,76 @@ async fn test_pdb_with_no_matching_pods_allows_no_disruptions() {
     assert_eq!(status.current_healthy, 0);
     assert_eq!(status.disruptions_allowed, 0);
 }
+
+#[tokio::test]
+async fn test_pdb_preserves_recent_disrupted_pods_and_prunes_stale_or_deleted() {
+    use rusternetes_common::resources::PodDisruptionBudgetStatus;
+
+    let storage = setup_test().await;
+    let controller = PodDisruptionBudgetController::new(storage.clone());
+
+    let spec = PodDisruptionBudgetSpec {
+        min_available: Some(IntOrString::Int(1)),
+        max_unavailable: None,
+        selector: LabelSelector {
+            match_labels: Some(HashMap::from([("foo".to_string(), "bar".to_string())])),
+            match_expressions: None,
+        },
+        unhealthy_pod_eviction_policy: None,
+    };
+
+    let pdb = PodDisruptionBudget::new("foo", "default", spec);
+    let pdb_key = build_key("poddisruptionbudgets", Some("default"), "foo");
+    storage.create(&pdb_key, &pdb).await.unwrap();
+
+    for name in ["pod-0", "pod-expired", "pod-deleting"] {
+        let mut pod = create_test_pod(
+            name,
+            "default",
+            HashMap::from([("foo".to_string(), "bar".to_string())]),
+            true,
+        );
+        if name == "pod-deleting" {
+            pod.metadata.deletion_timestamp = Some(chrono::Utc::now());
+        }
+        let pod_key = build_key("pods", Some("default"), name);
+        storage.create(&pod_key, &pod).await.unwrap();
+    }
+
+    let now = chrono::Utc::now();
+    let expired = now - chrono::Duration::seconds(180);
+
+    let mut current_pdb: PodDisruptionBudget = storage.get(&pdb_key).await.unwrap();
+    current_pdb.status = Some(PodDisruptionBudgetStatus {
+        current_healthy: 3,
+        desired_healthy: 1,
+        disruptions_allowed: 2,
+        expected_pods: 3,
+        observed_generation: Some(1),
+        conditions: None,
+        disrupted_pods: Some(HashMap::from([
+            ("pod-0".to_string(), now),
+            ("pod-expired".to_string(), expired),
+            ("pod-deleting".to_string(), now),
+            ("pod-missing".to_string(), now),
+        ])),
+    });
+    storage.update(&pdb_key, &current_pdb).await.unwrap();
+
+    controller.reconcile_all().await.unwrap();
+
+    let updated: PodDisruptionBudget = storage.get(&pdb_key).await.unwrap();
+    let status = updated.status.expect("Status should be set");
+    let disrupted = status
+        .disrupted_pods
+        .expect("Recent existing pod-0 should remain in disruptedPods");
+
+    assert_eq!(disrupted.len(), 1);
+    assert!(disrupted.contains_key("pod-0"));
+    assert_eq!(
+        status.current_healthy, 1,
+        "Only pod-expired is healthy (pod-0 is disrupted, pod-deleting has deletionTimestamp)"
+    );
+    assert_eq!(status.desired_healthy, 1);
+    assert_eq!(status.disruptions_allowed, 0);
+}
