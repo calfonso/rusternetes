@@ -84,6 +84,143 @@ struct ProbeState {
     consecutive_successes: i32,
 }
 
+/// HTTP/mTLS client for requesting bound ServiceAccount tokens via the API server's
+/// `POST /api/v1/namespaces/{namespace}/serviceaccounts/{name}/token` `TokenRequest` subresource.
+#[derive(Clone, Debug)]
+pub struct TokenRequester {
+    api_server_url: String,
+    client: reqwest::Client,
+}
+
+impl TokenRequester {
+    pub fn new(
+        api_server_url: String,
+        ca_cert_file: Option<&str>,
+        client_cert_file: Option<&str>,
+        client_key_file: Option<&str>,
+    ) -> Result<Self> {
+        let mut builder = reqwest::Client::builder()
+            .use_rustls_tls()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(10));
+
+        if api_server_url.starts_with("https://") {
+            if let Some(ca_path) = ca_cert_file {
+                builder = builder.tls_built_in_root_certs(false);
+                let ca_bytes = std::fs::read(ca_path)
+                    .with_context(|| format!("Failed to read CA certificate file {ca_path}"))?;
+                let certs = reqwest::Certificate::from_pem_bundle(&ca_bytes)
+                    .with_context(|| format!("Failed to parse CA certificate bundle {ca_path}"))?;
+                for cert in certs {
+                    builder = builder.add_root_certificate(cert);
+                }
+            } else {
+                builder = builder.danger_accept_invalid_certs(true);
+            }
+
+            if let (Some(cert_path), Some(key_path)) = (client_cert_file, client_key_file) {
+                let mut pem = std::fs::read(cert_path).with_context(|| {
+                    format!("Failed to read client certificate file {cert_path}")
+                })?;
+                pem.push(b'\n');
+                pem.extend(
+                    std::fs::read(key_path)
+                        .with_context(|| format!("Failed to read client key file {key_path}"))?,
+                );
+                let identity = reqwest::Identity::from_pem(&pem).with_context(|| {
+                    format!("Failed to parse mTLS client identity from {cert_path}")
+                })?;
+                builder = builder.identity(identity);
+            }
+        }
+
+        let client = builder
+            .build()
+            .context("Failed to build TokenRequester HTTP client")?;
+
+        Ok(Self {
+            api_server_url: api_server_url.trim_end_matches('/').to_string(),
+            client,
+        })
+    }
+
+    pub async fn request_token(
+        &self,
+        namespace: &str,
+        sa_name: &str,
+        pod_name: &str,
+        pod_uid: &str,
+        audiences: Vec<String>,
+        expiration_seconds: i64,
+    ) -> Result<String> {
+        use rusternetes_common::{
+            resources::{BoundObjectReference, TokenRequest, TokenRequestSpec},
+            types::ObjectMeta,
+        };
+
+        let url = format!(
+            "{}/api/v1/namespaces/{}/serviceaccounts/{}/token",
+            self.api_server_url, namespace, sa_name
+        );
+
+        let token_req = TokenRequest {
+            api_version: "authentication.k8s.io/v1".to_string(),
+            kind: "TokenRequest".to_string(),
+            metadata: ObjectMeta::new(sa_name).with_namespace(namespace),
+            spec: TokenRequestSpec {
+                audiences,
+                expiration_seconds: Some(expiration_seconds),
+                bound_object_ref: Some(BoundObjectReference {
+                    api_version: Some("v1".to_string()),
+                    kind: Some("Pod".to_string()),
+                    name: Some(pod_name.to_string()),
+                    uid: if pod_uid.is_empty() {
+                        None
+                    } else {
+                        Some(pod_uid.to_string())
+                    },
+                }),
+            },
+            status: None,
+        };
+
+        let mut last_err = None;
+        for attempt in 0..3 {
+            if attempt > 0 {
+                tokio::time::sleep(Duration::from_millis(200 * attempt)).await;
+            }
+            match self.client.post(&url).json(&token_req).send().await {
+                Ok(resp) => match resp.error_for_status() {
+                    Ok(ok_resp) => {
+                        let tr: TokenRequest = ok_resp
+                            .json()
+                            .await
+                            .context("Failed to decode TokenRequest response")?;
+                        let token = tr
+                            .status
+                            .map(|s| s.token)
+                            .filter(|t| !t.is_empty())
+                            .context("TokenRequest response missing status.token")?;
+                        return Ok(token);
+                    }
+                    Err(e) => {
+                        last_err = Some(anyhow::Error::from(e));
+                    }
+                },
+                Err(e) => {
+                    last_err = Some(anyhow::Error::from(e));
+                }
+            }
+        }
+
+        Err(last_err.unwrap_or_else(|| anyhow::anyhow!("TokenRequest failed"))).with_context(|| {
+            format!("TokenRequest failed for serviceaccount {namespace}/{sa_name} (pod {pod_name})")
+        })
+    }
+}
+
 /// Outcome of trying to create a network namespace.
 #[derive(Debug)]
 enum NetnsProbe {
@@ -107,8 +244,10 @@ pub struct ContainerRuntime {
     supports_uts_container_mode: bool,
     relabel_pod_volumes: bool,
     kubernetes_service_host: String,
-    /// Token manager for generating projected service account tokens
-    token_manager: rusternetes_common::auth::TokenManager,
+    /// Optional TokenRequest HTTP/mTLS client for minting tokens via the API server
+    token_requester: Option<TokenRequester>,
+    /// Fallback local token manager when `token_requester` is `None` (standalone unit tests)
+    token_manager: Option<rusternetes_common::auth::TokenManager>,
     /// Probe state tracker: key is "{pod_name}/{container_name}/{probe_type}"
     probe_states: Mutex<HashMap<String, ProbeState>>,
     /// Cache of images known to exist locally (avoid repeated Docker API calls)
@@ -398,7 +537,33 @@ impl ContainerRuntime {
         cluster_domain: String,
         network: String,
         kubernetes_service_host: String,
+        pod_prefer_cluster_dns: bool,
+    ) -> Result<Self> {
+        Self::with_backend_and_token_requester(
+            backend,
+            volumes_base_path,
+            cluster_dns,
+            cluster_domain,
+            network,
+            kubernetes_service_host,
+            pod_prefer_cluster_dns,
+            None,
+        )
+        .await
+    }
+
+    /// Set up kubelet pod logic for the selected backend with an optional `TokenRequester`.
+    /// When `token_requester` is `Some`, no local ServiceAccount signing key is loaded or generated.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn with_backend_and_token_requester(
+        backend: Arc<dyn ContainerBackend>,
+        volumes_base_path: String,
+        cluster_dns: String,
+        cluster_domain: String,
+        network: String,
+        kubernetes_service_host: String,
         _pod_prefer_cluster_dns: bool,
+        token_requester: Option<TokenRequester>,
     ) -> Result<Self> {
         info!("Using volumes base path: {}", volumes_base_path);
         info!(
@@ -435,10 +600,16 @@ impl ContainerRuntime {
         };
         let use_cni = cni.is_some();
 
-        // Use the same JWT secret as the API server for token generation
-        let jwt_secret = std::env::var("JWT_SECRET")
-            .unwrap_or_else(|_| "rusternetes-secret-change-in-production".to_string());
-        let token_manager = rusternetes_common::auth::TokenManager::new_auto(jwt_secret.as_bytes());
+        // Only initialize a local TokenManager fallback when no API server TokenRequester is configured
+        let token_manager = if token_requester.is_some() {
+            None
+        } else {
+            let jwt_secret = std::env::var("JWT_SECRET")
+                .unwrap_or_else(|_| "rusternetes-secret-change-in-production".to_string());
+            Some(rusternetes_common::auth::TokenManager::new_auto(
+                jwt_secret.as_bytes(),
+            ))
+        };
 
         let (supports_uts_container_mode, relabel_pod_volumes) = if cri_identity.is_some() {
             (false, true)
@@ -459,6 +630,7 @@ impl ContainerRuntime {
             supports_uts_container_mode,
             relabel_pod_volumes,
             kubernetes_service_host,
+            token_requester,
             token_manager,
             probe_states: Mutex::new(HashMap::new()),
             image_cache: Mutex::new(std::collections::HashSet::new()),
@@ -625,6 +797,158 @@ impl ContainerRuntime {
     pub fn with_storage(mut self, storage: Arc<rusternetes_storage::StorageBackend>) -> Self {
         self.storage = Some(storage);
         self
+    }
+
+    pub fn with_token_requester(mut self, token_requester: TokenRequester) -> Self {
+        self.token_requester = Some(token_requester);
+        self.token_manager = None;
+        self
+    }
+
+    /// Mint a bound ServiceAccount token via the API server's `TokenRequest` endpoint when
+    /// configured, or fall back to `self.token_manager` in standalone unit tests.
+    async fn mint_service_account_token(
+        &self,
+        pod: &Pod,
+        namespace: &str,
+        sa_name: &str,
+        audiences: Vec<String>,
+        expiration_seconds: i64,
+    ) -> Result<String> {
+        let pod_name = &pod.metadata.name;
+        if let Some(ref requester) = self.token_requester {
+            return requester
+                .request_token(
+                    namespace,
+                    sa_name,
+                    pod_name,
+                    &pod.metadata.uid,
+                    audiences,
+                    expiration_seconds,
+                )
+                .await;
+        }
+
+        let token_manager = self
+            .token_manager
+            .as_ref()
+            .context("Neither TokenRequester nor local TokenManager is configured")?;
+
+        let sa_uid = if let Some(ref storage) = self.storage {
+            let sa_key = build_key("serviceaccounts", Some(namespace), sa_name);
+            storage
+                .get::<serde_json::Value>(&sa_key)
+                .await
+                .ok()
+                .and_then(|v| {
+                    v.pointer("/metadata/uid")
+                        .and_then(|u| u.as_str())
+                        .map(|s| s.to_string())
+                })
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+
+        let node_name = pod.spec.as_ref().and_then(|s| s.node_name.clone());
+        let node_uid = if let (Some(ref nn), Some(ref st)) = (&node_name, &self.storage) {
+            let node_key = build_key("nodes", None::<&str>, nn);
+            st.get::<serde_json::Value>(&node_key)
+                .await
+                .ok()
+                .and_then(|v| {
+                    v.pointer("/metadata/uid")
+                        .and_then(|u| u.as_str())
+                        .map(|s| s.to_string())
+                })
+        } else {
+            None
+        };
+
+        let now = chrono::Utc::now();
+        let exp = now.timestamp() + expiration_seconds;
+        let aud = if audiences.is_empty() {
+            vec!["rusternetes".to_string()]
+        } else {
+            audiences
+        };
+
+        let claims = rusternetes_common::auth::ServiceAccountClaims {
+            sub: format!("system:serviceaccount:{}:{}", namespace, sa_name),
+            namespace: namespace.to_string(),
+            uid: sa_uid.clone(),
+            iat: now.timestamp(),
+            exp,
+            iss: "https://kubernetes.default.svc.cluster.local".to_string(),
+            aud,
+            kubernetes: Some(rusternetes_common::auth::KubernetesClaims {
+                namespace: namespace.to_string(),
+                svcacct: rusternetes_common::auth::KubeRef {
+                    name: sa_name.to_string(),
+                    uid: sa_uid,
+                },
+                pod: Some(rusternetes_common::auth::KubeRef {
+                    name: pod_name.clone(),
+                    uid: pod.metadata.uid.clone(),
+                }),
+                node: node_name
+                    .as_ref()
+                    .map(|nn| rusternetes_common::auth::KubeRef {
+                        name: nn.clone(),
+                        uid: node_uid.clone().unwrap_or_default(),
+                    }),
+            }),
+            pod_name: Some(pod_name.clone()),
+            pod_uid: Some(pod.metadata.uid.clone()),
+            node_name,
+            node_uid,
+        };
+
+        token_manager
+            .generate_token(claims)
+            .map_err(|e| anyhow::anyhow!("Failed to generate local SA token: {}", e))
+    }
+
+    /// Resolve cluster CA certificate PEM bytes from local filesystem paths or the namespace's
+    /// `kube-root-ca.crt` ConfigMap in storage.
+    async fn read_cluster_ca_cert(&self, namespace: &str) -> Option<Vec<u8>> {
+        let ca_cert_source = std::env::var("CA_CERT_PATH").unwrap_or_else(|_| {
+            let volumes_cert_path = format!("{}/_certs/ca.crt", self.volumes_base_path);
+            if std::path::Path::new(&volumes_cert_path).exists() {
+                volumes_cert_path
+            } else if std::path::Path::new("/etc/rusternetes/pki/ca.crt").exists() {
+                "/etc/rusternetes/pki/ca.crt".to_string()
+            } else {
+                format!(
+                    "{}/.rusternetes/certs/ca.crt",
+                    std::env::var("HOME").unwrap_or_else(|_| "/root".to_string())
+                )
+            }
+        });
+
+        if let Ok(ca_content) = std::fs::read(&ca_cert_source) {
+            if !ca_content.is_empty() {
+                return Some(ca_content);
+            }
+        }
+
+        if let Some(ref storage) = self.storage {
+            for ns in [namespace, "default", "kube-system"] {
+                let cm_key = build_key("configmaps", Some(ns), "kube-root-ca.crt");
+                if let Ok(cm) = storage.get::<ConfigMap>(&cm_key).await {
+                    if let Some(pem) = cm
+                        .data
+                        .as_ref()
+                        .and_then(|d| d.get("ca.crt"))
+                        .filter(|s| !s.is_empty())
+                    {
+                        return Some(pem.as_bytes().to_vec());
+                    }
+                }
+            }
+        }
+
+        None
     }
 
     /// Setup CNI networking for a pod
@@ -3053,64 +3377,15 @@ impl ContainerRuntime {
                     .as_ref()
                     .and_then(|s| s.service_account_name.as_deref())
                     .unwrap_or("default");
-                let sa_key = build_key("serviceaccounts", Some(namespace), sa_name);
-                let sa_uid = storage
-                    .get::<serde_json::Value>(&sa_key)
-                    .await
-                    .ok()
-                    .and_then(|v| {
-                        v.pointer("/metadata/uid")
-                            .and_then(|u| u.as_str())
-                            .map(|s| s.to_string())
-                    })
-                    .unwrap_or_default();
-                let node_name = pod.spec.as_ref().and_then(|s| s.node_name.clone());
-                let node_uid = if let Some(ref nn) = node_name {
-                    let node_key = build_key("nodes", None::<&str>, nn);
-                    storage
-                        .get::<serde_json::Value>(&node_key)
-                        .await
-                        .ok()
-                        .and_then(|v| {
-                            v.pointer("/metadata/uid")
-                                .and_then(|u| u.as_str())
-                                .map(|s| s.to_string())
-                        })
-                } else {
-                    None
-                };
-                let now = chrono::Utc::now();
-                let claims = rusternetes_common::auth::ServiceAccountClaims {
-                    sub: format!("system:serviceaccount:{}:{}", namespace, sa_name),
-                    namespace: namespace.to_string(),
-                    uid: sa_uid.clone(),
-                    iat: now.timestamp(),
-                    exp: (now + chrono::Duration::hours(1)).timestamp(),
-                    iss: "https://kubernetes.default.svc.cluster.local".to_string(),
-                    aud: vec!["rusternetes".to_string()],
-                    kubernetes: Some(rusternetes_common::auth::KubernetesClaims {
-                        namespace: namespace.to_string(),
-                        svcacct: rusternetes_common::auth::KubeRef {
-                            name: sa_name.to_string(),
-                            uid: sa_uid,
-                        },
-                        pod: Some(rusternetes_common::auth::KubeRef {
-                            name: pod_name.to_string(),
-                            uid: pod.metadata.uid.clone(),
-                        }),
-                        node: node_name
-                            .as_ref()
-                            .map(|nn| rusternetes_common::auth::KubeRef {
-                                name: nn.clone(),
-                                uid: node_uid.clone().unwrap_or_default(),
-                            }),
-                    }),
-                    pod_name: Some(pod_name.to_string()),
-                    pod_uid: Some(pod.metadata.uid.clone()),
-                    node_name,
-                    node_uid,
-                };
-                self.token_manager.generate_token(claims).ok()
+                self.mint_service_account_token(
+                    pod,
+                    namespace,
+                    sa_name,
+                    vec!["rusternetes".to_string()],
+                    3600,
+                )
+                .await
+                .ok()
             } else {
                 None
             };
@@ -3243,29 +3518,18 @@ impl ContainerRuntime {
                     .unwrap_or(false);
 
                 if !has_ca_cert {
-                    // Inject ca.crt from the cluster CA certificate
-                    // Try multiple locations: environment variable, volumes/_certs, then fallback to .rusternetes/certs
-                    let ca_cert_source = std::env::var("CA_CERT_PATH").unwrap_or_else(|_| {
-                        // First try volumes/_certs (accessible from kubelet container)
-                        let volumes_cert_path = format!("{}/_certs/ca.crt", self.volumes_base_path);
-                        if std::path::Path::new(&volumes_cert_path).exists() {
-                            volumes_cert_path
-                        } else {
-                            // Fallback to .rusternetes/certs (for host-based kubelet)
-                            format!(
-                                "{}/.rusternetes/certs/ca.crt",
-                                std::env::var("HOME").unwrap_or_else(|_| "/root".to_string())
-                            )
-                        }
-                    });
-
                     let ca_path = format!("{}/ca.crt", volume_dir);
-                    if let Ok(ca_content) = std::fs::read(&ca_cert_source) {
+                    if let Some(ca_content) = self.read_cluster_ca_cert(namespace).await {
                         std::fs::write(&ca_path, ca_content)
                             .context("Failed to write CA certificate")?;
-                        info!("Injected CA certificate into service account secret volume at {} (from {})", ca_path, ca_cert_source);
+                        info!(
+                            "Injected CA certificate into service account secret volume at {}",
+                            ca_path
+                        );
                     } else {
-                        warn!("CA certificate not found at {}, pods may not be able to verify API server", ca_cert_source);
+                        warn!(
+                            "CA certificate not found, pods may not be able to verify API server"
+                        );
                     }
                 }
             }
@@ -3759,70 +4023,21 @@ impl ContainerRuntime {
                             .as_ref()
                             .and_then(|s| s.service_account_name.as_deref())
                             .unwrap_or("default");
-                        let sa_uid = if let Some(storage) = storage {
-                            let sa_key = build_key("serviceaccounts", Some(namespace), sa_name);
-                            match storage
-                                .get::<rusternetes_common::resources::ServiceAccount>(&sa_key)
-                                .await
-                            {
-                                Ok(sa) => sa.metadata.uid.clone(),
-                                Err(_) => String::new(),
-                            }
-                        } else {
-                            String::new()
-                        };
                         let expiration_seconds = sa_token.expiration_seconds.unwrap_or(3600);
-                        let now = chrono::Utc::now();
-                        let exp = now.timestamp() + expiration_seconds;
                         let mut audiences = vec!["rusternetes".to_string()];
                         if let Some(ref aud) = sa_token.audience {
                             audiences = vec![aud.clone()];
                         }
-                        let node_name = pod.spec.as_ref().and_then(|s| s.node_name.clone());
-                        let node_uid = if let (Some(ref nn), Some(st)) = (&node_name, storage) {
-                            let node_key = build_key("nodes", None::<&str>, nn);
-                            st.get::<serde_json::Value>(&node_key)
-                                .await
-                                .ok()
-                                .and_then(|v| {
-                                    v.pointer("/metadata/uid")
-                                        .and_then(|u| u.as_str())
-                                        .map(|s| s.to_string())
-                                })
-                        } else {
-                            None
-                        };
-                        let claims = rusternetes_common::auth::ServiceAccountClaims {
-                            sub: format!("system:serviceaccount:{}:{}", namespace, sa_name),
-                            namespace: namespace.to_string(),
-                            uid: sa_uid.clone(),
-                            iat: now.timestamp(),
-                            exp,
-                            iss: "https://kubernetes.default.svc.cluster.local".to_string(),
-                            aud: audiences,
-                            kubernetes: Some(rusternetes_common::auth::KubernetesClaims {
-                                namespace: namespace.to_string(),
-                                svcacct: rusternetes_common::auth::KubeRef {
-                                    name: sa_name.to_string(),
-                                    uid: sa_uid,
-                                },
-                                pod: Some(rusternetes_common::auth::KubeRef {
-                                    name: pod_name.clone(),
-                                    uid: pod.metadata.uid.clone(),
-                                }),
-                                node: node_name.as_ref().map(|nn| {
-                                    rusternetes_common::auth::KubeRef {
-                                        name: nn.clone(),
-                                        uid: node_uid.clone().unwrap_or_default(),
-                                    }
-                                }),
-                            }),
-                            pod_name: Some(pod_name.clone()),
-                            pod_uid: Some(pod.metadata.uid.clone()),
-                            node_name,
-                            node_uid,
-                        };
-                        let token = match self.token_manager.generate_token(claims) {
+                        let token = match self
+                            .mint_service_account_token(
+                                pod,
+                                namespace,
+                                sa_name,
+                                audiences,
+                                expiration_seconds,
+                            )
+                            .await
+                        {
                             Ok(t) => t,
                             Err(e) => {
                                 warn!(
@@ -4151,68 +4366,16 @@ impl ContainerRuntime {
         // Generate a bound projected token with pod reference.
         // This creates a JWT with pod_name, pod_uid, and node_name claims so that
         // TokenReview returns these in the extra info, matching real K8s behavior.
-        let sa_key = build_key("serviceaccounts", Some(namespace), sa_name);
-        let sa_uid = storage
-            .get::<serde_json::Value>(&sa_key)
+        let token = match self
+            .mint_service_account_token(
+                pod,
+                namespace,
+                sa_name,
+                vec!["rusternetes".to_string()],
+                3600,
+            )
             .await
-            .ok()
-            .and_then(|v| {
-                v.get("metadata")
-                    .and_then(|m| m.get("uid"))
-                    .and_then(|u| u.as_str())
-                    .map(|s| s.to_string())
-            })
-            .unwrap_or_default();
-
-        let node_name = pod.spec.as_ref().and_then(|s| s.node_name.clone());
-        let node_uid = if let Some(ref nn) = node_name {
-            let node_key = build_key("nodes", None::<&str>, nn);
-            storage
-                .get::<serde_json::Value>(&node_key)
-                .await
-                .ok()
-                .and_then(|v| {
-                    v.pointer("/metadata/uid")
-                        .and_then(|u| u.as_str())
-                        .map(|s| s.to_string())
-                })
-        } else {
-            None
-        };
-
-        let now = chrono::Utc::now();
-        let claims = rusternetes_common::auth::ServiceAccountClaims {
-            sub: format!("system:serviceaccount:{}:{}", namespace, sa_name),
-            namespace: namespace.to_string(),
-            uid: sa_uid.clone(),
-            iat: now.timestamp(),
-            exp: (now + chrono::Duration::hours(1)).timestamp(),
-            iss: "https://kubernetes.default.svc.cluster.local".to_string(),
-            aud: vec!["rusternetes".to_string()],
-            kubernetes: Some(rusternetes_common::auth::KubernetesClaims {
-                namespace: namespace.to_string(),
-                svcacct: rusternetes_common::auth::KubeRef {
-                    name: sa_name.to_string(),
-                    uid: sa_uid,
-                },
-                pod: Some(rusternetes_common::auth::KubeRef {
-                    name: pod_name.clone(),
-                    uid: pod.metadata.uid.clone(),
-                }),
-                node: node_name
-                    .as_ref()
-                    .map(|nn| rusternetes_common::auth::KubeRef {
-                        name: nn.clone(),
-                        uid: node_uid.clone().unwrap_or_default(),
-                    }),
-            }),
-            pod_name: Some(pod_name.clone()),
-            pod_uid: Some(pod.metadata.uid.clone()),
-            node_name,
-            node_uid,
-        };
-
-        let token = match self.token_manager.generate_token(claims) {
+        {
             Ok(t) => t,
             Err(e) => {
                 warn!(
@@ -4257,22 +4420,12 @@ impl ContainerRuntime {
         }
 
         // Write ca.crt (cluster CA certificate) so pods can verify API server
-        let ca_cert_source = std::env::var("CA_CERT_PATH").unwrap_or_else(|_| {
-            format!(
-                "{}/.rusternetes/certs/ca.crt",
-                std::env::var("HOME").unwrap_or_else(|_| "/root".to_string())
-            )
-        });
-
         let ca_path = format!("{}/ca.crt", volume_dir);
-        if let Ok(ca_content) = std::fs::read(&ca_cert_source) {
+        if let Some(ca_content) = self.read_cluster_ca_cert(namespace).await {
             std::fs::write(&ca_path, ca_content).context("Failed to write CA certificate")?;
             info!("Wrote CA certificate to {}", ca_path);
         } else {
-            warn!(
-                "CA certificate not found at {}, pods may not be able to verify API server",
-                ca_cert_source
-            );
+            warn!("CA certificate not found, pods may not be able to verify API server");
         }
 
         info!("Created ServiceAccount token volume at {}", volume_dir);
@@ -13269,6 +13422,199 @@ mod backend_tests {
                 .map(String::as_str),
             Some("kept")
         );
+    }
+
+    #[tokio::test]
+    async fn token_requester_mints_tokens_via_api_server_and_falls_back_to_kube_root_ca() {
+        use axum::{extract::Path, routing::post, Json, Router};
+        use rusternetes_common::{
+            auth::{KubeRef, KubernetesClaims, ServiceAccountClaims, TokenManager},
+            resources::{ConfigMap, Pod, Secret, ServiceAccount, TokenRequest, TokenRequestStatus},
+        };
+        use rusternetes_storage::{build_key, MemoryStorage, Storage, StorageBackend};
+
+        let api_key = rcgen::KeyPair::generate().unwrap().serialize_pem();
+        let api_tm = Arc::new(TokenManager::new_es256(api_key.as_bytes()).unwrap());
+        let api_tm_handler = api_tm.clone();
+
+        let app = Router::new().route(
+            "/api/v1/namespaces/:namespace/serviceaccounts/:name/token",
+            post(
+                move |Path((ns, sa)): Path<(String, String)>, Json(mut req): Json<TokenRequest>| {
+                    let tm = api_tm_handler.clone();
+                    async move {
+                        let now = chrono::Utc::now().timestamp();
+                        let exp = now + req.spec.expiration_seconds.unwrap_or(3600);
+                        let aud = if req.spec.audiences.is_empty() {
+                            vec!["rusternetes".to_string()]
+                        } else {
+                            req.spec.audiences.clone()
+                        };
+                        let bound = req.spec.bound_object_ref.clone();
+                        let pod_name = bound.as_ref().and_then(|b| b.name.clone());
+                        let pod_uid = bound.as_ref().and_then(|b| b.uid.clone());
+
+                        let claims = ServiceAccountClaims {
+                            sub: format!("system:serviceaccount:{ns}:{sa}"),
+                            namespace: ns.clone(),
+                            uid: "sa-uid-123".to_string(),
+                            iat: now,
+                            exp,
+                            iss: rusternetes_common::auth::SERVICE_ACCOUNT_ISSUER.to_string(),
+                            aud,
+                            kubernetes: Some(KubernetesClaims {
+                                namespace: ns,
+                                svcacct: KubeRef {
+                                    name: sa,
+                                    uid: "sa-uid-123".to_string(),
+                                },
+                                pod: pod_name.as_ref().map(|n| KubeRef {
+                                    name: n.clone(),
+                                    uid: pod_uid.clone().unwrap_or_default(),
+                                }),
+                                node: None,
+                            }),
+                            pod_name,
+                            pod_uid,
+                            node_name: None,
+                            node_uid: None,
+                        };
+                        let token = tm.generate_token(claims).unwrap();
+                        req.status = Some(TokenRequestStatus {
+                            token,
+                            expiration_timestamp: "2030-01-01T00:00:00Z".to_string(),
+                        });
+                        Json(req)
+                    }
+                },
+            ),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let backend = Arc::new(FakeBackend::new("cri-o://mock"));
+        let volumes = tempfile::tempdir().unwrap();
+        let storage = Arc::new(StorageBackend::Memory(Arc::new(MemoryStorage::new())));
+
+        let mut sa = ServiceAccount::new("default", "demo");
+        sa.metadata.uid = "sa-uid-123".to_string();
+        storage
+            .create(&build_key("serviceaccounts", Some("demo"), "default"), &sa)
+            .await
+            .unwrap();
+
+        let expected_ca =
+            "-----BEGIN CERTIFICATE-----\nCLUSTER_ROOT_CA\n-----END CERTIFICATE-----\n";
+        let cm: ConfigMap = serde_json::from_value(serde_json::json!({
+            "apiVersion": "v1",
+            "kind": "ConfigMap",
+            "metadata": {"name": "kube-root-ca.crt", "namespace": "demo"},
+            "data": {"ca.crt": expected_ca}
+        }))
+        .unwrap();
+        storage
+            .create(
+                &build_key("configmaps", Some("demo"), "kube-root-ca.crt"),
+                &cm,
+            )
+            .await
+            .unwrap();
+
+        let secret: Secret = serde_json::from_value(serde_json::json!({
+            "apiVersion": "v1",
+            "kind": "Secret",
+            "metadata": {"name": "default-token", "namespace": "demo"},
+            "data": {"token": "c3RhdGlj"}
+        }))
+        .unwrap();
+        storage
+            .create(
+                &build_key("secrets", Some("demo"), "default-token"),
+                &secret,
+            )
+            .await
+            .unwrap();
+
+        let requester =
+            super::TokenRequester::new(format!("http://{addr}"), None, None, None).unwrap();
+        let runtime = ContainerRuntime::with_backend_and_token_requester(
+            backend,
+            volumes.path().to_string_lossy().into_owned(),
+            "10.96.0.10".to_string(),
+            "cluster.local".to_string(),
+            "rusternetes".to_string(),
+            "10.96.0.1".to_string(),
+            false,
+            Some(requester),
+        )
+        .await
+        .unwrap()
+        .with_storage(storage);
+
+        assert!(runtime.token_manager.is_none());
+
+        let pod: Pod = serde_json::from_value(serde_json::json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": {"name": "worker-pod", "namespace": "demo", "uid": "pod-uid-999"},
+            "spec": {
+                "serviceAccountName": "default",
+                "containers": [{"name": "app", "image": "example"}],
+                "volumes": [
+                    {
+                        "name": "projected-sa",
+                        "projected": {
+                            "sources": [{
+                                "serviceAccountToken": {
+                                    "path": "token",
+                                    "expirationSeconds": 720,
+                                    "audience": "custom-aud"
+                                }
+                            }]
+                        }
+                    },
+                    {
+                        "name": "kube-api-access-secret",
+                        "secret": {"secretName": "default-token"}
+                    }
+                ]
+            }
+        }))
+        .unwrap();
+
+        let paths = runtime.create_pod_volumes(&pod).await.unwrap();
+        let projected_token =
+            std::fs::read_to_string(std::path::Path::new(&paths["projected-sa"]).join("token"))
+                .unwrap();
+        let claims = api_tm
+            .validate_token_with_audiences(&projected_token, &["custom-aud".to_string()])
+            .unwrap();
+        assert_eq!(claims.sub, "system:serviceaccount:demo:default");
+        assert_eq!(claims.pod_name.as_deref(), Some("worker-pod"));
+        assert_eq!(claims.pod_uid.as_deref(), Some("pod-uid-999"));
+        assert_eq!(claims.exp - claims.iat, 720);
+
+        let secret_vol = std::path::Path::new(&paths["kube-api-access-secret"]);
+        let secret_token = std::fs::read_to_string(secret_vol.join("token")).unwrap();
+        let secret_claims = api_tm.validate_token(&secret_token).unwrap();
+        assert_eq!(secret_claims.pod_name.as_deref(), Some("worker-pod"));
+
+        // Verify ca.crt fallback from kube-root-ca.crt when CA_CERT_PATH points to a non-existent file
+        std::env::set_var("CA_CERT_PATH", volumes.path().join("missing-ca.crt"));
+        let default_sa_dir = runtime
+            .create_serviceaccount_token_volume(&pod)
+            .await
+            .unwrap();
+        std::env::remove_var("CA_CERT_PATH");
+        let ca_written =
+            std::fs::read_to_string(std::path::Path::new(&default_sa_dir).join("ca.crt")).unwrap();
+        assert_eq!(ca_written, expected_ca);
+
+        server.abort();
     }
 }
 

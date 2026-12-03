@@ -57,7 +57,14 @@ struct Args {
     /// Run only the kubelet, kube-proxy, and mTLS worker CRI listener.
     #[arg(
         long,
-        requires_all = ["tls_cert_file", "tls_key_file", "client_ca_file"],
+        requires_all = [
+            "tls_cert_file",
+            "tls_key_file",
+            "client_ca_file",
+            "api_server_url",
+            "kubelet_client_cert_file",
+            "kubelet_client_key_file"
+        ],
         conflicts_with = "components"
     )]
     worker_only: bool,
@@ -66,15 +73,18 @@ struct Args {
     #[arg(long, default_value_t = 10255)]
     cri_proxy_port: u16,
 
-    /// Client certificate for API server requests to remote worker CRI endpoints.
-    #[arg(
-        long,
-        requires_all = ["kubelet_client_key_file", "client_ca_file"],
-        conflicts_with = "worker_only"
-    )]
+    /// API server base URL for kubelet TokenRequest calls (required in --worker-only mode;
+    /// defaults to the local API server in all-in-one mode).
+    #[arg(long)]
+    api_server_url: Option<String>,
+
+    /// Client certificate for API server requests to remote worker CRI endpoints and
+    /// worker kubelet TokenRequest authentication.
+    #[arg(long, requires_all = ["kubelet_client_key_file", "client_ca_file"])]
     kubelet_client_cert_file: Option<String>,
 
-    /// Client private key for API server requests to remote worker CRI endpoints.
+    /// Client private key for API server requests to remote worker CRI endpoints and
+    /// worker kubelet TokenRequest authentication.
     #[arg(long, requires = "kubelet_client_cert_file")]
     kubelet_client_key_file: Option<String>,
 
@@ -348,21 +358,24 @@ async fn run() -> Result<()> {
     };
 
     // --- API Server ---
-    let worker_client = args
-        .kubelet_client_cert_file
-        .as_deref()
-        .map(|cert| {
-            cri_api::worker_client(
-                args.client_ca_file
-                    .as_deref()
-                    .expect("required with client cert"),
-                cert,
-                args.kubelet_client_key_file
-                    .as_deref()
-                    .expect("required with client cert"),
-            )
-        })
-        .transpose()?;
+    let worker_client = if on("api-server") && args.runtime.container_runtime == RuntimeKind::Crio {
+        args.kubelet_client_cert_file
+            .as_deref()
+            .map(|cert| {
+                cri_api::worker_client(
+                    args.client_ca_file
+                        .as_deref()
+                        .expect("required with client cert"),
+                    cert,
+                    args.kubelet_client_key_file
+                        .as_deref()
+                        .expect("required with client cert"),
+                )
+            })
+            .transpose()?
+    } else {
+        None
+    };
 
     let local_pod_runtime = if on("api-server") && (local_cri.is_some() || worker_client.is_some())
     {
@@ -474,6 +487,21 @@ async fn run() -> Result<()> {
 
     // --- Kubelet ---
     let kubelet_storage = storage.clone();
+    let api_server_url = args
+        .api_server_url
+        .clone()
+        .or_else(|| on("api-server").then(|| local_api_server_url(&args.bind_address, args.tls)));
+    let (client_cert_file, client_key_file) = match (
+        &args.kubelet_client_cert_file,
+        &args.kubelet_client_key_file,
+    ) {
+        (Some(c), Some(k)) => (Some(c.clone()), Some(k.clone())),
+        _ => args
+            .client_ca_file
+            .as_deref()
+            .map(discover_sibling_client_identity)
+            .unwrap_or((None, None)),
+    };
     let kubelet_config = rusternetes_kubelet::KubeletConfig {
         runtime: args.runtime,
         node_name: args.node_name.clone(),
@@ -488,6 +516,10 @@ async fn run() -> Result<()> {
             std::env::var("KUBERNETES_SERVICE_HOST_OVERRIDE").ok(),
         ),
         pod_prefer_cluster_dns: args.pod_prefer_cluster_dns,
+        api_server_url,
+        ca_cert_file: args.client_ca_file,
+        client_cert_file,
+        client_key_file,
     };
     let kubelet_handle = if on("kubelet") {
         Some(tokio::spawn(async move {
@@ -588,12 +620,19 @@ fn resolve_and_validate_worker_cri(args: &mut Args) -> Result<bool> {
 
     if args.kubelet_client_cert_file.is_some() {
         ensure!(
-            on("api-server"),
-            "--kubelet-client-cert-file requires the api-server component"
+            on("api-server") || on("kubelet"),
+            "--kubelet-client-cert-file requires the api-server or kubelet component"
         );
     }
 
-    if serve_worker_cri || args.kubelet_client_cert_file.is_some() {
+    let remote_worker_cri_client =
+        on("api-server") && !on("kubelet") && args.kubelet_client_cert_file.is_some();
+    if serve_worker_cri
+        || remote_worker_cri_client
+        || (on("api-server")
+            && args.kubelet_client_cert_file.is_some()
+            && args.runtime.container_runtime == RuntimeKind::Crio)
+    {
         ensure!(
             args.runtime.container_runtime == RuntimeKind::Crio,
             "Worker CRI requires --container-runtime crio"
@@ -605,6 +644,50 @@ fn resolve_and_validate_worker_cri(args: &mut Args) -> Result<bool> {
     }
 
     Ok(serve_worker_cri)
+}
+
+fn discover_sibling_client_identity(ca_path: &str) -> (Option<String>, Option<String>) {
+    let Some(dir) = std::path::Path::new(ca_path).parent() else {
+        return (None, None);
+    };
+    for (c, k) in [
+        ("client.crt", "client.key"),
+        ("kubelet-client.crt", "kubelet-client.key"),
+    ] {
+        let cert = dir.join(c);
+        let key = dir.join(k);
+        if cert.is_file() && key.is_file() {
+            return (
+                Some(cert.to_string_lossy().into_owned()),
+                Some(key.to_string_lossy().into_owned()),
+            );
+        }
+    }
+    (None, None)
+}
+
+fn local_api_server_url(bind_address: &str, tls: bool) -> String {
+    let scheme = if tls { "https" } else { "http" };
+    let host_port = match bind_address.parse::<std::net::SocketAddr>() {
+        Ok(std::net::SocketAddr::V4(v4)) => {
+            let ip = if v4.ip().is_unspecified() {
+                "127.0.0.1".to_string()
+            } else {
+                v4.ip().to_string()
+            };
+            format!("{ip}:{}", v4.port())
+        }
+        Ok(std::net::SocketAddr::V6(v6)) => {
+            let ip = if v6.ip().is_unspecified() {
+                "::1".to_string()
+            } else {
+                v6.ip().to_string()
+            };
+            format!("[{ip}]:{}", v6.port())
+        }
+        Err(_) => bind_address.to_string(),
+    };
+    format!("{scheme}://{host_port}")
 }
 
 fn should_run_manifest_applier(components: &[String], disable_manifests: bool) -> bool {
@@ -650,6 +733,12 @@ mod tests {
             "server.key",
             "--client-ca-file",
             "ca.crt",
+            "--api-server-url",
+            "https://192.168.122.10:6443",
+            "--kubelet-client-cert-file",
+            "kubelet-client.crt",
+            "--kubelet-client-key-file",
+            "kubelet-client.key",
         ])
         .unwrap();
         assert!(resolve_and_validate_worker_cri(&mut missing_crio).is_err());
@@ -665,6 +754,12 @@ mod tests {
             "server.key",
             "--client-ca-file",
             "ca.crt",
+            "--api-server-url",
+            "https://192.168.122.10:6443",
+            "--kubelet-client-cert-file",
+            "kubelet-client.crt",
+            "--kubelet-client-key-file",
+            "kubelet-client.key",
         ])
         .unwrap();
         let serve_worker_cri = resolve_and_validate_worker_cri(&mut args).unwrap();
@@ -672,6 +767,10 @@ mod tests {
         assert!(args.worker_only);
         assert!(serve_worker_cri);
         assert_eq!(args.cri_proxy_port, 10255);
+        assert_eq!(
+            args.api_server_url.as_deref(),
+            Some("https://192.168.122.10:6443")
+        );
         assert_eq!(args.components, vec!["kubelet", "kube-proxy"]);
         assert!(!should_run_manifest_applier(
             &args.components,
@@ -791,5 +890,342 @@ mod tests {
             resolve_kubernetes_service_host(Some("api.internal".into()), Some("10.0.0.5".into())),
             "api.internal"
         );
+    }
+
+    #[tokio::test]
+    async fn container_runtime_token_requester_passes_api_server_token_review() {
+        use axum_server::tls_rustls::RustlsConfig;
+        use rusternetes_api_server::{
+            middleware::ClientIdentityAcceptor, router::build_router, state::ApiServerState,
+        };
+        use rusternetes_common::{
+            auth::TokenManager,
+            authz::RBACAuthorizer,
+            observability::MetricsRegistry,
+            resources::{Node, Pod, ServiceAccount},
+            tls::TlsConfig,
+        };
+        use rusternetes_kubelet::{
+            backend::{
+                BackendStream, ContainerBackend, ContainerConfig, ContainerInspect,
+                ContainerSummary, CreateExecOptions, ImageInspect, ListContainersOptions,
+                LogOutput, LogsOptions, PullProgress, RemoveContainerOptions, StartExecResults,
+                StatsOptions, StopContainerOptions, UpdateContainerOptions,
+            },
+            runtime::{ContainerRuntime, TokenRequester},
+        };
+        use rusternetes_storage::{Storage, StorageBackend};
+        use serde_json::{json, Value};
+        use std::{sync::Arc, time::Duration};
+
+        struct DummyBackend;
+
+        #[async_trait::async_trait]
+        impl ContainerBackend for DummyBackend {
+            fn manages_pod_network(&self) -> bool {
+                true
+            }
+            async fn version_identity(&self) -> anyhow::Result<String> {
+                Ok("cri-o://dummy".to_string())
+            }
+            async fn inspect_image(&self, _image: &str) -> anyhow::Result<ImageInspect> {
+                Ok(ImageInspect::default())
+            }
+            fn pull_image<'a>(&'a self, _image: &'a str) -> BackendStream<'a, PullProgress> {
+                Box::pin(futures::stream::empty())
+            }
+            async fn create_container(
+                &self,
+                _name: &str,
+                _config: ContainerConfig,
+            ) -> anyhow::Result<String> {
+                Ok("id".to_string())
+            }
+            async fn start_container(&self, _name: &str) -> anyhow::Result<()> {
+                Ok(())
+            }
+            async fn stop_container(
+                &self,
+                _name: &str,
+                _options: StopContainerOptions,
+            ) -> anyhow::Result<()> {
+                Ok(())
+            }
+            async fn remove_container(
+                &self,
+                _name: &str,
+                _options: RemoveContainerOptions,
+            ) -> anyhow::Result<()> {
+                Ok(())
+            }
+            async fn list_containers(
+                &self,
+                _options: ListContainersOptions,
+            ) -> anyhow::Result<Vec<ContainerSummary>> {
+                Ok(vec![])
+            }
+            async fn inspect_container(&self, _name: &str) -> anyhow::Result<ContainerInspect> {
+                anyhow::bail!("not found")
+            }
+            async fn update_container(
+                &self,
+                _name: &str,
+                _options: UpdateContainerOptions,
+            ) -> anyhow::Result<()> {
+                Ok(())
+            }
+            fn logs<'a>(
+                &'a self,
+                _name: &'a str,
+                _options: LogsOptions,
+            ) -> BackendStream<'a, LogOutput> {
+                Box::pin(futures::stream::empty())
+            }
+            fn stats<'a>(
+                &'a self,
+                _name: &'a str,
+                _options: StatsOptions,
+            ) -> BackendStream<'a, rusternetes_kubelet::backend::ContainerStats> {
+                Box::pin(futures::stream::empty())
+            }
+            async fn create_exec(
+                &self,
+                _container: &str,
+                _config: CreateExecOptions,
+            ) -> anyhow::Result<String> {
+                Ok("exec".to_string())
+            }
+            async fn start_exec(&self, _exec_id: &str) -> anyhow::Result<StartExecResults> {
+                anyhow::bail!("unused")
+            }
+            async fn inspect_exec(
+                &self,
+                _exec_id: &str,
+            ) -> anyhow::Result<rusternetes_kubelet::backend::ExecInspect> {
+                anyhow::bail!("unused")
+            }
+            fn download_from_container<'a>(
+                &'a self,
+                _name: &'a str,
+                _path: &'a str,
+            ) -> BackendStream<'a, Vec<u8>> {
+                Box::pin(futures::stream::empty())
+            }
+            async fn list_volumes(&self) -> anyhow::Result<Vec<String>> {
+                Ok(vec![])
+            }
+            async fn remove_volume(&self, _name: &str) -> anyhow::Result<()> {
+                Ok(())
+            }
+        }
+
+        let storage = Arc::new(StorageBackend::new_memory());
+        let mut account = ServiceAccount::new("default", "default");
+        account.metadata.uid = "sa-uid-e2e".into();
+        storage
+            .create("/registry/serviceaccounts/default/default", &account)
+            .await
+            .unwrap();
+
+        let node: Node = serde_json::from_value(json!({
+            "apiVersion": "v1",
+            "kind": "Node",
+            "metadata": {"name": "node-2", "uid": "node-2-uid-e2e"}
+        }))
+        .unwrap();
+        storage
+            .create("/registry/nodes/node-2", &node)
+            .await
+            .unwrap();
+
+        let pod: Pod = serde_json::from_value(json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": {"name": "worker-e2e-pod", "namespace": "default", "uid": "pod-uid-e2e"},
+            "spec": {
+                "nodeName": "node-2",
+                "serviceAccountName": "default",
+                "containers": [{"name": "app", "image": "example"}],
+                "volumes": [{
+                    "name": "kube-api-access-e2e",
+                    "projected": {
+                        "sources": [{
+                            "serviceAccountToken": {
+                                "path": "token",
+                                "expirationSeconds": 3600
+                            }
+                        }]
+                    }
+                }]
+            }
+        }))
+        .unwrap();
+        storage
+            .create("/registry/pods/default/worker-e2e-pod", &pod)
+            .await
+            .unwrap();
+
+        // API server uses its own unique ES256 keypair
+        let api_key = rcgen::KeyPair::generate().unwrap().serialize_pem();
+        let api_tm = Arc::new(TokenManager::new_es256(api_key.as_bytes()).unwrap());
+        let state = Arc::new(
+            ApiServerState::new(
+                storage.clone(),
+                api_tm,
+                Arc::new(RBACAuthorizer::new(storage.clone())),
+                Arc::new(MetricsRegistry::new()),
+                false,
+            )
+            .with_tls_credentials_required(true),
+        );
+        let router = build_router(state, None);
+
+        // Generate mTLS CA, server cert, and worker client cert (CN=system:node:node-2, O=system:nodes)
+        let ca_key = rcgen::KeyPair::generate().unwrap();
+        let mut ca_params = rcgen::CertificateParams::default();
+        ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+
+        let server_key = rcgen::KeyPair::generate().unwrap();
+        let server_cert = rcgen::CertificateParams::new(vec!["127.0.0.1".into()])
+            .unwrap()
+            .signed_by(&server_key, &ca_cert, &ca_key)
+            .unwrap();
+
+        let worker_key = rcgen::KeyPair::generate().unwrap();
+        let mut worker_params = rcgen::CertificateParams::default();
+        let mut dn = rcgen::DistinguishedName::new();
+        dn.push(rcgen::DnType::CommonName, "system:node:node-2");
+        dn.push(rcgen::DnType::OrganizationName, "system:nodes");
+        worker_params.distinguished_name = dn;
+        let worker_cert = worker_params
+            .signed_by(&worker_key, &ca_cert, &ca_key)
+            .unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let ca_path = dir.path().join("ca.crt");
+        let server_cert_path = dir.path().join("server.crt");
+        let server_key_path = dir.path().join("server.key");
+        let worker_cert_path = dir.path().join("worker-client.crt");
+        let worker_key_path = dir.path().join("worker-client.key");
+
+        std::fs::write(&ca_path, ca_cert.pem()).unwrap();
+        std::fs::write(&server_cert_path, server_cert.pem()).unwrap();
+        std::fs::write(&server_key_path, server_key.serialize_pem()).unwrap();
+        std::fs::write(&worker_cert_path, worker_cert.pem()).unwrap();
+        std::fs::write(&worker_key_path, worker_key.serialize_pem()).unwrap();
+
+        let tls = TlsConfig::from_pem_files(
+            server_cert_path.to_str().unwrap(),
+            server_key_path.to_str().unwrap(),
+        )
+        .unwrap();
+        let server_config = tls
+            .into_mtls_server_config(ca_path.to_str().unwrap())
+            .unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(
+            axum_server::from_tcp(listener)
+                .acceptor(ClientIdentityAcceptor::new(RustlsConfig::from_config(
+                    server_config,
+                )))
+                .serve(router.into_make_service()),
+        );
+
+        let base_url = format!("https://{addr}");
+
+        // Configure ContainerRuntime with TokenRequester pointing at API server (no local signing key)
+        let requester = TokenRequester::new(
+            base_url.clone(),
+            Some(ca_path.to_str().unwrap()),
+            Some(worker_cert_path.to_str().unwrap()),
+            Some(worker_key_path.to_str().unwrap()),
+        )
+        .unwrap();
+
+        let volumes_dir = tempfile::tempdir().unwrap();
+        let runtime = ContainerRuntime::with_backend_and_token_requester(
+            Arc::new(DummyBackend),
+            volumes_dir.path().to_string_lossy().into_owned(),
+            "10.96.0.10".to_string(),
+            "cluster.local".to_string(),
+            "rusternetes".to_string(),
+            "10.96.0.1".to_string(),
+            false,
+            Some(requester),
+        )
+        .await
+        .unwrap()
+        .with_storage(storage);
+
+        let paths = runtime.create_pod_volumes(&pod).await.unwrap();
+        let mounted_token = std::fs::read_to_string(
+            std::path::Path::new(&paths["kube-api-access-e2e"]).join("token"),
+        )
+        .unwrap();
+
+        // Verify via POST /apis/authentication.k8s.io/v1/tokenreviews using system:masters reviewer
+        let admin_key = rcgen::KeyPair::generate().unwrap();
+        let mut admin_params = rcgen::CertificateParams::default();
+        let mut admin_dn = rcgen::DistinguishedName::new();
+        admin_dn.push(rcgen::DnType::CommonName, "kube-admin");
+        admin_dn.push(rcgen::DnType::OrganizationName, "system:masters");
+        admin_params.distinguished_name = admin_dn;
+        let admin_cert = admin_params
+            .signed_by(&admin_key, &ca_cert, &ca_key)
+            .unwrap();
+        let identity_pem = format!("{}\n{}", admin_cert.pem(), admin_key.serialize_pem());
+        let client = reqwest::Client::builder()
+            .use_rustls_tls()
+            .no_proxy()
+            .timeout(Duration::from_secs(5))
+            .add_root_certificate(reqwest::Certificate::from_pem(ca_cert.pem().as_bytes()).unwrap())
+            .identity(reqwest::Identity::from_pem(identity_pem.as_bytes()).unwrap())
+            .build()
+            .unwrap();
+
+        let review: Value = client
+            .post(format!(
+                "{base_url}/apis/authentication.k8s.io/v1/tokenreviews"
+            ))
+            .json(&json!({
+                "apiVersion": "authentication.k8s.io/v1",
+                "kind": "TokenReview",
+                "spec": {"token": mounted_token}
+            }))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+
+        assert_eq!(review["status"]["authenticated"], true);
+        assert_eq!(
+            review["status"]["user"]["username"],
+            "system:serviceaccount:default:default"
+        );
+        assert_eq!(review["status"]["user"]["uid"], "sa-uid-e2e");
+        assert_eq!(
+            review["status"]["user"]["extra"]["authentication.kubernetes.io/pod-name"],
+            json!(["worker-e2e-pod"])
+        );
+        assert_eq!(
+            review["status"]["user"]["extra"]["authentication.kubernetes.io/pod-uid"],
+            json!(["pod-uid-e2e"])
+        );
+        assert_eq!(
+            review["status"]["user"]["extra"]["authentication.kubernetes.io/node-name"],
+            json!(["node-2"])
+        );
+        assert_eq!(
+            review["status"]["user"]["extra"]["authentication.kubernetes.io/node-uid"],
+            json!(["node-2-uid-e2e"])
+        );
+
+        server.abort();
     }
 }
