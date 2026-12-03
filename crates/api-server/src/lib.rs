@@ -220,6 +220,7 @@ pub async fn run(storage: Arc<StorageBackend>, config: ApiServerConfig) -> anyho
             metrics,
             config.skip_auth,
         )
+        .with_tls_credentials_required(config.tls && config.client_ca_file.is_some())
         .with_ca_cert(ca_cert_pem)
         .with_prometheus_client(prom_client),
     );
@@ -261,7 +262,8 @@ pub async fn run(storage: Arc<StorageBackend>, config: ApiServerConfig) -> anyho
         };
         let rustls_config = RustlsConfig::from_config(server_config);
         info!("HTTPS server listening on {}", config.bind_address);
-        let mut server = axum_server::bind_rustls(config.bind_address.parse()?, rustls_config);
+        let mut server = axum_server::bind(config.bind_address.parse()?)
+            .acceptor(middleware::ClientIdentityAcceptor::new(rustls_config));
         server
             .http_builder()
             .http2()

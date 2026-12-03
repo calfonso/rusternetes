@@ -315,6 +315,7 @@ async fn main() -> Result<()> {
     // Create shared state with CA certificate and Prometheus client
     let state = Arc::new(
         ApiServerState::new(storage, token_manager, authorizer, metrics, args.skip_auth)
+            .with_tls_credentials_required(args.tls && args.client_ca_file.is_some())
             .with_ca_cert(ca_cert_pem)
             .with_prometheus_client(prometheus_client),
     );
@@ -350,10 +351,20 @@ async fn main() -> Result<()> {
     if let Some(tls_config) = tls_config {
         info!("TLS enabled - starting HTTPS server");
 
-        let rustls_config = RustlsConfig::from_config(tls_config.into_server_config()?);
+        let server_config = if let Some(client_ca) = &args.client_ca_file {
+            info!(
+                "Client certificate authentication enabled (CA: {})",
+                client_ca
+            );
+            tls_config.into_mtls_server_config(client_ca)?
+        } else {
+            tls_config.into_server_config()?
+        };
+        let rustls_config = RustlsConfig::from_config(server_config);
 
         info!("HTTPS server listening on {}", args.bind_address);
-        let mut server = axum_server::bind_rustls(args.bind_address.parse()?, rustls_config);
+        let mut server = axum_server::bind(args.bind_address.parse()?)
+            .acceptor(middleware::ClientIdentityAcceptor::new(rustls_config));
 
         // Configure HTTP/2 settings to match K8s API server.
         // K8s sets these in secure_serving.go:175-199:

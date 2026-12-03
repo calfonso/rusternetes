@@ -21,6 +21,117 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use tracing::{debug, info, warn};
 
+pub(crate) async fn publish_front_proxy_trust<S: Storage>(
+    storage: &S,
+    client_ca: &str,
+    proxy_ca: &str,
+) -> rusternetes_common::Result<()> {
+    use rusternetes_common::{
+        resources::ConfigMap,
+        types::{ObjectMeta, TypeMeta},
+        Error,
+    };
+
+    let configmap_key = build_key(
+        "configmaps",
+        Some("kube-system"),
+        "extension-apiserver-authentication",
+    );
+    let data = HashMap::from([
+        ("client-ca-file".into(), client_ca.into()),
+        ("requestheader-client-ca-file".into(), proxy_ca.into()),
+        (
+            "requestheader-username-headers".into(),
+            "[\"x-remote-user\"]".into(),
+        ),
+        (
+            "requestheader-group-headers".into(),
+            "[\"x-remote-group\"]".into(),
+        ),
+        (
+            "requestheader-extra-headers-prefix".into(),
+            "[\"x-remote-extra-\"]".into(),
+        ),
+        (
+            "requestheader-allowed-names".into(),
+            format!(
+                "[\"{}\"]",
+                rusternetes_common::tls::FrontProxyIdentity::COMMON_NAME
+            ),
+        ),
+    ]);
+
+    match storage.get::<ConfigMap>(&configmap_key).await {
+        Ok(mut current) => {
+            let previous = current.data.get_or_insert_with(Default::default);
+            if data
+                .iter()
+                .any(|(key, value)| previous.get(key) != Some(value))
+            {
+                previous.extend(data);
+                storage.update(&configmap_key, &current).await?;
+            }
+        }
+        Err(Error::NotFound(_)) => {
+            let mut metadata =
+                ObjectMeta::new("extension-apiserver-authentication").with_namespace("kube-system");
+            metadata.ensure_uid();
+            metadata.ensure_creation_timestamp();
+            let configmap = ConfigMap {
+                type_meta: TypeMeta {
+                    kind: "ConfigMap".into(),
+                    api_version: "v1".into(),
+                },
+                metadata,
+                data: Some(data),
+                binary_data: None,
+                immutable: None,
+            };
+            storage.create(&configmap_key, &configmap).await?;
+        }
+        Err(error) => return Err(error),
+    }
+
+    let reader = serde_json::json!({
+        "apiVersion": "rbac.authorization.k8s.io/v1",
+        "kind": "Role",
+        "metadata": { "name": "extension-apiserver-authentication-reader", "namespace": "kube-system" },
+        "rules": [{ "apiGroups": [""], "resources": ["configmaps"],
+            "resourceNames": ["extension-apiserver-authentication"], "verbs": ["get", "list", "watch"] }]
+    });
+    let delegator = serde_json::json!({
+        "apiVersion": "rbac.authorization.k8s.io/v1",
+        "kind": "ClusterRole",
+        "metadata": { "name": "system:auth-delegator" },
+        "rules": [
+            { "apiGroups": ["authentication.k8s.io"], "resources": ["tokenreviews"], "verbs": ["create"] },
+            { "apiGroups": ["authorization.k8s.io"], "resources": ["subjectaccessreviews"], "verbs": ["create"] }
+        ]
+    });
+
+    for (key, role) in [
+        (
+            build_key(
+                "roles",
+                Some("kube-system"),
+                "extension-apiserver-authentication-reader",
+            ),
+            reader,
+        ),
+        (
+            build_key("clusterroles", None, "system:auth-delegator"),
+            delegator,
+        ),
+    ] {
+        match storage.create(&key, &role).await {
+            Ok(_) | Err(Error::AlreadyExists(_)) => {}
+            Err(error) => return Err(error),
+        }
+    }
+
+    Ok(())
+}
+
 // --- APIService handlers ---
 
 pub async fn create_apiservice(
@@ -247,6 +358,8 @@ pub struct AggregatorTarget {
     pub port: u16,
     pub insecure_skip_tls_verify: bool,
     pub ca_bundle: Option<Vec<u8>>,
+    pub tls_server_name: Option<String>,
+    pub client_identity: Option<reqwest::Identity>,
     /// URL scheme used when forwarding. Always `"https"` in production; tests
     /// may override to `"http"` to drive a plain warp mock backend.
     pub scheme: &'static str,
@@ -262,7 +375,12 @@ pub async fn resolve_aggregator_target(
     group: &str,
     version: &str,
 ) -> Result<Option<AggregatorTarget>, Response> {
-    resolve_aggregator_target_with_storage(state.storage.as_ref(), group, version).await
+    let mut target =
+        resolve_aggregator_target_with_storage(state.storage.as_ref(), group, version).await?;
+    if let Some(target) = target.as_mut() {
+        target.client_identity = state.front_proxy_identity.clone();
+    }
+    Ok(target)
 }
 
 /// Storage-only flavour of [`resolve_aggregator_target`] — exposed for
@@ -351,6 +469,8 @@ pub async fn resolve_aggregator_target_with_storage<S: Storage + Send + Sync>(
             port,
             insecure_skip_tls_verify,
             ca_bundle,
+            tls_server_name: Some(format!("{svc_name}.{svc_ns}.svc")),
+            client_identity: None,
             scheme: "https",
         })),
         None => {
@@ -429,38 +549,54 @@ pub async fn forward_to_aggregator(
     request_headers: &HeaderMap,
     body_bytes: Vec<u8>,
 ) -> Response {
+    let mut client_builder = reqwest::Client::builder()
+        // The front-proxy identity is PEM, which reqwest only supports with rustls.
+        .use_rustls_tls()
+        .timeout(std::time::Duration::from_secs(30))
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none());
+    let url_host = if let Some(server_name) = target.tls_server_name.as_deref() {
+        let Ok(ip) = target.host.parse::<std::net::IpAddr>() else {
+            return service_unavailable_response("aggregated API backend address is not an IP");
+        };
+        client_builder =
+            client_builder.resolve(server_name, std::net::SocketAddr::new(ip, target.port));
+        server_name
+    } else {
+        &target.host
+    };
     let target_url = format!(
         "{}://{}:{}{}",
-        target.scheme, target.host, target.port, path_and_query
+        target.scheme, url_host, target.port, path_and_query
     );
     debug!(
         "API aggregation proxy: {} {} -> {}",
         method, path_and_query, target_url
     );
 
-    let mut client_builder = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(30))
-        .redirect(reqwest::redirect::Policy::none());
     if target.insecure_skip_tls_verify {
         client_builder = client_builder.danger_accept_invalid_certs(true);
-    } else if let Some(ref pem) = target.ca_bundle {
-        match reqwest::tls::Certificate::from_pem(pem) {
-            Ok(cert) => {
-                client_builder = client_builder.add_root_certificate(cert);
+    } else if let Some(bundle) = target
+        .ca_bundle
+        .as_ref()
+        .filter(|bundle| !bundle.is_empty())
+    {
+        match reqwest::tls::Certificate::from_pem_bundle(bundle) {
+            Ok(certs) if !certs.is_empty() => {
+                client_builder = client_builder.tls_built_in_root_certs(false);
+                for cert in certs {
+                    client_builder = client_builder.add_root_certificate(cert);
+                }
             }
-            Err(e) => {
-                warn!(
-                    "APIService caBundle is not valid PEM: {} — falling back to insecure",
-                    e
-                );
-                client_builder = client_builder.danger_accept_invalid_certs(true);
+            _ => {
+                return service_unavailable_response(
+                    "APIService caBundle has no valid certificates",
+                )
             }
         }
-    } else {
-        // No caBundle and not marked insecure — kube-aggregator would refuse,
-        // but we accept invalid certs to keep dev clusters functional. Real
-        // deployments should populate caBundle or set insecureSkipTLSVerify.
-        client_builder = client_builder.danger_accept_invalid_certs(true);
+    }
+    if let Some(identity) = &target.client_identity {
+        client_builder = client_builder.identity(identity.clone());
     }
 
     let client = match client_builder.build() {
