@@ -4,7 +4,7 @@ use rusternetes_common::{
     types::Phase,
 };
 use rusternetes_storage::{
-    build_key, build_prefix, extract_key, Storage, StorageBackend, WorkQueue,
+    build_key, build_prefix, extract_key, Storage, StorageBackend, WatchEvent, WorkQueue,
 };
 use std::{collections::HashMap, sync::Arc, time::Duration};
 use tracing::{debug, error, info, warn};
@@ -108,8 +108,7 @@ impl<S: Storage + Send + Sync + 'static> Scheduler<S> {
                     event = watch.next() => {
                         match event {
                             Some(Ok(ev)) => {
-                                let key = extract_key(&ev);
-                                queue.add(key).await;
+                                self.handle_watch_event(&ev, &queue).await;
                             }
                             Some(Err(e)) => {
                                 warn!("Watch error: {}, reconnecting", e);
@@ -144,25 +143,29 @@ impl<S: Storage + Send + Sync + 'static> Scheduler<S> {
         }
     }
 
+    /// Handle a single pod watch event.
+    /// Enqueues pods that need scheduling and retries pending pods when a pod is deleted.
+    async fn handle_watch_event(&self, ev: &WatchEvent, queue: &WorkQueue) {
+        match ev {
+            WatchEvent::Added(_, json) | WatchEvent::Modified(_, json) => {
+                if serde_json::from_str::<Pod>(json).is_ok_and(|pod| self.needs_scheduling(&pod)) {
+                    queue.add(extract_key(ev)).await;
+                }
+            }
+            WatchEvent::Deleted(_, _) => {
+                // When a pod is deleted, resources may have freed up for pending pods.
+                self.enqueue_all(queue).await;
+            }
+        }
+    }
+
     /// Enqueue all pending pods for scheduling.
     async fn enqueue_all(&self, queue: &WorkQueue) {
         let prefix = build_prefix("pods", None);
         match self.storage.list::<Pod>(&prefix).await {
             Ok(pods) => {
                 for pod in &pods {
-                    // Only enqueue pods that need scheduling
-                    // Treat nodeName="" same as None (Go JSON produces empty string)
-                    let has_node = pod
-                        .spec
-                        .as_ref()
-                        .and_then(|s| s.node_name.as_deref())
-                        .is_some_and(|n| !n.is_empty());
-                    let needs_scheduling = !has_node
-                        && matches!(
-                            pod.status.as_ref().and_then(|s| s.phase.as_ref()),
-                            None | Some(Phase::Pending)
-                        );
-                    if needs_scheduling {
+                    if self.needs_scheduling(pod) {
                         let ns = pod.metadata.namespace.as_deref().unwrap_or("");
                         let key = format!("pods/{}/{}", ns, pod.metadata.name);
                         queue.add(key).await;
@@ -173,6 +176,23 @@ impl<S: Storage + Send + Sync + 'static> Scheduler<S> {
                 error!("Failed to list pods for enqueue: {}", e);
             }
         }
+    }
+
+    fn needs_scheduling(&self, pod: &Pod) -> bool {
+        pod.metadata.deletion_timestamp.is_none()
+            && matches!(
+                pod.status.as_ref().and_then(|s| s.phase.as_ref()),
+                None | Some(Phase::Pending)
+            )
+            && pod.spec.as_ref().is_some_and(|spec| {
+                spec.node_name.as_deref().unwrap_or_default().is_empty()
+                    && spec
+                        .scheduler_name
+                        .as_deref()
+                        .filter(|name| !name.is_empty())
+                        .unwrap_or("default-scheduler")
+                        == self.scheduler_name
+            })
     }
 
     /// Try to schedule a single pod by its queue key (pods/{ns}/{name}).
@@ -190,30 +210,8 @@ impl<S: Storage + Send + Sync + 'static> Scheduler<S> {
             Err(_) => return Ok(()), // pod deleted
         };
 
-        // Check if pod needs scheduling
-        let has_node = pod
-            .spec
-            .as_ref()
-            .and_then(|s| s.node_name.as_deref())
-            .is_some_and(|n| !n.is_empty());
-        if has_node {
-            return Ok(()); // already scheduled
-        }
-        let is_pending = pod
-            .status
-            .as_ref()
-            .map(|s| s.phase.is_none() || s.phase == Some(Phase::Pending))
-            .unwrap_or(true);
-        if !is_pending {
-            return Ok(()); // not pending
-        }
-        let pod_scheduler = pod
-            .spec
-            .as_ref()
-            .and_then(|s| s.scheduler_name.as_deref())
-            .unwrap_or("default-scheduler");
-        if pod_scheduler != self.scheduler_name {
-            return Ok(()); // wrong scheduler
+        if !self.needs_scheduling(&pod) {
+            return Ok(());
         }
 
         // Get nodes and all pods for scheduling context
@@ -224,7 +222,7 @@ impl<S: Storage + Send + Sync + 'static> Scheduler<S> {
         let all_pods: Vec<Pod> = self.storage.list(&build_prefix("pods", None)).await?;
         let priority_classes = self.load_priority_classes().await?;
 
-        // Resolve priority
+        // Resolve priority in-memory so binding writes nodeName and priority together.
         let mut pod = pod;
         if pod.spec.as_ref().and_then(|s| s.priority).is_none() {
             let resolved = self.get_pod_priority_sync(&pod, &priority_classes);
@@ -232,14 +230,6 @@ impl<S: Storage + Send + Sync + 'static> Scheduler<S> {
                 if let Some(ref mut spec) = pod.spec {
                     spec.priority = Some(resolved);
                 }
-                self.update_pod_with_retry(&pod_key, |p| {
-                    if let Some(ref mut spec) = p.spec {
-                        if spec.priority.is_none() {
-                            spec.priority = Some(resolved);
-                        }
-                    }
-                })
-                .await;
             }
         }
 
@@ -251,9 +241,173 @@ impl<S: Storage + Send + Sync + 'static> Scheduler<S> {
             if let Err(e) = self.bind_pod_to_node(pod, &node.metadata.name).await {
                 error!("Failed to bind pod {}/{} to node: {}", ns, name, e);
             }
+        } else {
+            // No suitable node found — run preemption or mark PodScheduled=False (Unschedulable)
+            self.handle_unschedulable_or_preempt(&pod, &nodes, &all_pods)
+                .await;
         }
 
         Ok(())
+    }
+
+    /// Handle a pod that failed normal scheduling: attempt preemption first,
+    /// otherwise record `PodScheduled=False (Unschedulable)` and emit a `FailedScheduling` event.
+    async fn handle_unschedulable_or_preempt(&self, pod: &Pod, nodes: &[Node], all_pods: &[Pod]) {
+        let prefix = build_prefix("pods", None);
+        let nodes_prefix = build_prefix("nodes", None);
+
+        if let Some((node_name, pods_to_evict)) = self.try_preempt(pod, nodes, all_pods).await {
+            info!(
+                "Preempting {} pods on node {} for high-priority pod {}",
+                pods_to_evict.len(),
+                node_name,
+                pod.metadata.name
+            );
+
+            for victim_name in &pods_to_evict {
+                if let Err(e) = self.evict_pod(victim_name).await {
+                    error!("Failed to evict pod {}: {}", victim_name, e);
+                }
+            }
+
+            let fresh_all_pods: Vec<Pod> = self.storage.list(&prefix).await.unwrap_or_default();
+            let fresh_nodes: Vec<Node> = self.storage.list(&nodes_prefix).await.unwrap_or_default();
+
+            let pod_ns = pod.metadata.namespace.as_deref().unwrap_or("default");
+            let pod_key = build_key("pods", Some(pod_ns), &pod.metadata.name);
+
+            if let Ok(mut fresh_pod) = self.storage.get::<Pod>(&pod_key).await {
+                if let Some(spec) = &mut fresh_pod.spec {
+                    if spec.priority.is_none() {
+                        spec.priority = pod.spec.as_ref().and_then(|spec| spec.priority);
+                    }
+                }
+
+                if let Some(target_node) = fresh_nodes.iter().find(|n| n.metadata.name == node_name)
+                {
+                    let resource_score = self.calculate_resource_score_with_overhead(
+                        target_node,
+                        &fresh_pod,
+                        &fresh_all_pods,
+                    );
+
+                    if resource_score > 0 {
+                        if let Err(e) = self.bind_pod_to_node(fresh_pod, &node_name).await {
+                            error!("Failed to bind preemptor to nominated node: {}", e);
+                            let nn = node_name.clone();
+                            self.update_pod_with_retry(&pod_key, |p| {
+                                let status = p.status.get_or_insert_with(Default::default);
+                                status.phase.get_or_insert(Phase::Pending);
+                                status.nominated_node_name = Some(nn.clone());
+                            })
+                            .await;
+                        } else {
+                            info!(
+                                "Immediately bound preemptor pod {} to node {}",
+                                pod.metadata.name, node_name
+                            );
+                        }
+                    } else {
+                        let nn = node_name.clone();
+                        self.update_pod_with_retry(&pod_key, |p| {
+                            let status = p.status.get_or_insert_with(Default::default);
+                            status.phase.get_or_insert(Phase::Pending);
+                            status.nominated_node_name = Some(nn.clone());
+                        })
+                        .await;
+                        info!(
+                            "Set nominatedNodeName={} on preempting pod {} (resources not yet free)",
+                            node_name, pod.metadata.name
+                        );
+                    }
+                } else {
+                    let nn = node_name.clone();
+                    self.update_pod_with_retry(&pod_key, |p| {
+                        let status = p.status.get_or_insert_with(Default::default);
+                        status.phase.get_or_insert(Phase::Pending);
+                        status.nominated_node_name = Some(nn.clone());
+                    })
+                    .await;
+                }
+            }
+        } else {
+            warn!(
+                "No suitable node found for pod {} (even with preemption)",
+                pod.metadata.name
+            );
+
+            let already_unschedulable = pod
+                .status
+                .as_ref()
+                .and_then(|s| s.conditions.as_ref())
+                .is_some_and(|conds| {
+                    conds.iter().any(|c| {
+                        c.condition_type == "PodScheduled"
+                            && c.status == "False"
+                            && c.reason.as_deref() == Some("Unschedulable")
+                    })
+                });
+
+            if !already_unschedulable {
+                let pod_ns = pod.metadata.namespace.as_deref().unwrap_or("default");
+                let sched_message = format!(
+                    "0/{} nodes are available: no node matched the scheduling constraints",
+                    nodes.len()
+                );
+                let pod_key = build_key("pods", Some(pod_ns), &pod.metadata.name);
+                let msg = sched_message.clone();
+
+                self.update_pod_with_retry(&pod_key, |p| {
+                    let condition = rusternetes_common::resources::PodCondition {
+                        condition_type: "PodScheduled".to_string(),
+                        status: "False".to_string(),
+                        reason: Some("Unschedulable".to_string()),
+                        message: Some(msg.clone()),
+                        last_transition_time: Some(chrono::Utc::now()),
+                        observed_generation: None,
+                    };
+                    let status = p.status.get_or_insert_with(Default::default);
+                    status.phase.get_or_insert(Phase::Pending);
+                    let conditions = status.conditions.get_or_insert_with(Vec::new);
+                    conditions.retain(|c| c.condition_type != "PodScheduled");
+                    conditions.push(condition);
+                })
+                .await;
+
+                // Emit FailedScheduling only on an unschedulable transition.
+                let event_name = format!(
+                    "{}.{:x}",
+                    pod.metadata.name,
+                    chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0) as u64
+                );
+                let event = serde_json::json!({
+                    "apiVersion": "v1",
+                    "kind": "Event",
+                    "metadata": {
+                        "name": event_name,
+                        "namespace": pod_ns,
+                    },
+                    "involvedObject": {
+                        "apiVersion": "v1",
+                        "kind": "Pod",
+                        "name": pod.metadata.name,
+                        "namespace": pod_ns,
+                        "uid": pod.metadata.uid,
+                    },
+                    "reason": "FailedScheduling",
+                    "message": sched_message,
+                    "type": "Warning",
+                    "source": {
+                        "component": "default-scheduler",
+                    },
+                    "firstTimestamp": chrono::Utc::now().to_rfc3339(),
+                    "lastTimestamp": chrono::Utc::now().to_rfc3339(),
+                    "count": 1,
+                });
+                let event_key = build_key("events", Some(pod_ns), &event_name);
+                let _ = self.storage.create(&event_key, &event).await;
+            }
+        }
     }
 
     /// Run one scheduling cycle — schedules all pending pods.
@@ -269,39 +423,7 @@ impl<S: Storage + Send + Sync + 'static> Scheduler<S> {
         // Filter pending pods without a node assignment that are assigned to this scheduler
         let pending_pods: Vec<Pod> = all_pods
             .iter()
-            .filter(|p| {
-                // Check if pod is pending and unscheduled
-                // A pod is considered pending if:
-                // 1. It has no node assignment, AND
-                // 2. Either it has no status, OR phase is None, OR phase is Pending
-                // A pod is unscheduled if node_name is None OR empty string.
-                // Some K8s clients send "nodeName": "" in pod templates,
-                // which deserializes to Some("") instead of None.
-                let has_node = p
-                    .spec
-                    .as_ref()
-                    .and_then(|s| s.node_name.as_deref())
-                    .is_some_and(|n| !n.is_empty());
-                let is_pending = !has_node
-                    && p.status
-                        .as_ref()
-                        .map(|s| s.phase.is_none() || s.phase == Some(Phase::Pending))
-                        .unwrap_or(true);
-
-                if !is_pending {
-                    return false;
-                }
-
-                // Check if pod is assigned to this scheduler
-                // If schedulerName is not specified, defaults to "default-scheduler"
-                let pod_scheduler_name = p
-                    .spec
-                    .as_ref()
-                    .and_then(|s| s.scheduler_name.as_deref())
-                    .unwrap_or("default-scheduler");
-
-                pod_scheduler_name == self.scheduler_name
-            })
+            .filter(|p| self.needs_scheduling(p))
             .cloned()
             .collect();
 
@@ -405,161 +527,9 @@ impl<S: Storage + Send + Sync + 'static> Scheduler<S> {
                 }
             }
 
-            {
-                // No suitable node found, try preemption if pod has priority
-                if let Some(preemption_result) = self.try_preempt(&pod, &nodes, &all_pods).await {
-                    let (node_name, pods_to_evict) = preemption_result;
-                    info!(
-                        "Preempting {} pods on node {} for high-priority pod {}",
-                        pods_to_evict.len(),
-                        node_name,
-                        pod.metadata.name
-                    );
-
-                    // Evict lower-priority pods
-                    for pod_name in &pods_to_evict {
-                        if let Err(e) = self.evict_pod(pod_name).await {
-                            error!("Failed to evict pod {}: {}", pod_name, e);
-                        }
-                    }
-
-                    // After evicting victims, try to bind the preemptor immediately.
-                    // K8s sets nominatedNodeName and waits for the next cycle, but in
-                    // our architecture the RS controller may create replacement pods
-                    // that steal the freed resources before the next scheduling cycle.
-                    // To avoid this race, re-read cluster state and attempt binding now.
-                    all_pods = self.storage.list(&prefix).await.unwrap_or_default();
-                    let fresh_nodes: Vec<Node> =
-                        self.storage.list(&nodes_prefix).await.unwrap_or_default();
-
-                    // Re-read the pod for fresh state
-                    let pod_ns = pod.metadata.namespace.as_deref().unwrap_or("default");
-                    let pod_key =
-                        rusternetes_storage::build_key("pods", Some(pod_ns), &pod.metadata.name);
-                    let fresh_pod = self.storage.get::<Pod>(&pod_key).await.ok();
-
-                    if let Some(fresh_pod) = fresh_pod {
-                        // Try to schedule directly to the nominated node first
-                        if let Some(target_node) =
-                            fresh_nodes.iter().find(|n| n.metadata.name == node_name)
-                        {
-                            let resource_score = self.calculate_resource_score_with_overhead(
-                                target_node,
-                                &fresh_pod,
-                                &all_pods,
-                            );
-                            if resource_score > 0 {
-                                // Resources are free — bind immediately
-                                if let Err(e) = self.bind_pod_to_node(fresh_pod, &node_name).await {
-                                    error!("Failed to bind preemptor to nominated node: {}", e);
-                                    // Fall back to setting nominatedNodeName
-                                    let nn = node_name.clone();
-                                    self.update_pod_with_retry(&pod_key, |p| {
-                                        if let Some(ref mut status) = p.status {
-                                            status.nominated_node_name = Some(nn.clone());
-                                        }
-                                    })
-                                    .await;
-                                } else {
-                                    info!(
-                                        "Immediately bound preemptor pod {} to node {}",
-                                        pod.metadata.name, node_name
-                                    );
-                                }
-                            } else {
-                                // Resources not yet free (victims still running) — set nominatedNodeName
-                                let nn = node_name.clone();
-                                self.update_pod_with_retry(&pod_key, |p| {
-                                    if let Some(ref mut status) = p.status {
-                                        status.nominated_node_name = Some(nn.clone());
-                                    }
-                                })
-                                .await;
-                                info!(
-                                    "Set nominatedNodeName={} on preempting pod {} (resources not yet free)",
-                                    node_name, pod.metadata.name
-                                );
-                            }
-                        } else {
-                            // Node not found — set nominatedNodeName anyway
-                            let nn = node_name.clone();
-                            self.update_pod_with_retry(&pod_key, |p| {
-                                if let Some(ref mut status) = p.status {
-                                    status.nominated_node_name = Some(nn.clone());
-                                }
-                            })
-                            .await;
-                        }
-                    }
-
-                    // Re-read all_pods after potential binding so next pod sees updated state
-                    all_pods = self.storage.list(&prefix).await.unwrap_or_default();
-                } else {
-                    warn!(
-                        "No suitable node found for pod {} (even with preemption)",
-                        pod.metadata.name
-                    );
-                    // Set pod condition to Unschedulable so tests can observe it
-                    let pod_ns = pod.metadata.namespace.as_deref().unwrap_or("default");
-                    let sched_message = format!(
-                        "0/{} nodes are available: no node matched the scheduling constraints",
-                        nodes.len()
-                    );
-                    let pod_key =
-                        rusternetes_storage::build_key("pods", Some(pod_ns), &pod.metadata.name);
-                    let msg = sched_message.clone();
-                    self.update_pod_with_retry(&pod_key, |p| {
-                        let condition = rusternetes_common::resources::PodCondition {
-                            condition_type: "PodScheduled".to_string(),
-                            status: "False".to_string(),
-                            reason: Some("Unschedulable".to_string()),
-                            message: Some(msg.clone()),
-                            last_transition_time: Some(chrono::Utc::now()),
-                            observed_generation: None,
-                        };
-                        if let Some(ref mut status) = p.status {
-                            let conditions = status.conditions.get_or_insert_with(Vec::new);
-                            conditions.retain(|c| c.condition_type != "PodScheduled");
-                            conditions.push(condition);
-                        }
-                    })
-                    .await;
-
-                    // Emit FailedScheduling event — K8s conformance tests wait for this
-                    let event_name = format!(
-                        "{}.{:x}",
-                        pod.metadata.name,
-                        chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0) as u64
-                    );
-                    let event = serde_json::json!({
-                        "apiVersion": "v1",
-                        "kind": "Event",
-                        "metadata": {
-                            "name": event_name,
-                            "namespace": pod_ns,
-                        },
-                        "involvedObject": {
-                            "apiVersion": "v1",
-                            "kind": "Pod",
-                            "name": pod.metadata.name,
-                            "namespace": pod_ns,
-                            "uid": pod.metadata.uid,
-                        },
-                        "reason": "FailedScheduling",
-                        "message": sched_message,
-                        "type": "Warning",
-                        "source": {
-                            "component": "default-scheduler",
-                        },
-                        "firstTimestamp": chrono::Utc::now().to_rfc3339(),
-                        "lastTimestamp": chrono::Utc::now().to_rfc3339(),
-                        "count": 1,
-                    });
-                    let event_key =
-                        rusternetes_storage::build_key("events", Some(pod_ns), &event_name);
-                    let _ = self.storage.create(&event_key, &event).await;
-                }
-            }
+            self.handle_unschedulable_or_preempt(&pod, &nodes, &all_pods)
+                .await;
+            all_pods = self.storage.list(&prefix).await.unwrap_or_default();
         }
 
         Ok(())
@@ -915,6 +885,9 @@ impl<S: Storage + Send + Sync + 'static> Scheduler<S> {
                 let mut fresh_pod: Pod = self.storage.get(&key).await?;
                 if let Some(ref mut spec) = fresh_pod.spec {
                     spec.node_name = Some(node_name.to_string());
+                    if spec.priority.is_none() {
+                        spec.priority = pod.spec.as_ref().and_then(|s| s.priority);
+                    }
                 }
                 let condition = rusternetes_common::resources::PodCondition {
                     condition_type: "PodScheduled".to_string(),
@@ -924,16 +897,16 @@ impl<S: Storage + Send + Sync + 'static> Scheduler<S> {
                     message: Some(format!("Successfully assigned to {}", node_name)),
                     observed_generation: None,
                 };
-                if let Some(ref mut status) = fresh_pod.status {
-                    let conditions = status.conditions.get_or_insert_with(Vec::new);
-                    if let Some(existing) = conditions
-                        .iter_mut()
-                        .find(|c| c.condition_type == "PodScheduled")
-                    {
-                        *existing = condition;
-                    } else {
-                        conditions.push(condition);
-                    }
+                let status = fresh_pod.status.get_or_insert_with(Default::default);
+                status.phase.get_or_insert(Phase::Pending);
+                let conditions = status.conditions.get_or_insert_with(Vec::new);
+                if let Some(existing) = conditions
+                    .iter_mut()
+                    .find(|c| c.condition_type == "PodScheduled")
+                {
+                    *existing = condition;
+                } else {
+                    conditions.push(condition);
                 }
                 self.storage.update(&key, &fresh_pod).await?;
                 info!("Successfully bound pod to node {} (retry)", node_name);
@@ -1031,24 +1004,30 @@ impl<S: Storage + Send + Sync + 'static> Scheduler<S> {
                         .as_ref()
                         .and_then(|s| s.termination_grace_period_seconds)
                         .or(Some(30));
-                    // Update the status phase to indicate termination
-                    if let Some(ref mut status) = pod.status {
+                    // Update status and add DisruptionTarget condition (K8s conformance requirement).
+                    // Always initialize status if None so DisruptionTarget is never silently dropped.
+                    let status = pod.status.get_or_insert_with(Default::default);
+                    if pod
+                        .metadata
+                        .finalizers
+                        .as_ref()
+                        .is_none_or(|f| f.is_empty())
+                    {
                         status.phase = Some(rusternetes_common::types::Phase::Failed);
-                        status.reason = Some("Preempted".to_string());
-                        status.message =
-                            Some("Pod was preempted by a higher-priority pod".to_string());
-                        // Add DisruptionTarget condition (K8s conformance requirement)
-                        let disruption_condition = rusternetes_common::resources::PodCondition {
-                            condition_type: "DisruptionTarget".to_string(),
-                            status: "True".to_string(),
-                            last_transition_time: Some(Utc::now()),
-                            reason: Some("PreemptionByScheduler".to_string()),
-                            message: Some("Preempted by a higher-priority pod".to_string()),
-                            observed_generation: None,
-                        };
-                        let conditions = status.conditions.get_or_insert_with(Vec::new);
-                        conditions.push(disruption_condition);
                     }
+                    status.reason = Some("Preempted".to_string());
+                    status.message = Some("Pod was preempted by a higher-priority pod".to_string());
+                    let disruption_condition = rusternetes_common::resources::PodCondition {
+                        condition_type: "DisruptionTarget".to_string(),
+                        status: "True".to_string(),
+                        last_transition_time: Some(Utc::now()),
+                        reason: Some("PreemptionByScheduler".to_string()),
+                        message: Some("Preempted by a higher-priority pod".to_string()),
+                        observed_generation: None,
+                    };
+                    let conditions = status.conditions.get_or_insert_with(Vec::new);
+                    conditions.retain(|c| c.condition_type != "DisruptionTarget");
+                    conditions.push(disruption_condition);
                     self.storage.update(&key, &pod).await?;
                     info!("Evicted pod {} for preemption (set deletionTimestamp + DisruptionTarget condition)", pod_name);
                 }
@@ -1883,6 +1862,353 @@ mod tests {
                 .and_then(|s| s.node_name.as_deref())
                 .is_some_and(|n| !n.is_empty()),
             "Pod with nodeName='' must be treated as unscheduled and get assigned a node"
+        );
+    }
+
+    #[tokio::test]
+    async fn pending_pod_with_priority_binds_in_one_scheduling_attempt() {
+        let storage = Arc::new(MemoryStorage::new());
+        let scheduler = Scheduler::new_with_name(storage.clone(), 1, "default-scheduler".into());
+        let node = make_node("node-1");
+        storage
+            .create("/registry/nodes/node-1", &node)
+            .await
+            .unwrap();
+
+        let class = serde_json::json!({
+            "apiVersion": "scheduling.k8s.io/v1",
+            "kind": "PriorityClass",
+            "metadata": {"name": "test-priority"},
+            "value": 1
+        });
+        storage
+            .create("/registry/priorityclasses/test-priority", &class)
+            .await
+            .unwrap();
+
+        let mut pod = make_pending_pod("first", "default");
+        pod.spec.as_mut().unwrap().priority_class_name = Some("test-priority".into());
+        pod.spec.as_mut().unwrap().priority = None;
+        let key = "/registry/pods/default/first";
+        storage.create(key, &pod).await.unwrap();
+
+        scheduler
+            .try_schedule_pod("pods/default/first")
+            .await
+            .unwrap();
+
+        let pod = storage.get::<Pod>(key).await.unwrap();
+        let spec = pod.spec.unwrap();
+        assert_eq!(spec.node_name.as_deref(), Some("node-1"));
+        assert_eq!(spec.priority, Some(1));
+    }
+
+    #[tokio::test]
+    async fn test_try_schedule_pod_marks_unschedulable_even_when_status_is_none() {
+        let storage = Arc::new(MemoryStorage::new());
+        let scheduler =
+            Scheduler::new_with_name(storage.clone(), 1, "default-scheduler".to_string());
+
+        let node = make_node("node-1");
+        storage
+            .create("/registry/nodes/node-1", &node)
+            .await
+            .unwrap();
+
+        let mut pod = make_pending_pod("unsched-watch-pod", "default");
+        pod.status = None; // Fresh pod with no status yet
+        pod.spec.as_mut().unwrap().node_selector = Some(HashMap::from([(
+            "nonexistent".to_string(),
+            "true".to_string(),
+        )]));
+        storage
+            .create("/registry/pods/default/unsched-watch-pod", &pod)
+            .await
+            .unwrap();
+
+        scheduler
+            .try_schedule_pod("pods/default/unsched-watch-pod")
+            .await
+            .unwrap();
+
+        let updated: Pod = storage
+            .get("/registry/pods/default/unsched-watch-pod")
+            .await
+            .unwrap();
+        assert_eq!(
+            updated.status.as_ref().and_then(|s| s.phase.as_ref()),
+            Some(&Phase::Pending)
+        );
+        let conditions = updated
+            .status
+            .as_ref()
+            .and_then(|s| s.conditions.as_ref())
+            .expect("Unschedulable pod must receive status.conditions");
+        assert!(conditions.iter().any(|c| {
+            c.condition_type == "PodScheduled"
+                && c.status == "False"
+                && c.reason.as_deref() == Some("Unschedulable")
+        }));
+
+        let events: Vec<serde_json::Value> = storage
+            .list("/registry/events/default/")
+            .await
+            .unwrap_or_default();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| e.get("reason").and_then(|r| r.as_str()) == Some("FailedScheduling"))
+                .count(),
+            1
+        );
+
+        // Retrying an already-unschedulable pod should not spam duplicate events.
+        scheduler
+            .try_schedule_pod("pods/default/unsched-watch-pod")
+            .await
+            .unwrap();
+
+        let events_after_retry: Vec<serde_json::Value> = storage
+            .list("/registry/events/default/")
+            .await
+            .unwrap_or_default();
+        assert_eq!(
+            events_after_retry
+                .iter()
+                .filter(|e| e.get("reason").and_then(|r| r.as_str()) == Some("FailedScheduling"))
+                .count(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn test_try_schedule_pod_preempts_victim_with_finalizer_and_binds_preemptor() {
+        let storage = Arc::new(MemoryStorage::new());
+        let scheduler =
+            Scheduler::new_with_name(storage.clone(), 1, "default-scheduler".to_string());
+
+        let mut node = make_node("node-1");
+        node.status
+            .as_mut()
+            .unwrap()
+            .allocatable
+            .as_mut()
+            .unwrap()
+            .insert("scheduling.k8s.io/foo".to_string(), "2".to_string());
+        storage
+            .create("/registry/nodes/node-1", &node)
+            .await
+            .unwrap();
+
+        let mut victim = make_pending_pod("victim-pod", "default");
+        victim.metadata.finalizers = Some(vec!["example.com/test-finalizer".to_string()]);
+        victim.spec.as_mut().unwrap().node_name = Some("node-1".to_string());
+        victim.spec.as_mut().unwrap().priority = Some(10);
+        victim.spec.as_mut().unwrap().containers[0].resources =
+            Some(rusternetes_common::types::ResourceRequirements {
+                requests: Some(HashMap::from([(
+                    "scheduling.k8s.io/foo".to_string(),
+                    "2".to_string(),
+                )])),
+                limits: None,
+                claims: None,
+            });
+        victim.status = Some(PodStatus {
+            phase: Some(Phase::Running),
+            ..Default::default()
+        });
+        storage
+            .create("/registry/pods/default/victim-pod", &victim)
+            .await
+            .unwrap();
+
+        let mut preemptor = make_pending_pod("preemptor-pod", "default");
+        preemptor.status = None;
+        preemptor.spec.as_mut().unwrap().priority = Some(100);
+        preemptor.spec.as_mut().unwrap().containers[0].resources =
+            Some(rusternetes_common::types::ResourceRequirements {
+                requests: Some(HashMap::from([(
+                    "scheduling.k8s.io/foo".to_string(),
+                    "2".to_string(),
+                )])),
+                limits: None,
+                claims: None,
+            });
+        storage
+            .create("/registry/pods/default/preemptor-pod", &preemptor)
+            .await
+            .unwrap();
+
+        scheduler
+            .try_schedule_pod("pods/default/preemptor-pod")
+            .await
+            .unwrap();
+
+        let evicted_victim: Pod = storage
+            .get("/registry/pods/default/victim-pod")
+            .await
+            .unwrap();
+        assert!(
+            evicted_victim.metadata.deletion_timestamp.is_some(),
+            "Victim must be marked terminating via deletionTimestamp"
+        );
+        assert_eq!(
+            evicted_victim
+                .status
+                .as_ref()
+                .and_then(|s| s.phase.as_ref()),
+            Some(&Phase::Running),
+            "Victim with finalizer must keep its non-terminal phase until finalizers clear"
+        );
+        let victim_conds = evicted_victim
+            .status
+            .as_ref()
+            .and_then(|s| s.conditions.as_ref())
+            .expect("Victim must have DisruptionTarget condition");
+        assert!(victim_conds.iter().any(|c| {
+            c.condition_type == "DisruptionTarget"
+                && c.status == "True"
+                && c.reason.as_deref() == Some("PreemptionByScheduler")
+        }));
+
+        let bound_preemptor: Pod = storage
+            .get("/registry/pods/default/preemptor-pod")
+            .await
+            .unwrap();
+        assert_eq!(
+            bound_preemptor
+                .spec
+                .as_ref()
+                .and_then(|s| s.node_name.as_deref()),
+            Some("node-1")
+        );
+    }
+
+    #[tokio::test]
+    async fn test_watch_retries_pending_pod_after_blocking_pod_deletion() {
+        let storage = Arc::new(MemoryStorage::new());
+        // Use a very long resync interval so scheduling after deletion can only
+        // happen via the watch Deleted event path.
+        let scheduler = Arc::new(Scheduler::new_with_name(
+            storage.clone(),
+            3600,
+            "default-scheduler".to_string(),
+        ));
+
+        let node = make_node("node-1");
+        storage
+            .create("/registry/nodes/node-1", &node)
+            .await
+            .unwrap();
+
+        let handle = tokio::spawn(Arc::clone(&scheduler).run());
+
+        // Let the watch loop subscribe before creating pods.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        let mut blocker = make_pending_pod("blocking-pod", "default");
+        blocker.spec.as_mut().unwrap().containers[0].resources =
+            Some(rusternetes_common::types::ResourceRequirements {
+                requests: Some(HashMap::from([("cpu".to_string(), "4".to_string())])),
+                limits: None,
+                claims: None,
+            });
+        storage
+            .create("/registry/pods/default/blocking-pod", &blocker)
+            .await
+            .unwrap();
+
+        // Wait until the watch loop binds the blocking pod.
+        let mut blocker_bound = false;
+        for _ in 0..100 {
+            let p: Pod = storage
+                .get("/registry/pods/default/blocking-pod")
+                .await
+                .unwrap();
+            if p.spec.as_ref().and_then(|s| s.node_name.as_deref()) == Some("node-1") {
+                blocker_bound = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(blocker_bound, "Blocking pod must bind to node-1");
+
+        // Create a second pod requiring all node CPU; same priority cannot preempt.
+        let mut waiting = make_pending_pod("waiting-pod", "default");
+        waiting.status = None;
+        waiting.spec.as_mut().unwrap().containers[0].resources =
+            Some(rusternetes_common::types::ResourceRequirements {
+                requests: Some(HashMap::from([("cpu".to_string(), "4".to_string())])),
+                limits: None,
+                claims: None,
+            });
+        storage
+            .create("/registry/pods/default/waiting-pod", &waiting)
+            .await
+            .unwrap();
+
+        // Wait until the watch loop marks the second pod Unschedulable.
+        let mut marked_unschedulable = false;
+        for _ in 0..100 {
+            let p: Pod = storage
+                .get("/registry/pods/default/waiting-pod")
+                .await
+                .unwrap();
+            let is_unsched = p
+                .status
+                .as_ref()
+                .and_then(|s| s.conditions.as_ref())
+                .is_some_and(|conds| {
+                    conds.iter().any(|c| {
+                        c.condition_type == "PodScheduled"
+                            && c.status == "False"
+                            && c.reason.as_deref() == Some("Unschedulable")
+                    })
+                });
+            if is_unsched {
+                marked_unschedulable = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            marked_unschedulable,
+            "Waiting pod must be marked Unschedulable while blocking pod holds node CPU"
+        );
+
+        // Delete the blocking pod; watch Deleted must immediately retry waiting-pod.
+        storage
+            .delete("/registry/pods/default/blocking-pod")
+            .await
+            .unwrap();
+
+        let mut waiting_bound = false;
+        for _ in 0..100 {
+            let p: Pod = storage
+                .get("/registry/pods/default/waiting-pod")
+                .await
+                .unwrap();
+            if p.spec.as_ref().and_then(|s| s.node_name.as_deref()) == Some("node-1") {
+                let scheduled_true = p
+                    .status
+                    .as_ref()
+                    .and_then(|s| s.conditions.as_ref())
+                    .is_some_and(|conds| {
+                        conds
+                            .iter()
+                            .any(|c| c.condition_type == "PodScheduled" && c.status == "True")
+                    });
+                assert!(scheduled_true, "Bound pod must update PodScheduled=True");
+                waiting_bound = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        handle.abort();
+        assert!(
+            waiting_bound,
+            "Pending pod must be retried and bound immediately after blocking pod deletion"
         );
     }
 }

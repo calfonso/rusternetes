@@ -542,24 +542,9 @@ pub fn calculate_resource_score_with_pods(node: &Node, pod: &Pod, all_pods: &[Po
         None => return 50,
     };
 
-    // Get pod resource requests
-    let mut cpu_request = 0i64;
-    let mut memory_request = 0i64;
-
-    if let Some(spec) = &pod.spec {
-        for container in &spec.containers {
-            if let Some(ref resources) = container.resources {
-                if let Some(ref requests) = resources.requests {
-                    if let Some(cpu) = requests.get("cpu") {
-                        cpu_request += parse_resource_quantity(cpu, "cpu");
-                    }
-                    if let Some(memory) = requests.get("memory") {
-                        memory_request += parse_resource_quantity(memory, "memory");
-                    }
-                }
-            }
-        }
-    }
+    let requests = pod_requests(pod);
+    let cpu_request = requests.get("cpu").copied().unwrap_or(0);
+    let memory_request = requests.get("memory").copied().unwrap_or(0);
 
     // Calculate total allocatable
     let total_cpu = allocatable
@@ -613,10 +598,9 @@ pub fn calculate_resource_score_with_pods(node: &Node, pod: &Pod, all_pods: &[Po
                         }
                         // Track extended resource usage
                         for (key, val) in requests {
-                            if key != "cpu" && key != "memory" && key != "ephemeral-storage" {
-                                if let Ok(n) = val.parse::<i64>() {
-                                    *used_extended.entry(key.clone()).or_insert(0) += n;
-                                }
+                            if !matches!(key.as_str(), "cpu" | "memory") {
+                                *used_extended.entry(key.clone()).or_insert(0) +=
+                                    parse_resource_quantity(val, key);
                             }
                         }
                     }
@@ -627,26 +611,17 @@ pub fn calculate_resource_score_with_pods(node: &Node, pod: &Pod, all_pods: &[Po
 
     // Check extended resources requested by the pod against node allocatable.
     // If ANY extended resource is insufficient, return 0 (can't schedule).
-    if let Some(spec) = &pod.spec {
-        for container in &spec.containers {
-            if let Some(ref resources) = container.resources {
-                if let Some(ref requests) = resources.requests {
-                    for (key, val) in requests {
-                        if key != "cpu" && key != "memory" && key != "ephemeral-storage" {
-                            if let Ok(requested) = val.parse::<i64>() {
-                                let node_capacity = allocatable
-                                    .get(key)
-                                    .and_then(|s| s.parse::<i64>().ok())
-                                    .unwrap_or(0);
-                                let used = used_extended.get(key).copied().unwrap_or(0);
-                                if used + requested > node_capacity {
-                                    return 0; // Extended resource insufficient
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+    for (key, requested) in &requests {
+        if matches!(key.as_str(), "cpu" | "memory" | "pods") {
+            continue;
+        }
+
+        let capacity = allocatable
+            .get(key)
+            .map_or(0, |qty| parse_resource_quantity(qty, key));
+        let used = used_extended.get(key).copied().unwrap_or(0);
+        if *requested > capacity.saturating_sub(used) {
+            return 0;
         }
     }
 
@@ -656,69 +631,6 @@ pub fn calculate_resource_score_with_pods(node: &Node, pod: &Pod, all_pods: &[Po
     // If node can't fit the pod, return 0
     if cpu_request > available_cpu || memory_request > available_memory {
         return 0;
-    }
-
-    // Check extended resources (non-cpu/memory/pods/ephemeral-storage)
-    // K8s scheduler checks all requested resources against node allocatable.
-    if let Some(spec) = &pod.spec {
-        for container in &spec.containers {
-            if let Some(ref resources) = container.resources {
-                if let Some(ref requests) = resources.requests {
-                    for (res_name, req_qty) in requests {
-                        if res_name == "cpu"
-                            || res_name == "memory"
-                            || res_name == "pods"
-                            || res_name == "ephemeral-storage"
-                        {
-                            continue; // Already handled above or not tracked
-                        }
-                        // Extended resource — check node allocatable
-                        let total = allocatable
-                            .get(res_name)
-                            .map(|s| parse_resource_quantity(s, res_name))
-                            .unwrap_or(0);
-                        if total == 0 {
-                            return 0; // Node doesn't have this resource
-                        }
-                        let requested = parse_resource_quantity(req_qty, res_name);
-                        // Count used by other pods
-                        let mut used = 0i64;
-                        for existing_pod in all_pods {
-                            let on_node = existing_pod
-                                .spec
-                                .as_ref()
-                                .and_then(|s| s.node_name.as_ref())
-                                .map(|n| n == node_name)
-                                .unwrap_or(false);
-                            if !on_node {
-                                continue;
-                            }
-                            let phase = existing_pod.status.as_ref().and_then(|s| s.phase.as_ref());
-                            if !matches!(phase, Some(rusternetes_common::types::Phase::Running)) {
-                                continue;
-                            }
-                            if existing_pod.metadata.deletion_timestamp.is_some() {
-                                continue;
-                            }
-                            if let Some(spec) = &existing_pod.spec {
-                                for c in &spec.containers {
-                                    if let Some(ref r) = c.resources {
-                                        if let Some(ref reqs) = r.requests {
-                                            if let Some(q) = reqs.get(res_name) {
-                                                used += parse_resource_quantity(q, res_name);
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        if requested > total - used {
-                            return 0; // Not enough extended resource
-                        }
-                    }
-                }
-            }
-        }
     }
 
     // Calculate score based on remaining capacity (0-100)
@@ -735,8 +647,28 @@ pub fn calculate_resource_score_with_pods(node: &Node, pod: &Pod, all_pods: &[Po
         0
     };
 
-    // Return average score
-    (cpu_score + memory_score) / 2
+    // Return average score.
+    // Zero is reserved for a pod that does not fit.
+    ((cpu_score + memory_score) / 2).max(1)
+}
+
+fn pod_requests(pod: &Pod) -> std::collections::HashMap<String, i64> {
+    let mut total = std::collections::HashMap::<String, i64>::new();
+
+    for container in pod.spec.iter().flat_map(|spec| &spec.containers) {
+        if let Some(requests) = container
+            .resources
+            .as_ref()
+            .and_then(|r| r.requests.as_ref())
+        {
+            for (key, quantity) in requests {
+                let sum = total.entry(key.clone()).or_default();
+                *sum = sum.saturating_add(parse_resource_quantity(quantity, key));
+            }
+        }
+    }
+
+    total
 }
 
 /// Suffix multipliers for the Kubernetes `resource.Quantity` grammar.
@@ -917,20 +849,7 @@ pub fn check_preemption(node: &Node, pod: &Pod, all_pods: &[Pod]) -> (bool, Vec<
     // Calculate ALL resources needed by incoming pod (cpu, memory, AND extended resources)
     // K8s preemption considers all resource types, not just cpu/memory.
     // See: pkg/scheduler/framework/preemption/preemption.go
-    let mut resources_needed: std::collections::HashMap<String, i64> =
-        std::collections::HashMap::new();
-    if let Some(spec) = &pod.spec {
-        for container in &spec.containers {
-            if let Some(ref resources) = container.resources {
-                if let Some(ref requests) = resources.requests {
-                    for (key, val) in requests {
-                        let amount = parse_resource_quantity(val, key);
-                        *resources_needed.entry(key.clone()).or_insert(0) += amount;
-                    }
-                }
-            }
-        }
-    }
+    let resources_needed = pod_requests(pod);
 
     // Get node's total allocatable resources (all types)
     let allocatable: &std::collections::HashMap<String, String> =
@@ -1506,6 +1425,52 @@ mod tests {
             pods_to_evict.is_empty(),
             "No pods should be evicted when preemptionPolicy=Never"
         );
+    }
+
+    #[test]
+    fn preemption_accounts_for_assigned_pending_extended_resource_consumers() {
+        let mut node = make_node("node-1", "4", "8Gi");
+        let resource = "example.com/fakecpu";
+        node.status
+            .as_mut()
+            .unwrap()
+            .allocatable
+            .as_mut()
+            .unwrap()
+            .insert(resource.into(), "1k".into());
+
+        let request = |mut pod: Pod, amount: &str| {
+            pod.spec.as_mut().unwrap().containers[0]
+                .resources
+                .as_mut()
+                .unwrap()
+                .requests
+                .as_mut()
+                .unwrap()
+                .insert(resource.into(), amount.into());
+            pod
+        };
+
+        let first = request(make_scheduled_pod("rs-pod1", 1, "0", "0", "node-1"), "200");
+        let mut second = request(make_scheduled_pod("rs-pod2", 2, "0", "0", "node-1"), "300");
+        second.status.as_mut().unwrap().phase = Some(rusternetes_common::types::Phase::Pending);
+        let third = request(make_scheduled_pod("rs-pod3", 3, "0", "0", "node-1"), "450");
+        let incoming = request(make_incoming_pod("preemptor", 4, "0", "0", None), "500");
+
+        let existing = [first, second, third];
+
+        assert!(calculate_resource_score(&node, &existing[0]) > 0);
+        assert_eq!(
+            calculate_resource_score_with_pods(&node, &incoming, &existing),
+            0
+        );
+
+        let (can_preempt, victims) = check_preemption(&node, &incoming, &existing);
+
+        assert!(can_preempt);
+        assert_eq!(victims.len(), 2);
+        assert!(victims.iter().any(|name| name.ends_with("rs-pod1")));
+        assert!(victims.iter().any(|name| name.ends_with("rs-pod2")));
     }
 
     #[test]
