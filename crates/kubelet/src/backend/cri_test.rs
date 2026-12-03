@@ -109,6 +109,10 @@ impl<const IMAGE: bool> Service<http::Request<tonic::body::BoxBody>> for Mock<IM
                             host_ip: "127.0.0.1".into(),
                         }]);
                         assert_eq!(config.labels[NAME], "web_pause");
+                        assert_eq!(
+                            config.annotations.get("k8s.v1.cni.cncf.io/networks").map(String::as_str),
+                            Some("default/bridge-conf")
+                        );
                         let metadata = config.metadata.unwrap();
                         assert_eq!(metadata.name, "web");
                         assert_eq!(metadata.uid, "pod-uid");
@@ -126,6 +130,7 @@ impl<const IMAGE: bool> Service<http::Request<tonic::body::BoxBody>> for Mock<IM
                             id: "sandbox-id".into(),
                             metadata: Some(metadata),
                             labels: config.labels,
+                            annotations: config.annotations,
                             created_at: NOW,
                             state: 0,
                         });
@@ -150,10 +155,16 @@ impl<const IMAGE: bool> Service<http::Request<tonic::body::BoxBody>> for Mock<IM
                             id: sb.id.clone(),
                             state: sb.state,
                             created_at: sb.created_at,
-                            network: Some(p::PodSandboxNetworkStatus { ip: "10.88.0.2".into() }),
+                            network: Some(p::PodSandboxNetworkStatus {
+                                ip: "10.88.0.2".into(),
+                                additional_ips: vec![p::PodIp {
+                                    ip: "10.10.0.20".into(),
+                                }],
+                            }),
                             linux: Some(p::LinuxPodSandboxStatus { namespaces: Some(p::Namespace {
                                 options: s.expected_namespace_options.clone(),
                             }) }),
+                            annotations: sb.annotations.clone(),
                         }) })
                     })
                 }
@@ -163,6 +174,7 @@ impl<const IMAGE: bool> Service<http::Request<tonic::body::BoxBody>> for Mock<IM
                         assert_eq!(input.pod_sandbox_id, "sandbox-id");
                         let sandbox = input.sandbox_config.unwrap();
                         assert_eq!(sandbox.metadata.as_ref(), s.sandbox.as_ref().unwrap().metadata.as_ref());
+                        assert_eq!(sandbox.annotations, s.sandbox.as_ref().unwrap().annotations);
                         assert_eq!(sandbox.log_directory, "/var/log/pods/demo_web_pod-uid");
                         let config = input.config.unwrap();
                         let image = config.image.as_ref().unwrap();
@@ -359,6 +371,10 @@ async fn cri_lifecycle_over_unix_socket() {
                     pod_name: "web".into(),
                     namespace: "demo".into(),
                     uid: "pod-uid".into(),
+                    annotations: std::collections::HashMap::from([(
+                        "k8s.v1.cni.cncf.io/networks".into(),
+                        "default/bridge-conf".into(),
+                    )]),
                     share_process_namespace: true,
                     ..Default::default()
                 }),

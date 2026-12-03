@@ -275,6 +275,7 @@ impl CriBackend {
             dns_config: dns_config(&host),
             port_mappings: port_mappings(&host)?,
             labels,
+            annotations: sandbox.annotations,
             linux: Some(p::LinuxPodSandboxConfig {
                 security_context: Some(p::LinuxSandboxSecurityContext {
                     namespace_options: Some(p::NamespaceOption {
@@ -440,6 +441,7 @@ impl CriBackend {
         let sandbox_config = p::PodSandboxConfig {
             log_directory: log_directory(&metadata)?,
             metadata: Some(metadata),
+            annotations: sandbox.annotations,
             linux: Some(p::LinuxPodSandboxConfig {
                 security_context: Some(p::LinuxSandboxSecurityContext {
                     privileged: sandbox
@@ -1199,5 +1201,83 @@ fn log_record(line: &[u8], options: &LogsOptions) -> Option<LogOutput> {
         b"stdout" if options.stdout => Some(LogOutput::StdOut { message }),
         b"stderr" if options.stderr => Some(LogOutput::StdErr { message }),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pod_sandbox_config_encodes_annotations_at_cri_tag_7() {
+        let mut annotations = HashMap::new();
+        annotations.insert(
+            "k8s.v1.cni.cncf.io/networks".into(),
+            "telco/net1-bridge".into(),
+        );
+        let cfg = p::PodSandboxConfig {
+            annotations: annotations.clone(),
+            ..Default::default()
+        };
+
+        let bytes = cfg.encode_to_vec();
+        let decoded = p::PodSandboxConfig::decode(bytes.as_slice()).unwrap();
+
+        // Protobuf wire key for field 7, length-delimited (wire type 2) is (7 << 3) | 2 = 0x3a.
+        assert_eq!(bytes.first().copied(), Some((7 << 3) | 2));
+        assert_eq!(decoded.annotations, annotations);
+    }
+
+    #[test]
+    fn pod_sandbox_network_status_decodes_primary_and_additional_ips() {
+        let network = p::PodSandboxNetworkStatus {
+            ip: "10.85.0.12".into(),
+            additional_ips: vec![
+                p::PodIp {
+                    ip: "10.10.0.20".into(),
+                },
+                p::PodIp {
+                    ip: "fd00::12".into(),
+                },
+            ],
+        };
+
+        let bytes = network.encode_to_vec();
+        let decoded = p::PodSandboxNetworkStatus::decode(bytes.as_slice()).unwrap();
+
+        assert_eq!(decoded.ip, "10.85.0.12");
+        assert_eq!(
+            decoded
+                .additional_ips
+                .iter()
+                .map(|entry| entry.ip.as_str())
+                .collect::<Vec<_>>(),
+            vec!["10.10.0.20", "fd00::12"]
+        );
+    }
+
+    #[test]
+    fn pod_sandbox_and_status_round_trip_annotations() {
+        let annotations = HashMap::from([(
+            "k8s.v1.cni.cncf.io/networks".into(),
+            "default/bridge-conf".into(),
+        )]);
+        let sandbox = p::PodSandbox {
+            id: "sb-1".into(),
+            annotations: annotations.clone(),
+            ..Default::default()
+        };
+        let status = p::PodSandboxStatus {
+            id: "sb-1".into(),
+            annotations: annotations.clone(),
+            ..Default::default()
+        };
+
+        let decoded_sandbox = p::PodSandbox::decode(sandbox.encode_to_vec().as_slice()).unwrap();
+        let decoded_status =
+            p::PodSandboxStatus::decode(status.encode_to_vec().as_slice()).unwrap();
+
+        assert_eq!(decoded_sandbox.annotations, annotations);
+        assert_eq!(decoded_status.annotations, annotations);
     }
 }
