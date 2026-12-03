@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
 use rusternetes_common::resources::{
     service::{ServicePort, ServiceSpec},
-    ConfigMap, EndpointSlice, Endpoints, IntOrString, Service, ServiceType,
+    ConfigMap, EndpointSlice, Endpoints, IntOrString, PriorityClass, Service, ServiceType,
 };
 use rusternetes_common::Error;
 use rusternetes_storage::Storage;
@@ -93,6 +93,36 @@ pub(crate) async fn publish_root_ca(
     Ok(())
 }
 
+async fn seed_priority_classes(storage: &impl Storage) -> rusternetes_common::Result<()> {
+    for (name, value, description) in [
+        (
+            "system-cluster-critical",
+            2_000_000_000,
+            "Used for system critical pods that must run in the cluster.",
+        ),
+        (
+            "system-node-critical",
+            2_000_001_000,
+            "Used for system critical pods that must run on a specific node.",
+        ),
+    ] {
+        let key = rusternetes_storage::build_key("priorityclasses", None, name);
+        let mut priority = PriorityClass::new(name, value);
+        priority.global_default = Some(false);
+        priority.description = Some(description.into());
+        priority.preemption_policy = Some("PreemptLowerPriority".into());
+        priority.metadata.ensure_uid();
+        priority.metadata.ensure_creation_timestamp();
+
+        match storage.create(&key, &priority).await {
+            Ok(_) | Err(Error::AlreadyExists(_)) => {}
+            Err(e) => return Err(e),
+        }
+    }
+
+    Ok(())
+}
+
 /// Get the API server's IP address from the network interface
 /// This discovers the container's IP on the Docker/Podman network
 fn get_api_server_ip() -> Result<String> {
@@ -140,9 +170,9 @@ pub async fn bootstrap_system_namespaces(storage: Arc<StorageBackend>) -> Result
             continue;
         }
         let mut ns = Namespace::new(name);
+        crate::handlers::namespace::default_finalizer(&mut ns);
         ns.metadata.ensure_uid();
         ns.metadata.ensure_creation_timestamp();
-        ns.metadata.finalizers = Some(vec!["kubernetes".to_string()]);
         ns.status = Some(NamespaceStatus {
             phase: Some(rusternetes_common::types::Phase::Active),
             conditions: None,
@@ -176,6 +206,7 @@ pub async fn bootstrap_kubernetes_service(
 ) -> Result<()> {
     info!("Bootstrapping kubernetes Service and Endpoints");
 
+    seed_priority_classes(storage.as_ref()).await?;
     ensure_kubernetes_service(storage.as_ref(), api_server_port).await?;
 
     // Get the API server's IP address
@@ -580,6 +611,27 @@ mod tests {
                 Some(expected_ca)
             );
             assert!(!cm.metadata.uid.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn bootstrap_keeps_existing_priority_classes() {
+        let storage = StorageBackend::new_memory();
+        seed_priority_classes(&storage).await.unwrap();
+
+        for (name, expected) in [
+            ("system-cluster-critical", 2_000_000_000),
+            ("system-node-critical", 2_000_001_000),
+        ] {
+            let key = rusternetes_storage::build_key("priorityclasses", None, name);
+            let before: PriorityClass = storage.get(&key).await.unwrap();
+
+            seed_priority_classes(&storage).await.unwrap();
+            let after: PriorityClass = storage.get(&key).await.unwrap();
+
+            assert_eq!(after.value, expected);
+            assert_eq!(before.metadata.uid, after.metadata.uid);
+            assert_eq!(after.global_default, Some(false));
         }
     }
 }

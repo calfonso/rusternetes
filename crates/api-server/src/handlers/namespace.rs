@@ -8,7 +8,7 @@ use axum::{
 use rusternetes_common::{
     auth::ServiceAccountClaims,
     authz::{Decision, RequestAttributes},
-    resources::{Namespace, Secret, ServiceAccount},
+    resources::{namespace::NamespaceSpec, Namespace, Secret, ServiceAccount},
     List, Result,
 };
 use rusternetes_storage::{build_key, build_prefix, Storage};
@@ -57,11 +57,7 @@ pub async fn create(
         _ => {}
     }
 
-    // Add kubernetes finalizer (prevents immediate deletion; namespace controller cleans up)
-    let finalizers = namespace.metadata.finalizers.get_or_insert_with(Vec::new);
-    if !finalizers.contains(&"kubernetes".to_string()) {
-        finalizers.push("kubernetes".to_string());
-    }
+    default_finalizer(&mut namespace);
 
     // Ensure kind/apiVersion
     namespace.type_meta.kind = "Namespace".to_string();
@@ -261,6 +257,11 @@ pub async fn update(
     namespace.metadata.name = name.clone();
 
     let key = build_key("namespaces", None, &name);
+    let current: Namespace = state.storage.get(&key).await?;
+    namespace.spec = current.spec;
+    namespace.status = current.status;
+    namespace.metadata.uid = current.metadata.uid;
+    namespace.metadata.deletion_timestamp = current.metadata.deletion_timestamp;
 
     // If dry-run, skip storage operation but return the validated resource
     if is_dry_run {
@@ -271,16 +272,49 @@ pub async fn update(
         return Ok(Json(namespace));
     }
 
-    // Try to update first, if not found then create (upsert behavior)
-    let result = match state.storage.update(&key, &namespace).await {
-        Ok(updated) => updated,
-        Err(rusternetes_common::Error::NotFound(_)) => {
-            state.storage.create(&key, &namespace).await?
-        }
-        Err(e) => return Err(e),
-    };
+    let result = state.storage.update(&key, &namespace).await?;
 
     Ok(Json(result))
+}
+
+pub(crate) fn default_finalizer(namespace: &mut Namespace) {
+    let spec = namespace
+        .spec
+        .get_or_insert(NamespaceSpec { finalizers: None });
+    let finalizers = spec.finalizers.get_or_insert_with(Vec::new);
+    if !finalizers.iter().any(|f| f == "kubernetes") {
+        finalizers.push("kubernetes".into());
+    }
+}
+
+pub async fn finalize(
+    State(state): State<Arc<ApiServerState>>,
+    Extension(auth_ctx): Extension<AuthContext>,
+    Path(name): Path<String>,
+    Query(params): Query<HashMap<String, String>>,
+    Json(request): Json<Namespace>,
+) -> Result<Json<Namespace>> {
+    let attrs = RequestAttributes::new(auth_ctx.user, "update", "namespaces")
+        .with_api_group("")
+        .with_name(&name)
+        .with_subresource("finalize");
+    if let Decision::Deny(reason) = state.authorizer.authorize(&attrs).await? {
+        return Err(rusternetes_common::Error::Forbidden(reason));
+    }
+
+    let key = build_key("namespaces", None, &name);
+    let mut namespace: Namespace = state.storage.get(&key).await?;
+    crate::handlers::lifecycle::check_resource_version(
+        namespace.metadata.resource_version.as_deref(),
+        request.metadata.resource_version.as_deref(),
+        &name,
+    )?;
+    namespace.spec = request.spec;
+    if crate::handlers::dryrun::is_dry_run(&params) {
+        return Ok(Json(namespace));
+    }
+
+    Ok(Json(state.storage.update(&key, &namespace).await?))
 }
 
 pub async fn delete_ns(
@@ -288,6 +322,7 @@ pub async fn delete_ns(
     Extension(auth_ctx): Extension<AuthContext>,
     Path(name): Path<String>,
     Query(params): Query<HashMap<String, String>>,
+    body: axum::body::Bytes,
 ) -> Result<Json<Namespace>> {
     info!("Deleting namespace: {}", name);
 
@@ -306,18 +341,43 @@ pub async fn delete_ns(
         }
     }
 
-    let key = build_key("namespaces", None, &name);
+    let options = crate::router::delete_options(&body)?;
+    let is_dry_run = is_dry_run
+        || options
+            .dry_run
+            .as_ref()
+            .is_some_and(|v| v.iter().any(|s| s == "All"));
+    Ok(Json(
+        mark_namespace_for_deletion(&state, &name, is_dry_run, Some(&options)).await?,
+    ))
+}
+
+/// Mark the namespace for deletion after the caller has authorized the request.
+pub async fn delete_namespace(
+    state: &ApiServerState,
+    name: &str,
+    is_dry_run: bool,
+) -> Result<Namespace> {
+    mark_namespace_for_deletion(state, name, is_dry_run, None).await
+}
+
+async fn mark_namespace_for_deletion(
+    state: &ApiServerState,
+    name: &str,
+    is_dry_run: bool,
+    options: Option<&rusternetes_common::deletion::DeleteOptions>,
+) -> Result<Namespace> {
+    let key = build_key("namespaces", None, name);
 
     // Get the namespace to check for finalizers
     let mut namespace: Namespace = state.storage.get(&key).await?;
+    if let Some(options) = options {
+        crate::router::check_delete_preconditions(&namespace.metadata, options)?;
+    }
 
     // If dry-run, skip delete operation
-    if is_dry_run {
-        info!(
-            "Dry-run: Namespace {} validated successfully (not deleted)",
-            name
-        );
-        return Ok(Json(namespace));
+    if is_dry_run || namespace.metadata.deletion_timestamp.is_some() {
+        return Ok(namespace);
     }
 
     // Set namespace phase to Terminating and add deletionTimestamp
@@ -330,42 +390,11 @@ pub async fn delete_ns(
             conditions: None,
         });
     }
-    if namespace.metadata.deletion_timestamp.is_none() {
-        namespace.metadata.deletion_timestamp = Some(chrono::Utc::now());
-    }
-    // Save the Terminating state
-    let _ = state.storage.update(&key, &namespace).await;
-
-    // Don't cascade-delete synchronously. Return the Terminating namespace
-    // immediately and let the namespace controller handle cleanup asynchronously.
-    // This matches real K8s behavior where DELETE returns quickly and the
-    // namespace controller observes the deletionTimestamp and does cleanup.
-    //
-    // Handle finalizers: if the namespace has finalizers, keep it in storage
-    // (the controller will remove finalizers after cleanup). If no finalizers,
-    // also keep it — the namespace controller will delete it after cleanup.
-    let has_finalizers = namespace
-        .metadata
-        .finalizers
-        .as_ref()
-        .map(|f| !f.is_empty())
-        .unwrap_or(false);
-
-    if !has_finalizers {
-        // Add the kubernetes finalizer so the namespace stays in storage
-        // until the controller finishes cleanup
-        namespace
-            .metadata
-            .finalizers
-            .get_or_insert_with(Vec::new)
-            .push("kubernetes".to_string());
-        let _ = state.storage.update(&key, &namespace).await;
-    }
+    namespace.metadata.deletion_timestamp = Some(chrono::Utc::now());
 
     info!("Namespace {} marked for deletion (Terminating)", name);
     // Return the namespace in Terminating state
-    let updated: Namespace = state.storage.get(&key).await.unwrap_or(namespace);
-    Ok(Json(updated))
+    state.storage.update(&key, &namespace).await
 }
 
 /// Cascade delete all resources in a namespace
@@ -635,27 +664,13 @@ pub async fn deletecollection_namespaces(
     crate::handlers::filtering::apply_selectors(&mut items, &params)?;
 
     // Delete each matching resource
-    let mut deleted_count = 0;
     for item in items {
-        let key = build_key("namespaces", None, &item.metadata.name);
-
-        // Handle deletion with finalizers
-        let deleted_immediately = !crate::handlers::finalizers::handle_delete_with_finalizers(
-            &state.storage,
-            &key,
-            &item,
-        )
-        .await?;
-
-        if deleted_immediately {
-            deleted_count += 1;
+        match delete_namespace(&state, &item.metadata.name, false).await {
+            Ok(_) | Err(rusternetes_common::Error::NotFound(_)) => {}
+            Err(e) => return Err(e),
         }
     }
 
-    info!(
-        "DeleteCollection completed: {} namespaces deleted",
-        deleted_count
-    );
     Ok(StatusCode::OK)
 }
 

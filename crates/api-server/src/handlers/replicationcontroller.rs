@@ -144,72 +144,75 @@ pub async fn delete_replicationcontroller(
     Query(params): Query<HashMap<String, String>>,
     body: axum::body::Bytes,
 ) -> Result<Json<ReplicationController>> {
+    use rusternetes_common::Error;
+
     info!(
         "Deleting replicationcontroller: {} in namespace: {}",
         name, namespace
     );
 
-    // Check if this is a dry-run request
-    let is_dry_run = crate::handlers::dryrun::is_dry_run(&params);
-    // Check authorization
     let attrs = RequestAttributes::new(auth_ctx.user, "delete", "replicationcontrollers")
         .with_api_group("")
         .with_namespace(&namespace)
         .with_name(&name);
+    if let Decision::Deny(reason) = state.authorizer.authorize(&attrs).await? {
+        return Err(Error::Forbidden(reason));
+    }
 
-    match state.authorizer.authorize(&attrs).await? {
-        Decision::Allow => {}
-        Decision::Deny(reason) => {
-            return Err(rusternetes_common::Error::Forbidden(reason));
+    let options = crate::router::delete_options(&body)?;
+    let propagation = params
+        .get("propagationPolicy")
+        .map(String::as_str)
+        .or_else(|| {
+            use rusternetes_common::types::DeletionPropagation::*;
+            match options.propagation_policy {
+                Some(Foreground) => Some("Foreground"),
+                Some(Orphan) => Some("Orphan"),
+                Some(Background) => Some("Background"),
+                None => None,
+            }
+        });
+
+    let key = build_key("replicationcontrollers", Some(&namespace), &name);
+    let mut rc: ReplicationController = state.storage.get(&key).await?;
+    let original_uid = rc.metadata.uid.clone();
+
+    for attempt in 0..5 {
+        crate::router::check_delete_preconditions(&rc.metadata, &options)?;
+        if rc.metadata.uid != original_uid {
+            return Err(Error::Conflict(format!(
+                "replicationcontroller {name} was replaced"
+            )));
+        }
+        if crate::handlers::dryrun::is_dry_run(&params)
+            || options
+                .dry_run
+                .as_ref()
+                .is_some_and(|v| v.iter().any(|s| s == "All"))
+        {
+            return Ok(Json(rc));
+        }
+
+        match crate::handlers::finalizers::handle_delete_with_finalizers_and_propagation(
+            state.storage.as_ref(),
+            &key,
+            &rc,
+            propagation,
+        )
+        .await
+        {
+            Ok(true) => return state.storage.get(&key).await.map(Json),
+            Ok(false) => return Ok(Json(rc)),
+            Err(Error::Conflict(_)) if attempt < 4 => {
+                // A status write can race with an unconditional or UID-only delete.
+                // Re-read and check the caller's preconditions again before retrying.
+                rc = state.storage.get(&key).await?;
+            }
+            Err(e) => return Err(e),
         }
     }
 
-    let key = build_key("replicationcontrollers", Some(&namespace), &name);
-
-    // Get the resource to check if it exists
-    let rc: ReplicationController = state.storage.get(&key).await?;
-
-    // If dry-run, skip delete operation
-    if is_dry_run {
-        info!(
-            "Dry-run: ReplicationController {}/{} validated successfully (not deleted)",
-            namespace, name
-        );
-        return Ok(Json(rc));
-    }
-
-    // Extract propagation policy from query params or request body (DeleteOptions)
-    let body_propagation: Option<String> = if !body.is_empty() {
-        serde_json::from_slice::<serde_json::Value>(&body)
-            .ok()
-            .and_then(|v| {
-                v.get("propagationPolicy")
-                    .and_then(|p| p.as_str())
-                    .map(|s| s.to_string())
-            })
-    } else {
-        None
-    };
-    let propagation_policy = params
-        .get("propagationPolicy")
-        .map(|s| s.as_str())
-        .or(body_propagation.as_deref());
-    let has_finalizers =
-        crate::handlers::finalizers::handle_delete_with_finalizers_and_propagation(
-            &*state.storage,
-            &key,
-            &rc,
-            propagation_policy,
-        )
-        .await?;
-
-    if has_finalizers {
-        // Resource has finalizers, re-read to get updated version with deletionTimestamp
-        let updated: ReplicationController = state.storage.get(&key).await?;
-        Ok(Json(updated))
-    } else {
-        Ok(Json(rc))
-    }
+    unreachable!()
 }
 
 pub async fn list_replicationcontrollers(

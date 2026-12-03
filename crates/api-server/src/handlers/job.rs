@@ -1,7 +1,8 @@
 use crate::{middleware::AuthContext, state::ApiServerState};
 use axum::{
+    body::Bytes,
     extract::{Path, Query, State},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
     response::IntoResponse,
     Extension, Json,
 };
@@ -338,8 +339,56 @@ pub async fn list_all_jobs(
     Ok(Json(list).into_response())
 }
 
-// Use the macro to create a PATCH handler
-crate::patch_handler_namespaced!(patch, Job, "jobs", "batch");
+/// Patch a Job while allowing concurrent status writes by the Job controller.
+pub async fn patch(
+    State(state): State<Arc<ApiServerState>>,
+    Extension(auth_ctx): Extension<AuthContext>,
+    Path(path): Path<(String, String)>,
+    Query(params): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<Job>> {
+    let content_type = headers
+        .get("x-original-content-type")
+        .or_else(|| headers.get("content-type"))
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default();
+    let unconditional_merge = content_type.contains("merge-patch")
+        && serde_json::from_slice::<serde_json::Value>(&body)
+            .is_ok_and(|patch| patch.pointer("/metadata/resourceVersion").is_none());
+
+    // Re-run the patch against fresh state if controller status writes race
+    // with the request. Never mask a conflict on a caller-supplied version.
+    retry_job_patch(unconditional_merge, || {
+        crate::handlers::generic_patch::patch_namespaced_resource::<Job>(
+            State(state.clone()),
+            Extension(auth_ctx.clone()),
+            Path(path.clone()),
+            Query(params.clone()),
+            headers.clone(),
+            body.clone(),
+            "jobs",
+            "batch",
+        )
+    })
+    .await
+}
+
+async fn retry_job_patch<T, F, Fut>(unconditional: bool, mut patch: F) -> Result<T>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T>>,
+{
+    for attempt in 0.. {
+        match patch().await {
+            Err(rusternetes_common::Error::Conflict(_)) if unconditional && attempt < 4 => {
+                tokio::time::sleep(std::time::Duration::from_millis(5 << attempt)).await;
+            }
+            result => return result,
+        }
+    }
+    unreachable!()
+}
 
 pub async fn deletecollection_jobs(
     State(state): State<Arc<ApiServerState>>,
@@ -398,4 +447,28 @@ pub async fn deletecollection_jobs(
 
     info!("DeleteCollection completed: {} jobs deleted", deleted_count);
     Ok(StatusCode::OK)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn job_patch_retries_only_unconditional_conflicts() {
+        for unconditional in [false, true] {
+            let mut attempts = 0;
+            let result = retry_job_patch(unconditional, || {
+                attempts += 1;
+                std::future::ready(if attempts < 3 {
+                    Err(rusternetes_common::Error::Conflict("stale version".into()))
+                } else {
+                    Ok(())
+                })
+            })
+            .await;
+
+            assert_eq!(result.is_ok(), unconditional);
+            assert_eq!(attempts, if unconditional { 3 } else { 1 });
+        }
+    }
 }

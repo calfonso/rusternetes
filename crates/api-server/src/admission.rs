@@ -78,11 +78,7 @@ fn pod_matches_quota_scopes(pod: &Pod, quota: &ResourceQuota) -> bool {
                         return false;
                     }
                 }
-                "NotBestEffort" => {
-                    if is_best_effort {
-                        return false;
-                    }
-                }
+                "NotBestEffort" if is_best_effort => return false,
                 _ => {}
             }
         }
@@ -948,14 +944,10 @@ pub async fn set_default_storage_class<S: Storage>(
 /// 1. Sets serviceAccountName to "default" if not specified
 /// 2. Injects a volume for the service account token secret
 /// 3. Mounts the token at /var/run/secrets/kubernetes.io/serviceaccount/ in all containers
-pub async fn inject_service_account_token<S: Storage>(
-    storage: &Arc<S>,
-    namespace: &str,
-    pod: &mut Pod,
-) -> anyhow::Result<()> {
+pub async fn inject_service_account_token<S: Storage>(storage: &S, namespace: &str, pod: &mut Pod) {
     let spec = match &mut pod.spec {
         Some(spec) => spec,
-        None => return Ok(()), // No spec, nothing to inject
+        None => return, // No spec, nothing to inject
     };
 
     // Set service account name to "default" if not specified
@@ -999,7 +991,7 @@ pub async fn inject_service_account_token<S: Storage>(
             "Skipping service account token injection for pod {}/{} - automountServiceAccountToken is false",
             namespace, pod.metadata.name
         );
-        return Ok(());
+        return;
     }
 
     // The service account token secret name follows the pattern: {sa-name}-token
@@ -1148,8 +1140,6 @@ pub async fn inject_service_account_token<S: Storage>(
         "Service account token injection complete for pod {}/{} using SA {}",
         namespace, pod.metadata.name, sa_name
     );
-
-    Ok(())
 }
 
 /// Check if creating a resource would exceed ResourceQuota count limits.
