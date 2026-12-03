@@ -152,6 +152,7 @@ pub struct SandboxConfig {
     pub pod_name: String,
     pub namespace: String,
     pub uid: String,
+    pub annotations: HashMap<String, String>,
     pub host_network: bool,
     pub host_ip: Option<String>,
     pub host_ipc: bool,

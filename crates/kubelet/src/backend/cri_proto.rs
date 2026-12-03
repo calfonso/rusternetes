@@ -46,6 +46,7 @@ message!(PodSandboxConfig {
     #[prost(message, optional, tag = "4")] dns_config: Option<DnsConfig>,
     #[prost(message, repeated, tag = "5")] port_mappings: Vec<PortMapping>,
     #[prost(map = "string, string", tag = "6")] labels: Labels,
+    #[prost(map = "string, string", tag = "7")] annotations: Labels,
     #[prost(message, optional, tag = "8")] linux: Option<LinuxPodSandboxConfig>,
 });
 message!(DnsConfig {
@@ -148,6 +149,7 @@ message!(PodSandboxStatus {
     #[prost(int64, tag = "4")] created_at: i64,
     #[prost(message, optional, tag = "5")] network: Option<PodSandboxNetworkStatus>,
     #[prost(message, optional, tag = "6")] linux: Option<LinuxPodSandboxStatus>,
+    #[prost(map = "string, string", tag = "8")] annotations: Labels,
 });
 message!(LinuxPodSandboxStatus {
     #[prost(message, optional, tag = "1")] namespaces: Option<Namespace>,
@@ -155,9 +157,15 @@ message!(LinuxPodSandboxStatus {
 message!(Namespace {
     #[prost(message, optional, tag = "2")] options: Option<NamespaceOption>,
 });
+message!(PodIp {
+    #[prost(string, tag = "1")]
+    ip: String,
+});
 message!(PodSandboxNetworkStatus {
     #[prost(string, tag = "1")]
     ip: String,
+    #[prost(message, repeated, tag = "2")]
+    additional_ips: Vec<PodIp>,
 });
 #[derive(Clone, Copy, PartialEq, Eq, Debug, ::prost::Enumeration)]
 pub(super) enum PodSandboxState {
@@ -183,6 +191,7 @@ message!(PodSandbox {
     #[prost(enumeration = "PodSandboxState", tag = "3")] state: i32,
     #[prost(int64, tag = "4")] created_at: i64,
     #[prost(map = "string, string", tag = "5")] labels: Labels,
+    #[prost(map = "string, string", tag = "6")] annotations: Labels,
 });
 
 message!(ImageSpec {

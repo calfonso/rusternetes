@@ -1512,6 +1512,7 @@ impl ContainerRuntime {
                     .unwrap_or("default")
                     .to_owned(),
                 uid: pod.metadata.uid.clone(),
+                annotations: pod.metadata.annotations.clone().unwrap_or_default(),
                 host_network,
                 host_ip: host_network.then(crate::kubelet::Kubelet::detect_internal_ip),
                 host_ipc: spec.host_ipc.unwrap_or(false),
@@ -12180,7 +12181,9 @@ mod backend_tests {
     use std::collections::HashSet;
     use std::sync::Arc;
 
-    async fn runtime_with(backend: Arc<FakeBackend>) -> (ContainerRuntime, tempfile::TempDir) {
+    async fn runtime_with(
+        backend: Arc<dyn crate::backend::ContainerBackend>,
+    ) -> (ContainerRuntime, tempfile::TempDir) {
         let volumes = tempfile::tempdir().unwrap();
         let runtime = ContainerRuntime::with_backend(
             backend,
@@ -12274,6 +12277,161 @@ mod backend_tests {
 
         assert_eq!(removed, 3);
         assert_eq!(backend.names(), vec!["kept_app", "kept_newer"]);
+    }
+
+    #[tokio::test]
+    async fn cri_sandbox_receives_pod_annotations_for_multus() {
+        use crate::backend::*;
+
+        struct CriFakeBackend(Arc<FakeBackend>);
+
+        #[async_trait::async_trait]
+        impl ContainerBackend for CriFakeBackend {
+            fn manages_pod_network(&self) -> bool {
+                true
+            }
+            async fn version_identity(&self) -> anyhow::Result<String> {
+                self.0.version_identity().await
+            }
+            async fn inspect_image(&self, image: &str) -> anyhow::Result<ImageInspect> {
+                self.0.inspect_image(image).await
+            }
+            fn pull_image<'a>(&'a self, image: &'a str) -> BackendStream<'a, PullProgress> {
+                self.0.pull_image(image)
+            }
+            async fn create_container(
+                &self,
+                name: &str,
+                config: ContainerConfig,
+            ) -> anyhow::Result<String> {
+                self.0.create_container(name, config).await
+            }
+            async fn start_container(&self, name: &str) -> anyhow::Result<()> {
+                self.0.start_container(name).await
+            }
+            async fn stop_container(
+                &self,
+                name: &str,
+                options: StopContainerOptions,
+            ) -> anyhow::Result<()> {
+                self.0.stop_container(name, options).await
+            }
+            async fn remove_container(
+                &self,
+                name: &str,
+                options: RemoveContainerOptions,
+            ) -> anyhow::Result<()> {
+                self.0.remove_container(name, options).await
+            }
+            async fn list_containers(
+                &self,
+                options: ListContainersOptions,
+            ) -> anyhow::Result<Vec<ContainerSummary>> {
+                self.0.list_containers(options).await
+            }
+            async fn inspect_container(&self, name: &str) -> anyhow::Result<ContainerInspect> {
+                self.0.inspect_container(name).await
+            }
+            async fn update_container(
+                &self,
+                name: &str,
+                options: UpdateContainerOptions,
+            ) -> anyhow::Result<()> {
+                self.0.update_container(name, options).await
+            }
+            fn stats<'a>(
+                &'a self,
+                name: &'a str,
+                options: StatsOptions,
+            ) -> BackendStream<'a, ContainerStats> {
+                self.0.stats(name, options)
+            }
+            async fn create_exec(
+                &self,
+                name: &str,
+                options: CreateExecOptions,
+            ) -> anyhow::Result<String> {
+                self.0.create_exec(name, options).await
+            }
+            async fn start_exec(&self, exec_id: &str) -> anyhow::Result<StartExecResults> {
+                self.0.start_exec(exec_id).await
+            }
+            async fn inspect_exec(&self, exec_id: &str) -> anyhow::Result<ExecInspect> {
+                self.0.inspect_exec(exec_id).await
+            }
+            fn logs<'a>(
+                &'a self,
+                name: &'a str,
+                options: LogsOptions,
+            ) -> BackendStream<'a, LogOutput> {
+                self.0.logs(name, options)
+            }
+            fn download_from_container<'a>(
+                &'a self,
+                name: &'a str,
+                path: &'a str,
+            ) -> BackendStream<'a, Vec<u8>> {
+                self.0.download_from_container(name, path)
+            }
+            async fn list_volumes(&self) -> anyhow::Result<Vec<String>> {
+                self.0.list_volumes().await
+            }
+            async fn remove_volume(&self, name: &str) -> anyhow::Result<()> {
+                self.0.remove_volume(name).await
+            }
+        }
+
+        let backend = Arc::new(FakeBackend::new("cri-o://mock"));
+        let (runtime, _v) = runtime_with(Arc::new(CriFakeBackend(backend.clone()))).await;
+        let pod: rusternetes_common::resources::Pod = serde_json::from_value(serde_json::json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": {
+                "name": "multus-pod",
+                "namespace": "telco",
+                "uid": "multus-uid",
+                "annotations": {
+                    "k8s.v1.cni.cncf.io/networks": "telco/net1-bridge",
+                    "example.com/custom": "kept"
+                }
+            },
+            "spec": {
+                "automountServiceAccountToken": false,
+                "containers": [{"name": "app", "image": "example"}]
+            }
+        }))
+        .unwrap();
+
+        // FakeBackend returns no network IP on inspect, after creating the pause sandbox.
+        let _ = runtime.start_pause_container("multus-pod", &pod).await;
+
+        assert!(backend
+            .calls()
+            .iter()
+            .any(|call| call == "create multus-pod_pause"));
+        let state = backend.state.lock().unwrap();
+        let sandbox = state.containers["multus-pod_pause"]
+            .config
+            .sandbox
+            .as_ref()
+            .expect("CRI backend should populate SandboxConfig");
+        assert_eq!(sandbox.pod_name, "multus-pod");
+        assert_eq!(sandbox.namespace, "telco");
+        assert_eq!(sandbox.uid, "multus-uid");
+        assert_eq!(
+            sandbox
+                .annotations
+                .get("k8s.v1.cni.cncf.io/networks")
+                .map(String::as_str),
+            Some("telco/net1-bridge")
+        );
+        assert_eq!(
+            sandbox
+                .annotations
+                .get("example.com/custom")
+                .map(String::as_str),
+            Some("kept")
+        );
     }
 }
 
