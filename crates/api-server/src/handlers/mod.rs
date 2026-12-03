@@ -17,6 +17,7 @@ pub mod daemonset;
 pub mod defaults;
 pub mod deployment;
 pub mod deviceclass;
+pub mod devicetaintrule;
 pub mod discovery;
 pub mod dryrun;
 pub mod endpoints;

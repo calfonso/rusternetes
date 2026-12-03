@@ -246,6 +246,18 @@ pub async fn get_api_groups(
                         "freshness": "Current"
                     }),
                 ],
+                "resource.k8s.io" => vec![
+                    serde_json::json!({
+                        "version": "v1",
+                        "resources": get_aggregated_resources_for_group("resource.k8s.io", "v1"),
+                        "freshness": "Current"
+                    }),
+                    serde_json::json!({
+                        "version": "v1alpha3",
+                        "resources": get_aggregated_resources_for_group("resource.k8s.io", "v1alpha3"),
+                        "freshness": "Current"
+                    }),
+                ],
                 _ => vec![serde_json::json!({
                     "version": version,
                     "resources": get_aggregated_resources_for_group(name, version),
@@ -649,13 +661,19 @@ pub async fn get_api_groups(
                 version: "v1beta2".to_string(),
             },
         },
-        // resource.k8s.io API group
+        // resource.k8s.io API group (1.37 GA + v1alpha3 for DeviceTaintRule)
         APIGroup {
             name: "resource.k8s.io".to_string(),
-            versions: vec![GroupVersionForDiscovery {
-                group_version: "resource.k8s.io/v1".to_string(),
-                version: "v1".to_string(),
-            }],
+            versions: vec![
+                GroupVersionForDiscovery {
+                    group_version: "resource.k8s.io/v1".to_string(),
+                    version: "v1".to_string(),
+                },
+                GroupVersionForDiscovery {
+                    group_version: "resource.k8s.io/v1alpha3".to_string(),
+                    version: "v1alpha3".to_string(),
+                },
+            ],
             preferred_version: GroupVersionForDiscovery {
                 group_version: "resource.k8s.io/v1".to_string(),
                 version: "v1".to_string(),
@@ -1487,6 +1505,14 @@ fn get_aggregated_resources_for_group(group: &str, version: &str) -> Vec<serde_j
             res("pods", "pod", "PodMetrics", true, &["get", "list"], vec![]),
         ],
         "custom.metrics.k8s.io" => vec![],
+        "resource.k8s.io" if version == "v1alpha3" => vec![res(
+            "devicetaintrules",
+            "devicetaintrule",
+            "DeviceTaintRule",
+            false,
+            all_verbs,
+            vec![sub("status", "DeviceTaintRule", status_verbs)],
+        )],
         "resource.k8s.io" => vec![
             res(
                 "resourceclaims",
@@ -1519,6 +1545,14 @@ fn get_aggregated_resources_for_group(group: &str, version: &str) -> Vec<serde_j
                 false,
                 all_verbs,
                 vec![],
+            ),
+            res(
+                "devicetaintrules",
+                "devicetaintrule",
+                "DeviceTaintRule",
+                false,
+                all_verbs,
+                vec![sub("status", "DeviceTaintRule", status_verbs)],
             ),
         ],
         "storagemigration.k8s.io" => vec![res(
@@ -1573,6 +1607,16 @@ pub async fn get_api_group(
                 GroupVersionForDiscovery {
                     group_version: format!("{}/v1beta1", name),
                     version: "v1beta1".to_string(),
+                },
+            ],
+            "resource.k8s.io" => vec![
+                GroupVersionForDiscovery {
+                    group_version: format!("{}/v1", name),
+                    version: "v1".to_string(),
+                },
+                GroupVersionForDiscovery {
+                    group_version: format!("{}/v1alpha3", name),
+                    version: "v1alpha3".to_string(),
                 },
             ],
             _ => vec![GroupVersionForDiscovery {
@@ -3865,12 +3909,98 @@ pub async fn get_resource_v1_resources() -> (StatusCode, Json<APIResourceList>) 
             categories: None,
             storage_version_hash: None,
         },
+        APIResource {
+            name: "devicetaintrules".to_string(),
+            singular_name: "devicetaintrule".to_string(),
+            namespaced: false,
+            kind: "DeviceTaintRule".to_string(),
+            verbs: [
+                "create",
+                "delete",
+                "deletecollection",
+                "get",
+                "list",
+                "patch",
+                "update",
+                "watch",
+            ]
+            .iter()
+            .map(|s| s.to_string())
+            .collect(),
+            short_names: None,
+            categories: None,
+            storage_version_hash: None,
+        },
+        APIResource {
+            name: "devicetaintrules/status".to_string(),
+            singular_name: "".to_string(),
+            namespaced: false,
+            kind: "DeviceTaintRule".to_string(),
+            verbs: ["get", "patch", "update"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
+            short_names: None,
+            categories: None,
+            storage_version_hash: None,
+        },
     ];
 
     let resource_list = APIResourceList {
         kind: "APIResourceList".to_string(),
         api_version: "v1".to_string(),
         group_version: "resource.k8s.io/v1".to_string(),
+        resources,
+    };
+
+    (StatusCode::OK, Json(resource_list))
+}
+
+/// GET /apis/resource.k8s.io/v1alpha3
+/// Returns the list of resources available in the resource.k8s.io/v1alpha3 API
+pub async fn get_resource_v1alpha3_resources() -> (StatusCode, Json<APIResourceList>) {
+    let resources = vec![
+        APIResource {
+            name: "devicetaintrules".to_string(),
+            singular_name: "devicetaintrule".to_string(),
+            namespaced: false,
+            kind: "DeviceTaintRule".to_string(),
+            verbs: [
+                "create",
+                "delete",
+                "deletecollection",
+                "get",
+                "list",
+                "patch",
+                "update",
+                "watch",
+            ]
+            .iter()
+            .map(|s| s.to_string())
+            .collect(),
+            short_names: None,
+            categories: None,
+            storage_version_hash: None,
+        },
+        APIResource {
+            name: "devicetaintrules/status".to_string(),
+            singular_name: "".to_string(),
+            namespaced: false,
+            kind: "DeviceTaintRule".to_string(),
+            verbs: ["get", "patch", "update"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
+            short_names: None,
+            categories: None,
+            storage_version_hash: None,
+        },
+    ];
+
+    let resource_list = APIResourceList {
+        kind: "APIResourceList".to_string(),
+        api_version: "v1".to_string(),
+        group_version: "resource.k8s.io/v1alpha3".to_string(),
         resources,
     };
 

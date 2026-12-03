@@ -1311,9 +1311,70 @@ impl<S: Storage + Send + Sync + 'static> Scheduler<S> {
                 }
             }
 
-            // Verify devices are available on this node
+            // Verify devices are available on this node and not blocked by DeviceTaintRules
+            let taint_rules_prefix = build_prefix("devicetaintrules", None);
+            let taint_rules: Vec<rusternetes_common::resources::DeviceTaintRule> = self
+                .storage
+                .list(&taint_rules_prefix)
+                .await
+                .unwrap_or_default();
+
+            // Collect claim tolerations for matching device taint rules
+            let claim_tolerations: Vec<&rusternetes_common::resources::DeviceToleration> = claim
+                .spec
+                .devices
+                .requests
+                .iter()
+                .filter_map(|r| r.exactly.as_ref())
+                .flat_map(|ex| ex.tolerations.iter())
+                .collect();
+
             // Check each allocated device to ensure it's on this node
             for device_result in &allocation.devices.results {
+                // Check DeviceTaintRules (K8s 1.37 DRA)
+                for rule in &taint_rules {
+                    let matches = match &rule.spec.device_selector {
+                        None => true,
+                        Some(sel) => {
+                            sel.driver
+                                .as_deref()
+                                .is_none_or(|d| d == device_result.driver)
+                                && sel.pool.as_deref().is_none_or(|p| p == device_result.pool)
+                                && sel
+                                    .device
+                                    .as_deref()
+                                    .is_none_or(|dev| dev == device_result.device)
+                        }
+                    };
+
+                    if matches
+                        && matches!(
+                            rule.spec.taint.effect,
+                            rusternetes_common::resources::DeviceTaintEffect::NoSchedule
+                                | rusternetes_common::resources::DeviceTaintEffect::NoExecute
+                        )
+                    {
+                        let tolerated = claim_tolerations.iter().any(|t| {
+                            t.key == rule.spec.taint.key
+                                && t.effect == rule.spec.taint.effect
+                                && match t.operator {
+                                    Some(
+                                        rusternetes_common::resources::TolerationOperator::Exists,
+                                    ) => true,
+                                    _ => t.value == rule.spec.taint.value,
+                                }
+                        });
+
+                        if !tolerated {
+                            debug!(
+                                "Device {} blocked by DeviceTaintRule taint {}",
+                                device_result.device, rule.spec.taint.key
+                            );
+                            return false;
+                        }
+                    }
+                }
+
                 // Get ResourceSlices to find which node has this device
                 let slices_prefix = build_prefix("resourceslices", None);
                 let slices: Vec<ResourceSlice> = match self.storage.list(&slices_prefix).await {
@@ -2209,6 +2270,178 @@ mod tests {
         assert!(
             waiting_bound,
             "Pending pod must be retried and bound immediately after blocking pod deletion"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_dra_device_taint_rule_blocks_untolerated_claim() {
+        use rusternetes_common::resources::dra::*;
+        use rusternetes_common::resources::pod::PodResourceClaim;
+
+        let storage = Arc::new(MemoryStorage::new());
+        let scheduler =
+            Scheduler::new_with_name(storage.clone(), 1, "default-scheduler".to_string());
+
+        let node = make_node("node-1");
+        storage
+            .create("/registry/nodes/node-1", &node)
+            .await
+            .unwrap();
+
+        let slice = ResourceSlice {
+            api_version: "resource.k8s.io/v1".to_string(),
+            kind: "ResourceSlice".to_string(),
+            metadata: Some(rusternetes_common::resources::dra::ObjectMeta {
+                name: Some("slice-node-1".to_string()),
+                ..Default::default()
+            }),
+            spec: ResourceSliceSpec {
+                driver: "gpu.example.com".to_string(),
+                pool: ResourcePool {
+                    name: "node-1".to_string(),
+                    generation: 1,
+                    resource_slice_count: 1,
+                },
+                node_name: Some("node-1".to_string()),
+                node_selector: None,
+                all_nodes: None,
+                devices: vec![Device {
+                    name: "gpu-0".to_string(),
+                    attributes: None,
+                    capacity: None,
+                    consumes_counters: vec![],
+                    node_name: Some("node-1".to_string()),
+                    node_selector: None,
+                    all_nodes: None,
+                    taints: vec![],
+                    binds_to_node: None,
+                    binding_conditions: vec![],
+                    binding_failure_conditions: vec![],
+                    allow_multiple_allocations: None,
+                    numa_node: Some(0),
+                    basic: None,
+                }],
+                per_device_node_selection: None,
+                shared_counters: vec![],
+            },
+        };
+        storage
+            .create("/registry/resourceslices/slice-node-1", &slice)
+            .await
+            .unwrap();
+
+        let claim = ResourceClaim {
+            api_version: "resource.k8s.io/v1".to_string(),
+            kind: "ResourceClaim".to_string(),
+            metadata: Some(rusternetes_common::resources::dra::ObjectMeta {
+                name: Some("gpu-claim".to_string()),
+                namespace: Some("default".to_string()),
+                ..Default::default()
+            }),
+            spec: ResourceClaimSpec {
+                devices: DeviceClaim::default(),
+            },
+            status: Some(ResourceClaimStatus {
+                allocation: Some(AllocationResult {
+                    devices: DeviceAllocationResult {
+                        results: vec![DeviceRequestAllocationResult {
+                            request: "gpu".to_string(),
+                            driver: "gpu.example.com".to_string(),
+                            pool: "node-1".to_string(),
+                            device: "gpu-0".to_string(),
+                        }],
+                        config: vec![],
+                    },
+                    node_selector: None,
+                }),
+                devices: vec![AllocatedDeviceStatus {
+                    device: "gpu-0".to_string(),
+                    driver: "gpu.example.com".to_string(),
+                    pool: "node-1".to_string(),
+                    share_id: None,
+                    conditions: vec![],
+                    data: None,
+                    network_data: None,
+                }],
+                reserved_for: vec![],
+                deallocation_requested: None,
+            }),
+        };
+        storage
+            .create("/registry/resourceclaims/default/gpu-claim", &claim)
+            .await
+            .unwrap();
+
+        let taint_rule = DeviceTaintRule {
+            api_version: "resource.k8s.io/v1".to_string(),
+            kind: "DeviceTaintRule".to_string(),
+            metadata: Some(rusternetes_common::resources::dra::ObjectMeta {
+                name: Some("drain-gpu-0".to_string()),
+                ..Default::default()
+            }),
+            spec: DeviceTaintRuleSpec {
+                device_selector: Some(DeviceTaintSelector {
+                    driver: Some("gpu.example.com".to_string()),
+                    device: Some("gpu-0".to_string()),
+                    ..Default::default()
+                }),
+                taint: DeviceTaint {
+                    key: "maintenance".to_string(),
+                    value: Some("true".to_string()),
+                    effect: DeviceTaintEffect::NoSchedule,
+                    time_added: None,
+                },
+            },
+            status: None,
+        };
+        storage
+            .create("/registry/devicetaintrules/drain-gpu-0", &taint_rule)
+            .await
+            .unwrap();
+
+        let mut pod = make_pending_pod("dra-pod", "default");
+        pod.spec.as_mut().unwrap().resource_claims = Some(vec![PodResourceClaim {
+            name: "gpu".to_string(),
+            resource_claim_name: Some("gpu-claim".to_string()),
+            resource_claim_template_name: None,
+        }]);
+
+        assert!(
+            !scheduler.check_dra_device_availability(&node, &pod).await,
+            "Untolerated DeviceTaintRule must prevent scheduling on tainted device"
+        );
+
+        // Adding a matching toleration to the claim allows scheduling
+        let mut tolerated_claim = claim;
+        tolerated_claim.spec.devices.requests = vec![DeviceRequest {
+            name: "gpu".to_string(),
+            exactly: Some(ExactDeviceRequest {
+                device_class_name: "gpu-class".to_string(),
+                selectors: vec![],
+                allocation_mode: None,
+                count: None,
+                admin_access: None,
+                tolerations: vec![DeviceToleration {
+                    key: "maintenance".to_string(),
+                    operator: Some(TolerationOperator::Equal),
+                    value: Some("true".to_string()),
+                    effect: DeviceTaintEffect::NoSchedule,
+                }],
+                capacity: None,
+            }),
+            first_available: vec![],
+        }];
+        storage
+            .update(
+                "/registry/resourceclaims/default/gpu-claim",
+                &tolerated_claim,
+            )
+            .await
+            .unwrap();
+
+        assert!(
+            scheduler.check_dra_device_availability(&node, &pod).await,
+            "Tolerated DeviceTaintRule must allow scheduling on tainted device"
         );
     }
 }

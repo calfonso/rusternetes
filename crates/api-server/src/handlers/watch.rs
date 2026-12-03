@@ -1423,6 +1423,7 @@ fn resource_type_to_kind_and_version(resource_type: &str, api_group: &str) -> (S
         "storageversionmigrations" => "StorageVersionMigration",
         "clustertrustbundles" => "ClusterTrustBundle",
         "podcertificaterequests" => "PodCertificateRequest",
+        "devicetaintrules" => "DeviceTaintRule",
         "flowschemas" => "FlowSchema",
         "prioritylevelconfigurations" => "PriorityLevelConfiguration",
         "servicecidrs" => "ServiceCIDR",
@@ -2036,6 +2037,22 @@ pub async fn watch_storageversionmigrations(
         auth_ctx,
         "storageversionmigrations",
         "storagemigration.k8s.io",
+        params,
+    )
+    .await
+}
+
+/// Watch devicetaintrules (cluster-scoped)
+pub async fn watch_devicetaintrules(
+    State(state): State<Arc<ApiServerState>>,
+    Extension(auth_ctx): Extension<AuthContext>,
+    Query(params): Query<WatchParams>,
+) -> Result<Response> {
+    watch_cluster_scoped_json(
+        state,
+        auth_ctx,
+        "devicetaintrules",
+        "resource.k8s.io",
         params,
     )
     .await

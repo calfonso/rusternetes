@@ -882,8 +882,20 @@ pub fn build_router(state: Arc<ApiServerState>, console_dir: Option<&Path>) -> R
             get(handlers::discovery::get_custom_metrics_v1beta2_resources),
         )
         .route(
+            "/apis/resource.k8s.io",
+            get(|| {
+                handlers::discovery::get_api_group(axum::extract::Path(
+                    "resource.k8s.io".to_string(),
+                ))
+            }),
+        )
+        .route(
             "/apis/resource.k8s.io/v1",
             get(handlers::discovery::get_resource_v1_resources),
+        )
+        .route(
+            "/apis/resource.k8s.io/v1alpha3",
+            get(handlers::discovery::get_resource_v1alpha3_resources),
         )
         .route(
             "/apis/storagemigration.k8s.io/v1",
@@ -2148,6 +2160,45 @@ pub fn build_router(state: Arc<ApiServerState>, console_dir: Option<&Path>) -> R
                 .patch(handlers::resourceslice::patch_resourceslice)
                 .delete(handlers::resourceslice::delete_resourceslice),
         )
+        // Resource API - DeviceTaintRules (cluster-scoped, v1 + v1alpha3)
+        .route(
+            "/apis/resource.k8s.io/v1/devicetaintrules",
+            get(handlers::devicetaintrule::list_devicetaintrules)
+                .post(handlers::devicetaintrule::create_devicetaintrule)
+                .delete(handlers::devicetaintrule::deletecollection_devicetaintrules),
+        )
+        .route(
+            "/apis/resource.k8s.io/v1/devicetaintrules/:name",
+            get(handlers::devicetaintrule::get_devicetaintrule)
+                .put(handlers::devicetaintrule::update_devicetaintrule)
+                .patch(handlers::devicetaintrule::patch_devicetaintrule)
+                .delete(handlers::devicetaintrule::delete_devicetaintrule),
+        )
+        .route(
+            "/apis/resource.k8s.io/v1/devicetaintrules/:name/status",
+            get(handlers::status::get_cluster_status)
+                .put(handlers::devicetaintrule::update_devicetaintrule_status)
+                .patch(handlers::status::update_cluster_status),
+        )
+        .route(
+            "/apis/resource.k8s.io/v1alpha3/devicetaintrules",
+            get(handlers::devicetaintrule::list_devicetaintrules)
+                .post(handlers::devicetaintrule::create_devicetaintrule)
+                .delete(handlers::devicetaintrule::deletecollection_devicetaintrules),
+        )
+        .route(
+            "/apis/resource.k8s.io/v1alpha3/devicetaintrules/:name",
+            get(handlers::devicetaintrule::get_devicetaintrule)
+                .put(handlers::devicetaintrule::update_devicetaintrule)
+                .patch(handlers::devicetaintrule::patch_devicetaintrule)
+                .delete(handlers::devicetaintrule::delete_devicetaintrule),
+        )
+        .route(
+            "/apis/resource.k8s.io/v1alpha3/devicetaintrules/:name/status",
+            get(handlers::status::get_cluster_status)
+                .put(handlers::devicetaintrule::update_devicetaintrule_status)
+                .patch(handlers::status::update_cluster_status),
+        )
         // StorageMigration v1 API - StorageVersionMigrations (cluster-scoped, KEP-4192 GA)
         .route(
             "/apis/storagemigration.k8s.io/v1/storageversionmigrations",
@@ -2598,6 +2649,14 @@ pub fn build_router(state: Arc<ApiServerState>, console_dir: Option<&Path>) -> R
         .route(
             "/apis/storagemigration.k8s.io/v1/watch/storageversionmigrations",
             get(handlers::watch::watch_storageversionmigrations),
+        )
+        .route(
+            "/apis/resource.k8s.io/v1/watch/devicetaintrules",
+            get(handlers::watch::watch_devicetaintrules),
+        )
+        .route(
+            "/apis/resource.k8s.io/v1alpha3/watch/devicetaintrules",
+            get(handlers::watch::watch_devicetaintrules),
         )
         .route(
             "/apis/policy/v1/watch/namespaces/:namespace/poddisruptionbudgets",
