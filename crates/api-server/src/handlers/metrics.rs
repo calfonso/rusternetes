@@ -16,14 +16,32 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use tracing::debug;
 
-/// Get metrics for a specific node.
+/// Get metrics for a specific node (metrics.k8s.io/v1beta1).
 /// Reads metrics published to storage by the kubelet.
 pub async fn get_node_metrics(
     State(state): State<Arc<ApiServerState>>,
     Extension(auth_ctx): Extension<AuthContext>,
     Path(name): Path<String>,
 ) -> Result<Json<NodeMetrics>> {
-    debug!("Getting node metrics: {}", name);
+    get_node_metrics_versioned(state, auth_ctx, name, "metrics.k8s.io/v1beta1").await
+}
+
+/// Get metrics for a specific node (metrics.k8s.io/v1, KEP-5207 GA).
+pub async fn get_node_metrics_v1(
+    State(state): State<Arc<ApiServerState>>,
+    Extension(auth_ctx): Extension<AuthContext>,
+    Path(name): Path<String>,
+) -> Result<Json<NodeMetrics>> {
+    get_node_metrics_versioned(state, auth_ctx, name, "metrics.k8s.io/v1").await
+}
+
+async fn get_node_metrics_versioned(
+    state: Arc<ApiServerState>,
+    auth_ctx: AuthContext,
+    name: String,
+    api_version: &str,
+) -> Result<Json<NodeMetrics>> {
+    debug!("Getting node metrics ({}): {}", api_version, name);
 
     let attrs = RequestAttributes::new(auth_ctx.user, "get", "nodes")
         .with_api_group("metrics.k8s.io")
@@ -46,14 +64,18 @@ pub async fn get_node_metrics(
         .get::<NodeMetrics>(&metrics_key)
         .await
     {
-        Ok(metrics) => Ok(Json(metrics)),
+        Ok(mut metrics) => {
+            metrics.api_version = api_version.to_string();
+            Ok(Json(metrics))
+        }
         Err(_) => {
             // No metrics yet — return zeros
             let mut usage = BTreeMap::new();
             usage.insert("cpu".to_string(), "0m".to_string());
             usage.insert("memory".to_string(), "0Mi".to_string());
+
             Ok(Json(NodeMetrics {
-                api_version: "metrics.k8s.io/v1beta1".to_string(),
+                api_version: api_version.to_string(),
                 kind: "NodeMetrics".to_string(),
                 metadata: NodeMetricsMetadata {
                     name,
@@ -67,13 +89,29 @@ pub async fn get_node_metrics(
     }
 }
 
-/// List metrics for all nodes.
+/// List metrics for all nodes (metrics.k8s.io/v1beta1).
 /// Reads metrics published to storage by the kubelets.
 pub async fn list_node_metrics(
     State(state): State<Arc<ApiServerState>>,
     Extension(auth_ctx): Extension<AuthContext>,
 ) -> Result<Json<List<NodeMetrics>>> {
-    debug!("Listing node metrics");
+    list_node_metrics_versioned(state, auth_ctx, "metrics.k8s.io/v1beta1").await
+}
+
+/// List metrics for all nodes (metrics.k8s.io/v1, KEP-5207 GA).
+pub async fn list_node_metrics_v1(
+    State(state): State<Arc<ApiServerState>>,
+    Extension(auth_ctx): Extension<AuthContext>,
+) -> Result<Json<List<NodeMetrics>>> {
+    list_node_metrics_versioned(state, auth_ctx, "metrics.k8s.io/v1").await
+}
+
+async fn list_node_metrics_versioned(
+    state: Arc<ApiServerState>,
+    auth_ctx: AuthContext,
+    api_version: &str,
+) -> Result<Json<List<NodeMetrics>>> {
+    debug!("Listing node metrics ({})", api_version);
 
     let attrs = RequestAttributes::new(auth_ctx.user, "list", "nodes")
         .with_api_group("metrics.k8s.io")
@@ -84,7 +122,7 @@ pub async fn list_node_metrics(
     }
 
     // Read all node metrics from storage
-    let metrics: Vec<NodeMetrics> = state
+    let mut metrics: Vec<NodeMetrics> = state
         .storage
         .as_ref()
         .list("/registry/metrics.k8s.io/nodes/")
@@ -102,7 +140,7 @@ pub async fn list_node_metrics(
             usage.insert("cpu".to_string(), "0m".to_string());
             usage.insert("memory".to_string(), "0Mi".to_string());
             metrics_list.push(NodeMetrics {
-                api_version: "metrics.k8s.io/v1beta1".to_string(),
+                api_version: api_version.to_string(),
                 kind: "NodeMetrics".to_string(),
                 metadata: NodeMetricsMetadata {
                     name: node.metadata.name.clone(),
@@ -113,21 +151,47 @@ pub async fn list_node_metrics(
                 usage,
             });
         }
-        let list = List::new("NodeMetricsList", "metrics.k8s.io/v1beta1", metrics_list);
+        let list = List::new("NodeMetricsList", api_version, metrics_list);
         return Ok(Json(list));
     }
 
-    let list = List::new("NodeMetricsList", "metrics.k8s.io/v1beta1", metrics);
+    for item in &mut metrics {
+        item.api_version = api_version.to_string();
+    }
+
+    let list = List::new("NodeMetricsList", api_version, metrics);
     Ok(Json(list))
 }
 
-/// Get metrics for a specific pod
+/// Get metrics for a specific pod (metrics.k8s.io/v1beta1)
 pub async fn get_pod_metrics(
     State(state): State<Arc<ApiServerState>>,
     Extension(auth_ctx): Extension<AuthContext>,
     Path((namespace, name)): Path<(String, String)>,
 ) -> Result<Json<PodMetrics>> {
-    debug!("Getting pod metrics: {}/{}", namespace, name);
+    get_pod_metrics_versioned(state, auth_ctx, namespace, name, "metrics.k8s.io/v1beta1").await
+}
+
+/// Get metrics for a specific pod (metrics.k8s.io/v1, KEP-5207 GA)
+pub async fn get_pod_metrics_v1(
+    State(state): State<Arc<ApiServerState>>,
+    Extension(auth_ctx): Extension<AuthContext>,
+    Path((namespace, name)): Path<(String, String)>,
+) -> Result<Json<PodMetrics>> {
+    get_pod_metrics_versioned(state, auth_ctx, namespace, name, "metrics.k8s.io/v1").await
+}
+
+async fn get_pod_metrics_versioned(
+    state: Arc<ApiServerState>,
+    auth_ctx: AuthContext,
+    namespace: String,
+    name: String,
+    api_version: &str,
+) -> Result<Json<PodMetrics>> {
+    debug!(
+        "Getting pod metrics ({}): {}/{}",
+        api_version, namespace, name
+    );
 
     // Check authorization
     let attrs = RequestAttributes::new(auth_ctx.user, "get", "pods")
@@ -188,7 +252,7 @@ pub async fn get_pod_metrics(
     }
 
     let metrics = PodMetrics {
-        api_version: "metrics.k8s.io/v1beta1".to_string(),
+        api_version: api_version.to_string(),
         kind: "PodMetrics".to_string(),
         metadata: PodMetricsMetadata {
             name,
@@ -203,13 +267,34 @@ pub async fn get_pod_metrics(
     Ok(Json(metrics))
 }
 
-/// List metrics for all pods in a namespace
+/// List metrics for all pods in a namespace (metrics.k8s.io/v1beta1)
 pub async fn list_pod_metrics(
     State(state): State<Arc<ApiServerState>>,
     Extension(auth_ctx): Extension<AuthContext>,
     Path(namespace): Path<String>,
 ) -> Result<Json<List<PodMetrics>>> {
-    debug!("Listing pod metrics in namespace: {}", namespace);
+    list_pod_metrics_versioned(state, auth_ctx, namespace, "metrics.k8s.io/v1beta1").await
+}
+
+/// List metrics for all pods in a namespace (metrics.k8s.io/v1, KEP-5207 GA)
+pub async fn list_pod_metrics_v1(
+    State(state): State<Arc<ApiServerState>>,
+    Extension(auth_ctx): Extension<AuthContext>,
+    Path(namespace): Path<String>,
+) -> Result<Json<List<PodMetrics>>> {
+    list_pod_metrics_versioned(state, auth_ctx, namespace, "metrics.k8s.io/v1").await
+}
+
+async fn list_pod_metrics_versioned(
+    state: Arc<ApiServerState>,
+    auth_ctx: AuthContext,
+    namespace: String,
+    api_version: &str,
+) -> Result<Json<List<PodMetrics>>> {
+    debug!(
+        "Listing pod metrics ({}) in namespace: {}",
+        api_version, namespace
+    );
 
     // Check authorization
     let attrs = RequestAttributes::new(auth_ctx.user, "list", "pods")
@@ -271,7 +356,7 @@ pub async fn list_pod_metrics(
         }
 
         let metrics = PodMetrics {
-            api_version: "metrics.k8s.io/v1beta1".to_string(),
+            api_version: api_version.to_string(),
             kind: "PodMetrics".to_string(),
             metadata: PodMetricsMetadata {
                 name: pod.metadata.name.clone(),
@@ -285,16 +370,35 @@ pub async fn list_pod_metrics(
         metrics_list.push(metrics);
     }
 
-    let list = List::new("PodMetricsList", "metrics.k8s.io/v1beta1", metrics_list);
+    let list = List::new("PodMetricsList", api_version, metrics_list);
     Ok(Json(list))
 }
 
-/// List metrics for all pods across all namespaces
+/// List metrics for all pods across all namespaces (metrics.k8s.io/v1beta1)
 pub async fn list_all_pod_metrics(
     State(state): State<Arc<ApiServerState>>,
     Extension(auth_ctx): Extension<AuthContext>,
 ) -> Result<Json<List<PodMetrics>>> {
-    debug!("Listing pod metrics across all namespaces");
+    list_all_pod_metrics_versioned(state, auth_ctx, "metrics.k8s.io/v1beta1").await
+}
+
+/// List metrics for all pods across all namespaces (metrics.k8s.io/v1, KEP-5207 GA)
+pub async fn list_all_pod_metrics_v1(
+    State(state): State<Arc<ApiServerState>>,
+    Extension(auth_ctx): Extension<AuthContext>,
+) -> Result<Json<List<PodMetrics>>> {
+    list_all_pod_metrics_versioned(state, auth_ctx, "metrics.k8s.io/v1").await
+}
+
+async fn list_all_pod_metrics_versioned(
+    state: Arc<ApiServerState>,
+    auth_ctx: AuthContext,
+    api_version: &str,
+) -> Result<Json<List<PodMetrics>>> {
+    debug!(
+        "Listing pod metrics ({}) across all namespaces",
+        api_version
+    );
 
     // Check authorization
     let attrs = RequestAttributes::new(auth_ctx.user, "list", "pods")
@@ -361,7 +465,7 @@ pub async fn list_all_pod_metrics(
             }
 
             let metrics = PodMetrics {
-                api_version: "metrics.k8s.io/v1beta1".to_string(),
+                api_version: api_version.to_string(),
                 kind: "PodMetrics".to_string(),
                 metadata: PodMetricsMetadata {
                     name: pod.metadata.name.clone(),
@@ -376,7 +480,7 @@ pub async fn list_all_pod_metrics(
         }
     }
 
-    let list = List::new("PodMetricsList", "metrics.k8s.io/v1beta1", metrics_list);
+    let list = List::new("PodMetricsList", api_version, metrics_list);
     Ok(Json(list))
 }
 

@@ -189,7 +189,7 @@ pub async fn get_api_groups(
 ) -> Response {
     if let Some(disc_version) = aggregated_discovery_version(&headers) {
         // Return aggregated discovery format for /apis with inline resources
-        // Build groups, handling autoscaling specially (v1 + v2)
+        // Build groups, handling multi-version groups specially
         let mut groups: Vec<serde_json::Value> = Vec::new();
         let mut seen_groups: std::collections::HashSet<String> = std::collections::HashSet::new();
         for (name, version) in get_api_group_names() {
@@ -197,8 +197,8 @@ pub async fn get_api_groups(
                 continue;
             }
             seen_groups.insert(name.to_string());
-            let versions = if name == "autoscaling" {
-                vec![
+            let versions = match name {
+                "autoscaling" => vec![
                     serde_json::json!({
                         "version": "v2",
                         "resources": get_aggregated_resources_for_group("autoscaling", "v2"),
@@ -209,13 +209,24 @@ pub async fn get_api_groups(
                         "resources": get_aggregated_resources_for_group("autoscaling", "v1"),
                         "freshness": "Current"
                     }),
-                ]
-            } else {
-                vec![serde_json::json!({
+                ],
+                "metrics.k8s.io" => vec![
+                    serde_json::json!({
+                        "version": "v1",
+                        "resources": get_aggregated_resources_for_group("metrics.k8s.io", "v1"),
+                        "freshness": "Current"
+                    }),
+                    serde_json::json!({
+                        "version": "v1beta1",
+                        "resources": get_aggregated_resources_for_group("metrics.k8s.io", "v1beta1"),
+                        "freshness": "Current"
+                    }),
+                ],
+                _ => vec![serde_json::json!({
                     "version": version,
                     "resources": get_aggregated_resources_for_group(name, version),
                     "freshness": "Current"
-                })]
+                })],
             };
             groups.push(serde_json::json!({
                 "metadata": { "name": name },
@@ -572,16 +583,22 @@ pub async fn get_api_groups(
                 version: "v1".to_string(),
             },
         },
-        // metrics.k8s.io API group
+        // metrics.k8s.io API group (KEP-5207 GA: v1 preferred alongside v1beta1)
         APIGroup {
             name: "metrics.k8s.io".to_string(),
-            versions: vec![GroupVersionForDiscovery {
-                group_version: "metrics.k8s.io/v1beta1".to_string(),
-                version: "v1beta1".to_string(),
-            }],
+            versions: vec![
+                GroupVersionForDiscovery {
+                    group_version: "metrics.k8s.io/v1".to_string(),
+                    version: "v1".to_string(),
+                },
+                GroupVersionForDiscovery {
+                    group_version: "metrics.k8s.io/v1beta1".to_string(),
+                    version: "v1beta1".to_string(),
+                },
+            ],
             preferred_version: GroupVersionForDiscovery {
-                group_version: "metrics.k8s.io/v1beta1".to_string(),
-                version: "v1beta1".to_string(),
+                group_version: "metrics.k8s.io/v1".to_string(),
+                version: "v1".to_string(),
             },
         },
         // custom.metrics.k8s.io API group
@@ -763,7 +780,7 @@ fn get_api_group_names() -> Vec<(&'static str, &'static str)> {
         ("authorization.k8s.io", "v1"),
         ("autoscaling", "v2"),
         ("policy", "v1"),
-        ("metrics.k8s.io", "v1beta1"),
+        ("metrics.k8s.io", "v1"),
         ("custom.metrics.k8s.io", "v1beta2"),
         ("resource.k8s.io", "v1"),
         ("storagemigration.k8s.io", "v1"),
@@ -1430,9 +1447,9 @@ pub async fn get_api_group(
     let found = groups.iter().find(|(name, _)| *name == group.as_str());
 
     if let Some((name, version)) = found {
-        // autoscaling has both v1 and v2
-        let versions = if *name == "autoscaling" {
-            vec![
+        // Multi-version groups (preferred version listed first)
+        let versions = match *name {
+            "autoscaling" => vec![
                 GroupVersionForDiscovery {
                     group_version: format!("{}/v2", name),
                     version: "v2".to_string(),
@@ -1441,12 +1458,21 @@ pub async fn get_api_group(
                     group_version: format!("{}/v1", name),
                     version: "v1".to_string(),
                 },
-            ]
-        } else {
-            vec![GroupVersionForDiscovery {
+            ],
+            "metrics.k8s.io" => vec![
+                GroupVersionForDiscovery {
+                    group_version: format!("{}/v1", name),
+                    version: "v1".to_string(),
+                },
+                GroupVersionForDiscovery {
+                    group_version: format!("{}/v1beta1", name),
+                    version: "v1beta1".to_string(),
+                },
+            ],
+            _ => vec![GroupVersionForDiscovery {
                 group_version: format!("{}/{}", name, version),
                 version: version.to_string(),
-            }]
+            }],
         };
         let preferred = versions[0].clone();
         let api_group = APIGroup {
@@ -3326,6 +3352,14 @@ pub async fn get_authorization_v1_resources() -> (StatusCode, Json<APIResourceLi
     (StatusCode::OK, Json(resource_list))
 }
 
+/// GET /apis/metrics.k8s.io/v1
+/// Returns the list of resources available in the metrics.k8s.io/v1 API (KEP-5207 GA)
+pub async fn get_metrics_v1_resources() -> (StatusCode, Json<APIResourceList>) {
+    let (_, Json(mut resource_list)) = get_metrics_v1beta1_resources().await;
+    resource_list.group_version = "metrics.k8s.io/v1".to_string();
+    (StatusCode::OK, Json(resource_list))
+}
+
 /// GET /apis/metrics.k8s.io/v1beta1
 /// Returns the list of resources available in the metrics.k8s.io/v1beta1 API
 pub async fn get_metrics_v1beta1_resources() -> (StatusCode, Json<APIResourceList>) {
@@ -4145,5 +4179,31 @@ mod tests {
             sub_names.contains(&"log"),
             "pods should have log subresource"
         );
+    }
+
+    #[tokio::test]
+    async fn test_metrics_v1_discovery_preferred_version() {
+        let (status, Json(v1_list)) = get_metrics_v1_resources().await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(v1_list.group_version, "metrics.k8s.io/v1");
+        assert_eq!(v1_list.resources.len(), 2);
+
+        let (status, Json(v1beta1_list)) = get_metrics_v1beta1_resources().await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(v1beta1_list.group_version, "metrics.k8s.io/v1beta1");
+        assert_eq!(v1beta1_list.resources.len(), 2);
+
+        let response = get_api_group(axum::extract::Path("metrics.k8s.io".to_string())).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let group: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            group["preferredVersion"]["groupVersion"],
+            "metrics.k8s.io/v1"
+        );
+        assert_eq!(group["versions"][0]["version"], "v1");
+        assert_eq!(group["versions"][1]["version"], "v1beta1");
     }
 }
