@@ -1039,6 +1039,7 @@ pub async fn inject_service_account_token<S: Storage>(
                     secret: None,
                     downward_api: None,
                     cluster_trust_bundle: None,
+                    pod_certificate: None,
                 },
                 // Source 2: ConfigMap kube-root-ca.crt — provides ca.crt
                 rusternetes_common::resources::VolumeProjection {
@@ -1055,6 +1056,7 @@ pub async fn inject_service_account_token<S: Storage>(
                     secret: None,
                     downward_api: None,
                     cluster_trust_bundle: None,
+                    pod_certificate: None,
                 },
                 // Source 3: DownwardAPI — provides namespace
                 rusternetes_common::resources::VolumeProjection {
@@ -1073,6 +1075,7 @@ pub async fn inject_service_account_token<S: Storage>(
                         }]),
                     }),
                     cluster_trust_bundle: None,
+                    pod_certificate: None,
                 },
             ]),
             default_mode: Some(0o644),

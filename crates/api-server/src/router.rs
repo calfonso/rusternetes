@@ -802,8 +802,20 @@ pub fn build_router(state: Arc<ApiServerState>, console_dir: Option<&Path>) -> R
             get(handlers::discovery::get_flowcontrol_v1_resources),
         )
         .route(
+            "/apis/certificates.k8s.io",
+            get(|| {
+                handlers::discovery::get_api_group(axum::extract::Path(
+                    "certificates.k8s.io".to_string(),
+                ))
+            }),
+        )
+        .route(
             "/apis/certificates.k8s.io/v1",
             get(handlers::discovery::get_certificates_v1_resources),
+        )
+        .route(
+            "/apis/certificates.k8s.io/v1beta1",
+            get(handlers::discovery::get_certificates_v1beta1_resources),
         )
         .route(
             "/apis/snapshot.storage.k8s.io/v1",
@@ -1850,6 +1862,93 @@ pub fn build_router(state: Arc<ApiServerState>, console_dir: Option<&Path>) -> R
                 .put(handlers::certificates::approve_certificate_signing_request)
                 .patch(handlers::certificates::patch_certificate_signing_request),
         )
+        // Certificates API - ClusterTrustBundles (cluster-scoped, v1 + v1beta1 + v1alpha1)
+        .route(
+            "/apis/certificates.k8s.io/v1/clustertrustbundles",
+            get(handlers::certificates::list_cluster_trust_bundles)
+                .post(handlers::certificates::create_cluster_trust_bundle)
+                .delete(handlers::certificates::deletecollection_clustertrustbundles),
+        )
+        .route(
+            "/apis/certificates.k8s.io/v1/clustertrustbundles/:name",
+            get(handlers::certificates::get_cluster_trust_bundle)
+                .put(handlers::certificates::update_cluster_trust_bundle)
+                .patch(handlers::certificates::patch_cluster_trust_bundle)
+                .delete(handlers::certificates::delete_cluster_trust_bundle),
+        )
+        .route(
+            "/apis/certificates.k8s.io/v1beta1/clustertrustbundles",
+            get(handlers::certificates::list_cluster_trust_bundles)
+                .post(handlers::certificates::create_cluster_trust_bundle)
+                .delete(handlers::certificates::deletecollection_clustertrustbundles),
+        )
+        .route(
+            "/apis/certificates.k8s.io/v1beta1/clustertrustbundles/:name",
+            get(handlers::certificates::get_cluster_trust_bundle)
+                .put(handlers::certificates::update_cluster_trust_bundle)
+                .patch(handlers::certificates::patch_cluster_trust_bundle)
+                .delete(handlers::certificates::delete_cluster_trust_bundle),
+        )
+        .route(
+            "/apis/certificates.k8s.io/v1alpha1/clustertrustbundles",
+            get(handlers::certificates::list_cluster_trust_bundles)
+                .post(handlers::certificates::create_cluster_trust_bundle)
+                .delete(handlers::certificates::deletecollection_clustertrustbundles),
+        )
+        .route(
+            "/apis/certificates.k8s.io/v1alpha1/clustertrustbundles/:name",
+            get(handlers::certificates::get_cluster_trust_bundle)
+                .put(handlers::certificates::update_cluster_trust_bundle)
+                .patch(handlers::certificates::patch_cluster_trust_bundle)
+                .delete(handlers::certificates::delete_cluster_trust_bundle),
+        )
+        // Certificates API - PodCertificateRequests (namespace-scoped, v1 + v1beta1)
+        .route(
+            "/apis/certificates.k8s.io/v1/namespaces/:namespace/podcertificaterequests",
+            get(handlers::certificates::list_pod_certificate_requests)
+                .post(handlers::certificates::create_pod_certificate_request)
+                .delete(handlers::certificates::deletecollection_podcertificaterequests),
+        )
+        .route(
+            "/apis/certificates.k8s.io/v1/namespaces/:namespace/podcertificaterequests/:name",
+            get(handlers::certificates::get_pod_certificate_request)
+                .put(handlers::certificates::update_pod_certificate_request)
+                .patch(handlers::certificates::patch_pod_certificate_request)
+                .delete(handlers::certificates::delete_pod_certificate_request),
+        )
+        .route(
+            "/apis/certificates.k8s.io/v1/namespaces/:namespace/podcertificaterequests/:name/status",
+            get(handlers::certificates::get_pod_certificate_request_status)
+                .put(handlers::certificates::update_pod_certificate_request_status)
+                .patch(handlers::status::update_status),
+        )
+        .route(
+            "/apis/certificates.k8s.io/v1/podcertificaterequests",
+            get(handlers::certificates::list_all_pod_certificate_requests),
+        )
+        .route(
+            "/apis/certificates.k8s.io/v1beta1/namespaces/:namespace/podcertificaterequests",
+            get(handlers::certificates::list_pod_certificate_requests)
+                .post(handlers::certificates::create_pod_certificate_request)
+                .delete(handlers::certificates::deletecollection_podcertificaterequests),
+        )
+        .route(
+            "/apis/certificates.k8s.io/v1beta1/namespaces/:namespace/podcertificaterequests/:name",
+            get(handlers::certificates::get_pod_certificate_request)
+                .put(handlers::certificates::update_pod_certificate_request)
+                .patch(handlers::certificates::patch_pod_certificate_request)
+                .delete(handlers::certificates::delete_pod_certificate_request),
+        )
+        .route(
+            "/apis/certificates.k8s.io/v1beta1/namespaces/:namespace/podcertificaterequests/:name/status",
+            get(handlers::certificates::get_pod_certificate_request_status)
+                .put(handlers::certificates::update_pod_certificate_request_status)
+                .patch(handlers::status::update_status),
+        )
+        .route(
+            "/apis/certificates.k8s.io/v1beta1/podcertificaterequests",
+            get(handlers::certificates::list_all_pod_certificate_requests),
+        )
         // Discovery API - EndpointSlices (namespace-scoped)
         .route(
             "/apis/discovery.k8s.io/v1/namespaces/:namespace/endpointslices",
@@ -2489,6 +2588,30 @@ pub fn build_router(state: Arc<ApiServerState>, console_dir: Option<&Path>) -> R
         .route(
             "/apis/certificates.k8s.io/v1/watch/certificatesigningrequests",
             get(handlers::watch::watch_certificatesigningrequests),
+        )
+        .route(
+            "/apis/certificates.k8s.io/v1/watch/clustertrustbundles",
+            get(handlers::watch::watch_clustertrustbundles),
+        )
+        .route(
+            "/apis/certificates.k8s.io/v1/watch/namespaces/:namespace/podcertificaterequests",
+            get(handlers::watch::watch_podcertificaterequests),
+        )
+        .route(
+            "/apis/certificates.k8s.io/v1/watch/podcertificaterequests",
+            get(handlers::watch::watch_podcertificaterequests_all),
+        )
+        .route(
+            "/apis/certificates.k8s.io/v1beta1/watch/clustertrustbundles",
+            get(handlers::watch::watch_clustertrustbundles),
+        )
+        .route(
+            "/apis/certificates.k8s.io/v1beta1/watch/namespaces/:namespace/podcertificaterequests",
+            get(handlers::watch::watch_podcertificaterequests),
+        )
+        .route(
+            "/apis/certificates.k8s.io/v1beta1/watch/podcertificaterequests",
+            get(handlers::watch::watch_podcertificaterequests_all),
         )
         .route(
             "/apis/flowcontrol.apiserver.k8s.io/v1/watch/flowschemas",

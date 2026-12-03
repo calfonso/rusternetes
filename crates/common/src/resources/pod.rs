@@ -935,6 +935,55 @@ pub struct VolumeProjection {
     pub downward_api: Option<DownwardAPIProjection>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cluster_trust_bundle: Option<ClusterTrustBundleProjection>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pod_certificate: Option<PodCertificateProjection>,
+}
+
+/// A key and certificate issued for the pod by the named signer.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PodCertificateProjection {
+    #[serde(default)]
+    pub signer_name: String,
+    #[serde(default)]
+    pub key_type: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_expiration_seconds: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub credential_bundle_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub key_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub certificate_chain_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub user_annotations: Option<std::collections::HashMap<String, String>>,
+}
+
+impl PodCertificateProjection {
+    pub const MIN_EXPIRATION_SECONDS: i32 = 3_600;
+    pub const DEFAULT_EXPIRATION_SECONDS: i32 = 86_400;
+    pub const MAX_EXPIRATION_SECONDS: i32 = 7_862_400;
+
+    pub fn paths(&self) -> [Option<&str>; 3] {
+        [
+            self.credential_bundle_path.as_deref(),
+            self.key_path.as_deref(),
+            self.certificate_chain_path.as_deref(),
+        ]
+        .map(|path| path.filter(|path| !path.is_empty()))
+    }
+}
+
+pub fn valid_projection_path(path: &str) -> bool {
+    !path.is_empty()
+        && !path.contains(['\0', ':'])
+        && !path
+            .split('/')
+            .next()
+            .is_some_and(|part| part.starts_with(".."))
+        && std::path::Path::new(path)
+            .components()
+            .all(|part| matches!(part, std::path::Component::Normal(_)))
 }
 
 /// SecretProjection adapts a Secret into a projected volume

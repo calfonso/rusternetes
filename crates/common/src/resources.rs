@@ -71,7 +71,9 @@ pub use binding::Binding;
 pub use certificates::{
     CertificateSigningRequest, CertificateSigningRequestCondition,
     CertificateSigningRequestConditionType, CertificateSigningRequestSpec,
-    CertificateSigningRequestStatus, KeyUsage,
+    CertificateSigningRequestStatus, ClusterTrustBundle, ClusterTrustBundleSpec, KeyUsage,
+    PodCertificateRequest, PodCertificateRequestCondition, PodCertificateRequestSpec,
+    PodCertificateRequestStatus,
 };
 pub use componentstatus::{ComponentCondition, ComponentStatus};
 pub use config_and_secret::{ConfigMap, Secret};
@@ -149,12 +151,12 @@ pub use pod::{
     HostPathVolumeSource, ImageVolumeSource, KeyToPath, Lifecycle, LifecycleHandler, NodeAffinity,
     NodeSelector, NodeSelectorRequirement, NodeSelectorTerm, ObjectFieldSelector,
     PersistentVolumeClaimTemplate, PersistentVolumeClaimVolumeSource, Pod, PodAffinity,
-    PodAffinityTerm, PodAntiAffinity, PodCondition, PodIP, PodSpec, PodStatus,
-    PreferredSchedulingTerm, Probe, ProjectedVolumeSource, ResourceFieldSelector, ResourceHealth,
-    ResourceStatus, SeccompProfile, SecretEnvSource, SecretKeySelector, SecretProjection,
-    SecretVolumeSource, SecurityContext, ServiceAccountTokenProjection, SleepAction,
-    TCPSocketAction, Toleration, TopologySpreadConstraint, Volume, VolumeDevice, VolumeMount,
-    VolumeProjection, WeightedPodAffinityTerm,
+    PodAffinityTerm, PodAntiAffinity, PodCertificateProjection, PodCondition, PodIP, PodSpec,
+    PodStatus, PreferredSchedulingTerm, Probe, ProjectedVolumeSource, ResourceFieldSelector,
+    ResourceHealth, ResourceStatus, SeccompProfile, SecretEnvSource, SecretKeySelector,
+    SecretProjection, SecretVolumeSource, SecurityContext, ServiceAccountTokenProjection,
+    SleepAction, TCPSocketAction, Toleration, TopologySpreadConstraint, Volume, VolumeDevice,
+    VolumeMount, VolumeProjection, WeightedPodAffinityTerm,
 };
 pub use policy::{
     IntOrString, LimitRange, LimitRangeItem, LimitRangeSpec, PodDisruptionBudget,

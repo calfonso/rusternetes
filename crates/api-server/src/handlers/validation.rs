@@ -1198,4 +1198,50 @@ mod tests {
             FieldValidationMode::Strict
         );
     }
+
+    #[test]
+    fn strict_decode_accepts_certificate_projections_but_not_unknown_fields() {
+        use rusternetes_common::resources::Pod;
+
+        let mut body = serde_json::json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": {"name": "identity"},
+            "spec": {
+                "containers": [{"name": "app", "image": "example"}],
+                "volumes": [{"name": "tls", "projected": {"sources": [
+                    {"podCertificate": {
+                        "signerName": "example.test/signer",
+                        "keyType": "ED25519",
+                        "maxExpirationSeconds": 3600,
+                        "credentialBundlePath": "bundle.pem",
+                        "keyPath": "key.pem",
+                        "certificateChainPath": "chain.pem",
+                        "userAnnotations": {"example.test/policy": "strict"}
+                    }},
+                    {"clusterTrustBundle": {
+                        "signerName": "example.test/signer",
+                        "labelSelector": {},
+                        "optional": true,
+                        "path": "ca.pem"
+                    }}
+                ]}}]
+            }
+        });
+        let mut params = HashMap::new();
+        params.insert("fieldValidation".to_string(), "Strict".to_string());
+        let typed: Pod = serde_json::from_value(body.clone()).unwrap();
+
+        assert!(
+            validate_strict_fields(&params, &serde_json::to_vec(&body).unwrap(), &typed)
+                .unwrap()
+                .is_empty()
+        );
+
+        body["spec"]["volumes"][0]["projected"]["sources"][0]["podCertificate"]["maxExpiry"] =
+            3600.into();
+        let error = validate_strict_fields(&params, &serde_json::to_vec(&body).unwrap(), &typed)
+            .unwrap_err();
+        assert!(error.to_string().contains("podCertificate.maxExpiry"));
+    }
 }
