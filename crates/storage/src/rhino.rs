@@ -287,18 +287,42 @@ impl<B: Backend + Send + Sync + 'static> Storage for RhinoStorage<B> {
     }
 
     async fn delete(&self, key: &str) -> Result<()> {
-        let (_rev, _prev_kv, succeeded) = self
-            .backend
-            .delete(key, 0)
-            .await
-            .map_err(|e| Error::Storage(format!("Failed to delete resource: {}", e)))?;
+        let mut create_revision = None;
 
-        if !succeeded {
-            return Err(Error::NotFound(key.to_string()));
+        for attempt in 0..=5 {
+            let (_, current) = self.backend.get(key, "", 1, 0, false).await.map_err(|e| {
+                Error::Storage(format!("Failed to read resource for deletion: {e}"))
+            })?;
+            let Some(current) = current else {
+                return Err(Error::NotFound(key.to_string()));
+            };
+            if *create_revision.get_or_insert(current.create_revision) != current.create_revision {
+                return Err(Error::Conflict(format!("Resource was replaced: {key}")));
+            }
+
+            let (_, previous, succeeded) = self
+                .backend
+                .delete(key, current.mod_revision)
+                .await
+                .map_err(|e| Error::Storage(format!("Failed to delete resource: {e}")))?;
+            if succeeded {
+                debug!("Deleted resource at key: {}", key);
+                return Ok(());
+            }
+            if previous.is_none() {
+                return Err(Error::NotFound(key.to_string()));
+            }
+
+            // A competing update may win the revision check. It does not
+            // mean the original resource has disappeared.
+            if attempt < 5 {
+                tokio::time::sleep(Duration::from_millis(1 << attempt)).await;
+            }
         }
 
-        debug!("Deleted resource at key: {}", key);
-        Ok(())
+        Err(Error::Conflict(format!(
+            "Resource changed during deletion: {key}"
+        )))
     }
 
     async fn list<T>(&self, prefix: &str) -> Result<Vec<T>>
@@ -473,5 +497,29 @@ impl<B: Backend + Send + Sync + 'static> AuthzStorage for RhinoStorage<B> {
         };
 
         Storage::list(self, &prefix).await
+    }
+}
+
+#[cfg(all(test, feature = "sqlite"))]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn delete_removes_existing_key_and_reports_not_found_when_absent() {
+        let dir = std::env::temp_dir().join(format!("rusternetes-rhino-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("rhino-delete.db");
+        let storage = RhinoStorage::new(db.to_str().unwrap()).await.unwrap();
+        let key = "/registry/configmaps/default/test";
+
+        storage
+            .create(key, &json!({"metadata": {"name": "test"}}))
+            .await
+            .unwrap();
+        storage.delete(key).await.unwrap();
+
+        assert!(matches!(storage.delete(key).await, Err(Error::NotFound(_))));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

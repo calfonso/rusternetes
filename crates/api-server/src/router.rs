@@ -15,6 +15,48 @@ use tower_http::services::{ServeDir, ServeFile};
 use tower_http::trace::TraceLayer;
 use tracing::{debug, info, warn};
 
+pub(crate) fn delete_options(
+    body: &[u8],
+) -> rusternetes_common::Result<rusternetes_common::deletion::DeleteOptions> {
+    if body.is_empty() {
+        return Ok(rusternetes_common::deletion::DeleteOptions {
+            grace_period_seconds: None,
+            propagation_policy: None,
+            ..Default::default()
+        });
+    }
+    serde_json::from_slice(body)
+        .map_err(|e| rusternetes_common::Error::BadRequest(format!("invalid DeleteOptions: {e}")))
+}
+
+pub(crate) fn check_delete_preconditions(
+    metadata: &rusternetes_common::types::ObjectMeta,
+    options: &rusternetes_common::deletion::DeleteOptions,
+) -> rusternetes_common::Result<()> {
+    if let Some(preconditions) = &options.preconditions {
+        for (field, required, actual) in [
+            (
+                "uid",
+                preconditions.uid.as_deref(),
+                Some(metadata.uid.as_str()),
+            ),
+            (
+                "resourceVersion",
+                preconditions.resource_version.as_deref(),
+                metadata.resource_version.as_deref(),
+            ),
+        ] {
+            if required.is_some() && required != actual {
+                return Err(rusternetes_common::Error::Conflict(format!(
+                    "precondition failed for {}: {field} must be {required:?}, is {actual:?}",
+                    metadata.name
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Fallback handler for custom resources defined by CRDs
 /// This handler is called for any route not matched by the static routes
 /// It checks if the request matches a CRD and routes to the appropriate handler
@@ -952,7 +994,7 @@ pub fn build_router(state: Arc<ApiServerState>, console_dir: Option<&Path>) -> R
         )
         .route(
             "/api/v1/namespaces/:name/finalize",
-            put(handlers::namespace::update),
+            put(handlers::namespace::finalize),
         )
         // Watch namespaces (cluster-scoped)
         .route(
@@ -1028,6 +1070,7 @@ pub fn build_router(state: Arc<ApiServerState>, console_dir: Option<&Path>) -> R
         .route(
             "/api/v1/namespaces/:namespace/pods/:name/proxy",
             get(handlers::proxy::proxy_pod_root)
+                .options(handlers::proxy::proxy_pod_root)
                 .post(handlers::proxy::proxy_pod_root)
                 .put(handlers::proxy::proxy_pod_root)
                 .patch(handlers::proxy::proxy_pod_root)
@@ -1036,6 +1079,7 @@ pub fn build_router(state: Arc<ApiServerState>, console_dir: Option<&Path>) -> R
         .route(
             "/api/v1/namespaces/:namespace/pods/:name/proxy/",
             get(handlers::proxy::proxy_pod_root)
+                .options(handlers::proxy::proxy_pod_root)
                 .post(handlers::proxy::proxy_pod_root)
                 .put(handlers::proxy::proxy_pod_root)
                 .patch(handlers::proxy::proxy_pod_root)
@@ -1044,6 +1088,7 @@ pub fn build_router(state: Arc<ApiServerState>, console_dir: Option<&Path>) -> R
         .route(
             "/api/v1/namespaces/:namespace/pods/:name/proxy/*path",
             get(handlers::proxy::proxy_pod)
+                .options(handlers::proxy::proxy_pod)
                 .post(handlers::proxy::proxy_pod)
                 .put(handlers::proxy::proxy_pod)
                 .patch(handlers::proxy::proxy_pod)
@@ -1080,6 +1125,7 @@ pub fn build_router(state: Arc<ApiServerState>, console_dir: Option<&Path>) -> R
         .route(
             "/api/v1/namespaces/:namespace/services/:name/proxy",
             get(handlers::proxy::proxy_service_root)
+                .options(handlers::proxy::proxy_service_root)
                 .post(handlers::proxy::proxy_service_root)
                 .put(handlers::proxy::proxy_service_root)
                 .patch(handlers::proxy::proxy_service_root)
@@ -1088,6 +1134,7 @@ pub fn build_router(state: Arc<ApiServerState>, console_dir: Option<&Path>) -> R
         .route(
             "/api/v1/namespaces/:namespace/services/:name/proxy/",
             get(handlers::proxy::proxy_service_root)
+                .options(handlers::proxy::proxy_service_root)
                 .post(handlers::proxy::proxy_service_root)
                 .put(handlers::proxy::proxy_service_root)
                 .patch(handlers::proxy::proxy_service_root)
@@ -1096,6 +1143,7 @@ pub fn build_router(state: Arc<ApiServerState>, console_dir: Option<&Path>) -> R
         .route(
             "/api/v1/namespaces/:namespace/services/:name/proxy/*path",
             get(handlers::proxy::proxy_service)
+                .options(handlers::proxy::proxy_service)
                 .post(handlers::proxy::proxy_service)
                 .put(handlers::proxy::proxy_service)
                 .patch(handlers::proxy::proxy_service)
@@ -2843,6 +2891,355 @@ pub fn build_router(state: Arc<ApiServerState>, console_dir: Option<&Path>) -> R
     ))
     .layer(TraceLayer::new_for_http())
     .with_state(state)
+}
+
+#[cfg(test)]
+mod parity_tests {
+    use super::*;
+    use axum::body::Body;
+    use rusternetes_storage::StorageBackend;
+    use serde_json::{json, Value};
+    use tower::ServiceExt;
+
+    fn setup() -> (Arc<ApiServerState>, Router) {
+        let state = Arc::new(ApiServerState::new(
+            Arc::new(StorageBackend::new_memory()),
+            Arc::new(rusternetes_common::auth::TokenManager::new(b"test")),
+            Arc::new(rusternetes_common::authz::AlwaysAllowAuthorizer),
+            Arc::new(rusternetes_common::observability::MetricsRegistry::new()),
+            true,
+        ));
+        (state.clone(), build_router(state, None))
+    }
+
+    async fn request(app: &Router, method: Method, uri: &str, body: Value) -> (StatusCode, Value) {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri(uri)
+                    .header("content-type", "application/merge-patch+json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        (status, value)
+    }
+
+    #[tokio::test]
+    async fn pod_subresources_allow_only_their_fields() {
+        let (state, app) = setup();
+        let uri = "/api/v1/namespaces/default/pods/test";
+        let base = json!({
+            "apiVersion": "v1", "kind": "Pod", "metadata": { "name": "test", "namespace": "default" },
+            "spec": { "containers": [{"name": "main", "image": "pause", "resources": {"requests": {"cpu": "10m"}}}] },
+            "status": { "phase": "Running" }
+        });
+        state
+            .storage
+            .create("/registry/pods/default/test", &base)
+            .await
+            .unwrap();
+
+        let mut resize = base;
+        resize["spec"]["containers"][0]["resources"]["requests"]["cpu"] = json!("20m");
+        let (status, pod) = request(&app, Method::PUT, &format!("{uri}/resize"), resize).await;
+        assert_eq!(status, StatusCode::OK, "{pod}");
+        assert_eq!(
+            pod["spec"]["containers"][0]["resources"]["requests"]["cpu"],
+            "20m"
+        );
+        assert_eq!(pod["status"]["resize"], "Proposed");
+
+        let debug = json!({"spec": {"ephemeralContainers": [{"name": "debug", "image": "pause"}]}});
+        let (status, pod) = request(
+            &app,
+            Method::PATCH,
+            &format!("{uri}/ephemeralcontainers"),
+            debug,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{pod}");
+        assert_eq!(pod["spec"]["ephemeralContainers"][0]["name"], "debug");
+
+        let unrelated = json!({"spec": {"hostname": "changed"}});
+        let (status, _) = request(&app, Method::PATCH, &format!("{uri}/resize"), unrelated).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        let removal = json!({"spec": {"ephemeralContainers": []}});
+        let (status, _) = request(
+            &app,
+            Method::PATCH,
+            &format!("{uri}/ephemeralcontainers"),
+            removal,
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    }
+
+    #[tokio::test]
+    async fn pod_validation_rejects_git_repo_and_allows_a_dotted_hostname() {
+        let (_, app) = setup();
+        let uri = "/api/v1/namespaces/default/pods?dryRun=All";
+        let mut pod = json!({
+            "apiVersion": "v1", "kind": "Pod", "metadata": {"name": "test"},
+            "spec": {"hostname": "1.test.example", "containers": [{"name": "main", "image": "pause"}]}
+        });
+        let (status, content) = request(&app, Method::POST, uri, pod.clone()).await;
+        assert_eq!(status, StatusCode::CREATED, "{content}");
+
+        pod["spec"]["subdomain"] = json!("example");
+        let (status, _) = request(&app, Method::POST, uri, pod.clone()).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        pod["spec"].as_object_mut().unwrap().remove("subdomain");
+        pod["spec"]["volumes"] =
+            json!([{"name": "repo", "gitRepo": {"repository": "https://example.invalid/repo"}}]);
+        let (status, error) = request(&app, Method::POST, uri, pod).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(error["message"]
+            .as_str()
+            .unwrap()
+            .contains("spec.volumes[0].gitRepo"));
+    }
+
+    #[tokio::test]
+    async fn force_delete_checks_uid_and_version_and_respects_finalizers() {
+        let (state, app) = setup();
+        let uri = "/api/v1/namespaces/default/pods/test";
+        let key = "/registry/pods/default/test";
+        let pod = json!({
+            "apiVersion": "v1", "kind": "Pod", "metadata": { "name": "test", "namespace": "default",
+                "uid": "original", "resourceVersion": "42", "finalizers": ["example.invalid/hold"] },
+            "spec": { "containers": [{"name": "main", "image": "pause"}] }
+        });
+        state.storage.create(key, &pod).await.unwrap();
+
+        for precondition in [json!({"uid": "wrong"}), json!({"resourceVersion": "wrong"})] {
+            let (status, _) = request(
+                &app,
+                Method::DELETE,
+                uri,
+                json!({
+                    "gracePeriodSeconds": 0, "preconditions": precondition
+                }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CONFLICT);
+        }
+        let (status, retained) = request(
+            &app,
+            Method::DELETE,
+            uri,
+            json!({
+                "gracePeriodSeconds": 0, "preconditions": {"uid": "original"}
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(retained["metadata"]["deletionTimestamp"].is_string());
+        let mut stored: Value = state.storage.get(key).await.unwrap();
+        stored["metadata"]["finalizers"] = json!([]);
+        state.storage.update(key, &stored).await.unwrap();
+        let (status, _) =
+            request(&app, Method::DELETE, uri, json!({"gracePeriodSeconds": 0})).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(state.storage.get::<Value>(key).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn service_list_has_resume_version_and_future_reads_are_retryable() {
+        let (_, app) = setup();
+        let uri = "/api/v1/services";
+        let (status, list) = request(&app, Method::GET, uri, Value::Null).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            list["metadata"]["resourceVersion"]
+                .as_str()
+                .unwrap()
+                .parse::<i64>()
+                .unwrap()
+                > 0
+        );
+
+        for watch in ["true", "false"] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(format!("{uri}?watch={watch}&resourceVersion={}", i64::MAX))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+            assert_eq!(response.headers()["retry-after"], "1");
+        }
+    }
+
+    #[tokio::test]
+    async fn digit_led_service_waits_for_finalizer_then_is_deleted() {
+        let (state, app) = setup();
+        let uri = "/api/v1/namespaces/default/services";
+        let key = "/registry/services/default/1-api";
+        let svc = json!({
+            "apiVersion": "v1", "kind": "Service", "metadata": {"name": "1-api", "finalizers": ["example.invalid/hold"]},
+            "spec": {"ports": [{"port": 80}]}
+        });
+        let (status, content) = request(&app, Method::POST, uri, svc).await;
+        assert_eq!(status, StatusCode::CREATED, "{content}");
+
+        let uri = format!("{uri}/1-api");
+        let (status, terminating) = request(&app, Method::DELETE, &uri, json!({})).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(terminating["metadata"]["deletionTimestamp"].is_string());
+        assert!(state.storage.get::<Value>(key).await.is_ok());
+
+        let (status, content) = request(
+            &app,
+            Method::PATCH,
+            &uri,
+            json!({"metadata": {"finalizers": []}}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{content}");
+        assert!(state.storage.get::<Value>(key).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn namespace_delete_marks_terminating_without_consuming_spec_finalizers() {
+        let (state, app) = setup();
+        let (status, ns) = request(
+            &app,
+            Method::POST,
+            "/api/v1/namespaces",
+            json!({
+                "apiVersion": "v1", "kind": "Namespace", "metadata": {"name": "hold"},
+                "spec": {"finalizers": ["example.invalid/hold"]}
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{ns}");
+        assert_eq!(
+            ns["spec"]["finalizers"],
+            json!(["example.invalid/hold", "kubernetes"])
+        );
+        let cm: Value = state
+            .storage
+            .get("/registry/configmaps/hold/kube-root-ca.crt")
+            .await
+            .unwrap();
+        assert!(cm["data"]["ca.crt"].is_string());
+
+        let (status, ns) =
+            request(&app, Method::DELETE, "/api/v1/namespaces/hold", json!({})).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(ns["status"]["phase"], "Terminating");
+        assert!(ns["metadata"]["deletionTimestamp"].is_string());
+        assert_eq!(
+            ns["spec"]["finalizers"],
+            json!(["example.invalid/hold", "kubernetes"])
+        );
+        assert!(state
+            .storage
+            .get::<Value>("/registry/namespaces/hold")
+            .await
+            .is_ok());
+    }
+
+    #[tokio::test]
+    async fn uid_only_rc_foreground_delete_retries_status_conflict() {
+        let (state, app) = setup();
+        let key = "/registry/replicationcontrollers/default/rc";
+        let rc: rusternetes_common::resources::ReplicationController = serde_json::from_value(json!({
+            "apiVersion": "v1", "kind": "ReplicationController",
+            "metadata": {"name": "rc", "namespace": "default", "uid": "original", "resourceVersion": "42"},
+            "spec": {"replicas": 1, "selector": {"app": "test"}}
+        })).unwrap();
+        state.storage.create(key, &rc).await.unwrap();
+        let StorageBackend::Memory(memory) = state.storage.as_ref() else {
+            unreachable!()
+        };
+        memory.inject_conflicts(1);
+
+        let (status, rc) = request(
+            &app,
+            Method::DELETE,
+            "/api/v1/namespaces/default/replicationcontrollers/rc",
+            json!({
+                "propagationPolicy": "Foreground", "preconditions": {"uid": "original"}
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{rc}");
+        assert_eq!(rc["metadata"]["finalizers"], json!(["foregroundDeletion"]));
+    }
+
+    #[tokio::test]
+    async fn cluster_patch_retries_status_conflict_and_service_ports_default_zero_targets() {
+        let (state, app) = setup();
+        let ns_key = "/registry/namespaces/patch-ns";
+        state
+            .storage
+            .create(
+                ns_key,
+                &json!({
+                    "apiVersion": "v1",
+                    "kind": "Namespace",
+                    "metadata": {"name": "patch-ns", "uid": "ns-uid", "resourceVersion": "42"}
+                }),
+            )
+            .await
+            .unwrap();
+
+        let StorageBackend::Memory(memory) = state.storage.as_ref() else {
+            unreachable!()
+        };
+        memory.inject_conflicts(2);
+
+        let (status, patched) = request(
+            &app,
+            Method::PATCH,
+            "/api/v1/namespaces/patch-ns",
+            json!({"metadata": {"labels": {"env": "test"}}}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{patched}");
+        assert_eq!(patched["metadata"]["labels"]["env"], "test");
+
+        let (status, _) = request(
+            &app,
+            Method::PATCH,
+            "/api/v1/namespaces/patch-ns",
+            json!({"metadata": {"resourceVersion": "999999", "labels": {"env": "stale"}}}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+
+        let (status, svc) = request(
+            &app,
+            Method::POST,
+            "/api/v1/namespaces/default/services",
+            json!({
+                "apiVersion": "v1", "kind": "Service", "metadata": {"name": "zero-target"},
+                "spec": {"ports": [
+                    {"name": "a", "port": 8080, "targetPort": 0, "protocol": ""},
+                    {"name": "b", "port": 8081, "targetPort": ""}
+                ]}
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{svc}");
+        assert_eq!(svc["spec"]["ports"][0]["targetPort"], 8080);
+        assert_eq!(svc["spec"]["ports"][0]["protocol"], "TCP");
+        assert_eq!(svc["spec"]["ports"][1]["targetPort"], 8081);
+    }
 }
 
 #[cfg(test)]
