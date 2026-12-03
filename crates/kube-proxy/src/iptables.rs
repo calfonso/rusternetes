@@ -1,27 +1,57 @@
 use anyhow::{Context, Result};
+use std::path::Path;
 use std::process::Command;
 use tracing::{debug, error, info, warn};
 
+const IPTABLES_CMD: &str = "/usr/sbin/iptables";
+const IPTABLES_LEGACY_CMD: &str = "/usr/sbin/iptables-legacy";
+
+fn select_iptables_cmd(has_docker_chain: bool, legacy_exists: bool) -> &'static str {
+    if has_docker_chain {
+        IPTABLES_CMD
+    } else if legacy_exists {
+        IPTABLES_LEGACY_CMD
+    } else {
+        IPTABLES_CMD
+    }
+}
+
+fn select_iptables_restore_cmd(iptables_cmd: &str) -> &'static str {
+    if iptables_cmd.ends_with("iptables-legacy") {
+        "iptables-legacy-restore"
+    } else {
+        "iptables-restore"
+    }
+}
+
 /// Detect the correct iptables command to use.
-/// Docker Desktop uses nftables backend (`iptables`), while Podman uses `iptables-legacy`.
+/// Docker Desktop and nftables-only hosts (such as Fedora / Fedora CoreOS) use
+/// `iptables` (`iptables-nft`), while older Podman setups use `iptables-legacy`.
 /// We must match the backend that the container runtime uses, otherwise DNAT rules
 /// won't apply to container traffic.
-fn detect_iptables_cmd() -> &'static str {
+pub(crate) fn detect_iptables_cmd() -> &'static str {
     // Try `iptables` first (nftables backend, used by Docker Desktop)
-    if let Ok(output) = Command::new("/usr/sbin/iptables")
+    let has_docker_chain = Command::new(IPTABLES_CMD)
         .args(["-t", "nat", "-L", "PREROUTING", "-n"])
         .output()
-    {
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        // If the DOCKER chain jump exists in iptables (nftables), Docker is using this backend
-        if stdout.contains("DOCKER") {
-            info!("Detected Docker nftables backend, using /usr/sbin/iptables");
-            return "/usr/sbin/iptables";
-        }
+        .map(|output| {
+            // If the DOCKER chain jump exists in iptables (nftables), Docker is using this backend
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("DOCKER")
+        })
+        .unwrap_or(false);
+
+    let legacy_exists = !has_docker_chain && Path::new(IPTABLES_LEGACY_CMD).exists();
+    let cmd = select_iptables_cmd(has_docker_chain, legacy_exists);
+
+    if has_docker_chain {
+        info!("Detected Docker nftables backend, using {}", cmd);
+    } else if legacy_exists {
+        info!("Using {} (Podman/legacy backend)", cmd);
+    } else {
+        info!("Using {} (nftables backend)", cmd);
     }
-    // Fall back to iptables-legacy (Podman, older systems)
-    info!("Using /usr/sbin/iptables-legacy (Podman/legacy backend)");
-    "/usr/sbin/iptables-legacy"
+
+    cmd
 }
 
 /// Detect the container bridge interface and its CIDR.
@@ -1660,14 +1690,20 @@ impl IptablesManager {
         rules
     }
 
+    fn restore_cmd(&self) -> &'static str {
+        select_iptables_restore_cmd(&self.iptables_cmd)
+    }
+
     /// Atomically apply NAT rules using iptables-restore --noflush.
     /// This replaces our chain rules without any gap.
     pub fn apply_nat_rules_atomic(&self, rules: &str) -> Result<()> {
         use std::io::Write;
 
+        let restore_cmd = self.restore_cmd();
         debug!(
-            "Applying {} bytes of NAT rules via iptables-restore",
-            rules.len()
+            "Applying {} bytes of NAT rules via {}",
+            rules.len(),
+            restore_cmd
         );
 
         // DO NOT flush chains before iptables-restore.
@@ -1684,38 +1720,33 @@ impl IptablesManager {
 
         // Apply rules via iptables-restore --noflush
         // Use the matching restore command for the detected iptables backend
-        let restore_cmd = if self.iptables_cmd.contains("legacy") {
-            "iptables-legacy-restore"
-        } else {
-            "iptables-restore"
-        };
         let mut child = Command::new(restore_cmd)
             .args(["--noflush"])
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .spawn()
-            .context("Failed to spawn iptables-restore")?;
+            .with_context(|| format!("Failed to spawn {}", restore_cmd))?;
 
         if let Some(ref mut stdin) = child.stdin {
             stdin
                 .write_all(rules.as_bytes())
-                .context("Failed to write to iptables-restore stdin")?;
+                .with_context(|| format!("Failed to write to {} stdin", restore_cmd))?;
         }
         // Close stdin so iptables-restore processes the input
         drop(child.stdin.take());
 
         let output = child
             .wait_with_output()
-            .context("Failed to wait for iptables-restore")?;
+            .with_context(|| format!("Failed to wait for {}", restore_cmd))?;
 
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
-            error!("iptables-restore failed: {}", stderr);
-            return Err(anyhow::anyhow!("iptables-restore failed: {}", stderr));
+            error!("{} failed: {}", restore_cmd, stderr);
+            return Err(anyhow::anyhow!("{} failed: {}", restore_cmd, stderr));
         }
 
-        debug!("iptables-restore applied successfully");
+        debug!("{} applied successfully", restore_cmd);
 
         // Clean up old SEP chains AFTER successful restore.
         // These chains are no longer referenced by the new rules.
@@ -1864,7 +1895,7 @@ mod tests {
         assert_eq!(np_chain, "KUBE-NP-SEP-30080-0");
     }
 
-    use super::IptablesManager;
+    use super::{select_iptables_cmd, select_iptables_restore_cmd, IptablesManager};
     use rusternetes_common::resources::service::{ClientIPConfig, SessionAffinityConfig};
     use rusternetes_common::resources::{Service, ServicePort, ServiceSpec, ServiceType};
     use rusternetes_common::types::ObjectMeta;
@@ -2178,5 +2209,51 @@ mod tests {
             "expected direct DNAT fallback:\n{}",
             rules
         );
+    }
+
+    #[test]
+    fn test_select_iptables_cmd_docker_chain_present() {
+        assert_eq!(select_iptables_cmd(true, false), "/usr/sbin/iptables");
+        assert_eq!(select_iptables_cmd(true, true), "/usr/sbin/iptables");
+    }
+
+    #[test]
+    fn test_select_iptables_cmd_legacy_present() {
+        assert_eq!(
+            select_iptables_cmd(false, true),
+            "/usr/sbin/iptables-legacy"
+        );
+    }
+
+    #[test]
+    fn test_select_iptables_cmd_nftables_only_host() {
+        assert_eq!(select_iptables_cmd(false, false), "/usr/sbin/iptables");
+    }
+
+    #[test]
+    fn test_select_iptables_restore_cmd_matches_backend() {
+        assert_eq!(
+            select_iptables_restore_cmd("/usr/sbin/iptables-legacy"),
+            "iptables-legacy-restore"
+        );
+        assert_eq!(
+            select_iptables_restore_cmd("iptables-legacy"),
+            "iptables-legacy-restore"
+        );
+        assert_eq!(
+            select_iptables_restore_cmd("/usr/sbin/iptables"),
+            "iptables-restore"
+        );
+        assert_eq!(select_iptables_restore_cmd("iptables"), "iptables-restore");
+        assert_eq!(
+            select_iptables_restore_cmd("/opt/legacy/iptables"),
+            "iptables-restore"
+        );
+
+        let mut mgr = IptablesManager::for_testing(false);
+        assert_eq!(mgr.restore_cmd(), "iptables-restore");
+
+        mgr.iptables_cmd = "/usr/sbin/iptables-legacy".to_string();
+        assert_eq!(mgr.restore_cmd(), "iptables-legacy-restore");
     }
 }
