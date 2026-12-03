@@ -4236,7 +4236,9 @@ name = "rusternetes"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64 0.23.1",
  "clap",
+ "reqwest 0.12.28",
  "rusternetes-api-server",
  "rusternetes-common",
  "rusternetes-controller-manager",
@@ -4244,6 +4246,11 @@ dependencies = [
  "rusternetes-kubelet",
  "rusternetes-scheduler",
  "rusternetes-storage",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "sha2 0.11.0",
+ "tempfile",
  "tokio",
  "tracing",
  "tracing-subscriber",

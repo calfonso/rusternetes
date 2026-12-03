@@ -112,6 +112,19 @@ struct Args {
     #[arg(long)]
     client_ca_file: Option<String>,
 
+    /// Directories to auto-apply YAML/JSON/Kustomize manifests from on startup
+    /// (repeatable or comma-separated; missing directories are skipped).
+    #[arg(
+        long,
+        value_delimiter = ',',
+        default_value = "/etc/rusternetes/manifests"
+    )]
+    manifests_dir: Vec<String>,
+
+    /// Disable automatic startup manifest application.
+    #[arg(long)]
+    disable_manifests: bool,
+
     /// By default, a pod's resolv.conf lists the node's own DNS server first
     /// so pods can resolve sibling container names under Docker Compose.
     /// Set this flag outside Compose so pods resolve cluster Service names.
@@ -255,7 +268,7 @@ async fn run() -> Result<()> {
         tls_san: args.tls_san.clone(),
         skip_auth: args.skip_auth,
         console_dir: args.console_dir.map(std::path::PathBuf::from),
-        client_ca_file: args.client_ca_file,
+        client_ca_file: args.client_ca_file.clone(),
         ..Default::default()
     };
     let api_handle = if on("api-server") {
@@ -267,6 +280,35 @@ async fn run() -> Result<()> {
     } else {
         None
     };
+
+    // --- Startup manifest auto-applier ---
+    if should_run_manifest_applier(&args.components, args.disable_manifests) {
+        let manifests_dirs: Vec<std::path::PathBuf> = args
+            .manifests_dir
+            .iter()
+            .map(|p| p.trim())
+            .filter(|p| !p.is_empty())
+            .map(std::path::PathBuf::from)
+            .collect();
+
+        if !manifests_dirs.is_empty() {
+            let applier_config = rusternetes::manifests::ManifestApplierConfig {
+                manifests_dirs,
+                bind_address: args.bind_address.clone(),
+                tls: args.tls,
+                client_ca_file: args.client_ca_file.as_deref().map(std::path::PathBuf::from),
+                client_cert_file: None,
+                client_key_file: None,
+                ready_timeout: std::time::Duration::from_secs(120),
+            };
+
+            tokio::spawn(async move {
+                if let Err(e) = rusternetes::manifests::run_manifest_applier(applier_config).await {
+                    error!("Startup manifest auto-applier failed: {e:#}");
+                }
+            });
+        }
+    }
 
     // Give API server a moment to bind before starting clients
     tokio::time::sleep(tokio::time::Duration::from_secs(1)).await;
@@ -363,4 +405,60 @@ async fn run() -> Result<()> {
     }
 
     Ok(())
+}
+
+fn should_run_manifest_applier(components: &[String], disable_manifests: bool) -> bool {
+    components.iter().any(|c| c == "api-server") && !disable_manifests
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn manifests_dir_flag_supports_default_comma_and_repeat() {
+        let defaults = Args::try_parse_from(["rusternetes"]).unwrap();
+        assert_eq!(defaults.manifests_dir, vec!["/etc/rusternetes/manifests"]);
+        assert!(!defaults.disable_manifests);
+        assert!(should_run_manifest_applier(
+            &defaults.components,
+            defaults.disable_manifests
+        ));
+
+        let comma = Args::try_parse_from(["rusternetes", "--manifests-dir", "/a,/b"]).unwrap();
+        assert_eq!(comma.manifests_dir, vec!["/a", "/b"]);
+
+        let repeated = Args::try_parse_from([
+            "rusternetes",
+            "--manifests-dir",
+            "/one",
+            "--manifests-dir",
+            "/two",
+        ])
+        .unwrap();
+        assert_eq!(repeated.manifests_dir, vec!["/one", "/two"]);
+
+        let disabled = Args::try_parse_from(["rusternetes", "--disable-manifests"]).unwrap();
+        assert!(disabled.disable_manifests);
+        assert!(!should_run_manifest_applier(
+            &disabled.components,
+            disabled.disable_manifests
+        ));
+    }
+
+    #[test]
+    fn manifest_applier_skipped_without_api_server_component() {
+        let worker = Args::try_parse_from(["rusternetes", "--components", "kubelet"]).unwrap();
+        assert!(!should_run_manifest_applier(
+            &worker.components,
+            worker.disable_manifests
+        ));
+
+        let control_plane =
+            Args::try_parse_from(["rusternetes", "--components", "api-server,scheduler"]).unwrap();
+        assert!(should_run_manifest_applier(
+            &control_plane.components,
+            control_plane.disable_manifests
+        ));
+    }
 }
