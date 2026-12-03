@@ -1122,6 +1122,92 @@ impl ProtoRegistry {
             },
         );
 
+        // kube-aggregator apiregistration/v1 generated.proto.
+        schemas.insert(
+            "APIService".into(),
+            MessageSchema {
+                fields: HashMap::from([
+                    (
+                        1,
+                        ("metadata".into(), FieldType::Message("ObjectMeta".into())),
+                    ),
+                    (
+                        2,
+                        ("spec".into(), FieldType::Message("APIServiceSpec".into())),
+                    ),
+                    (
+                        3,
+                        (
+                            "status".into(),
+                            FieldType::Message("APIServiceStatus".into()),
+                        ),
+                    ),
+                ]),
+            },
+        );
+        schemas.insert(
+            "APIServiceSpec".into(),
+            MessageSchema {
+                fields: HashMap::from([
+                    (
+                        1,
+                        (
+                            "service".into(),
+                            FieldType::Message("APIServiceReference".into()),
+                        ),
+                    ),
+                    (2, ("group".into(), FieldType::String)),
+                    (3, ("version".into(), FieldType::String)),
+                    (4, ("insecureSkipTLSVerify".into(), FieldType::Bool)),
+                    (5, ("caBundle".into(), FieldType::Bytes)),
+                    (7, ("groupPriorityMinimum".into(), FieldType::Int)),
+                    (8, ("versionPriority".into(), FieldType::Int)),
+                ]),
+            },
+        );
+        schemas.insert(
+            "APIServiceReference".into(),
+            MessageSchema {
+                fields: HashMap::from([
+                    (1, ("namespace".into(), FieldType::String)),
+                    (2, ("name".into(), FieldType::String)),
+                    (3, ("port".into(), FieldType::Int)),
+                ]),
+            },
+        );
+        schemas.insert(
+            "APIServiceStatus".into(),
+            MessageSchema {
+                fields: HashMap::from([(
+                    1,
+                    (
+                        "conditions".into(),
+                        FieldType::Repeated(Box::new(FieldType::Message(
+                            "APIServiceCondition".into(),
+                        ))),
+                    ),
+                )]),
+            },
+        );
+        schemas.insert(
+            "APIServiceCondition".into(),
+            MessageSchema {
+                fields: HashMap::from([
+                    (1, ("type".into(), FieldType::String)),
+                    (2, ("status".into(), FieldType::String)),
+                    (
+                        3,
+                        (
+                            "lastTransitionTime".into(),
+                            FieldType::Message("Time".into()),
+                        ),
+                    ),
+                    (4, ("reason".into(), FieldType::String)),
+                    (5, ("message".into(), FieldType::String)),
+                ]),
+            },
+        );
+
         // ConfigMap & Secret
         schemas.insert(
             "ConfigMap".into(),
@@ -3359,6 +3445,41 @@ mod tests {
             val.pointer("/matchLabels/app"),
             Some(&Value::String("nginx".into()))
         );
+    }
+
+    #[test]
+    fn apiservice_protobuf_preserves_the_remote_service_and_ca() {
+        fn field(tag: u8, data: &[u8]) -> Vec<u8> {
+            let mut result = vec![tag, data.len() as u8];
+            result.extend_from_slice(data);
+            result
+        }
+
+        let mut service = field(0x0a, b"wardle");
+        service.extend(field(0x12, b"sample-api"));
+        service.extend([0x18, 0x93, 0x3a]); // 7443
+        let mut spec = field(0x0a, &service);
+        spec.extend(field(0x12, b"wardle.example.com"));
+        spec.extend(field(0x1a, b"v1alpha1"));
+        spec.extend(field(0x2a, &[0xff, 0]));
+        spec.extend([0x38, 100, 0x40, 120]);
+        let service = field(0x12, &spec);
+
+        let decoded = ProtoRegistry::new()
+            .decode_message("APIService", &service)
+            .unwrap();
+
+        assert_eq!(
+            decoded["spec"]["service"],
+            json!({
+                "namespace": "wardle", "name": "sample-api", "port": 7443,
+            })
+        );
+        assert_eq!(decoded["spec"]["group"], "wardle.example.com");
+        assert_eq!(decoded["spec"]["version"], "v1alpha1");
+        assert_eq!(decoded["spec"]["caBundle"], "/wA=");
+        assert_eq!(decoded["spec"]["groupPriorityMinimum"], 100);
+        assert_eq!(decoded["spec"]["versionPriority"], 120);
     }
 
     /// Encode a map<string, bytes> field holding one entry.

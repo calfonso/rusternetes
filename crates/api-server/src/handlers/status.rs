@@ -10,7 +10,7 @@
 use crate::{middleware::AuthContext, state::ApiServerState};
 use axum::{
     extract::{Path, State},
-    http::Uri,
+    http::{Method, Uri},
     Extension, Json,
 };
 use rusternetes_common::{
@@ -83,6 +83,7 @@ fn resource_type_to_kind_api_version(resource_type: &str) -> (String, String) {
             "certificates.k8s.io/v1".into(),
         ),
         "poddisruptionbudgets" => ("PodDisruptionBudget".into(), "policy/v1".into()),
+        "apiservices" => ("APIService".into(), "apiregistration.k8s.io/v1".into()),
         "devicetaintrules" => ("DeviceTaintRule".into(), "resource.k8s.io/v1".into()),
         _ => {
             let s = resource_type.strip_suffix('s').unwrap_or(resource_type);
@@ -334,6 +335,7 @@ pub async fn update_cluster_status(
     State(state): State<Arc<ApiServerState>>,
     Extension(auth_ctx): Extension<AuthContext>,
     uri: Uri,
+    method: Method,
     headers: axum::http::HeaderMap,
     Path(name): Path<String>,
     body: axum::body::Bytes,
@@ -360,11 +362,48 @@ pub async fn update_cluster_status(
         }
     }
 
+    let key = build_key(&resource_type, None, &name);
+    let is_patch = method == Method::PATCH;
+    let mut first_uid = None;
+    const MAX_RETRIES: u32 = 5;
+
+    for attempt in 0..=MAX_RETRIES {
+        let current: Value = state.storage.get(&key).await?;
+        let uid = current.pointer("/metadata/uid").cloned();
+        if *first_uid.get_or_insert_with(|| uid.clone()) != uid {
+            return Err(rusternetes_common::Error::Conflict(format!(
+                "{resource_type} {name} was replaced during the status update"
+            )));
+        }
+
+        // Apply status patches to the latest object on a storage conflict.
+        match update_cluster_status_once(&state, &uri, &key, content_type, &body, current, is_patch)
+            .await
+        {
+            Err(rusternetes_common::Error::Conflict(_)) if is_patch && attempt < MAX_RETRIES => {
+                tokio::time::sleep(std::time::Duration::from_millis(1 << attempt)).await;
+            }
+            result => return result,
+        }
+    }
+
+    unreachable!("the final status update attempt always returns")
+}
+
+async fn update_cluster_status_once(
+    state: &Arc<ApiServerState>,
+    uri: &Uri,
+    key: &str,
+    content_type: &str,
+    body: &[u8],
+    current_resource: Value,
+    is_patch: bool,
+) -> Result<Json<Value>> {
+    let resource_type = extract_resource_type_from_uri(uri);
+
     // Handle JSON Patch (RFC 6902) — body is an array of patch operations
     if content_type.contains("json-patch") {
-        let key = build_key(&resource_type, None, &name);
-        let current_resource: Value = state.storage.get(&key).await?;
-        let patch_ops: Value = serde_json::from_slice(&body).map_err(|e| {
+        let patch_ops: Value = serde_json::from_slice(body).map_err(|e| {
             rusternetes_common::Error::InvalidResource(format!("Invalid JSON patch: {}", e))
         })?;
 
@@ -411,7 +450,7 @@ pub async fn update_cluster_status(
             }
         }
 
-        let mut saved: Value = state.storage.update(&key, &result).await?;
+        let mut saved: Value = state.storage.update(key, &result).await?;
         // Ensure kind/apiVersion in response
         if let Some(obj) = saved.as_object_mut() {
             let (kind, api_version) = resource_type_to_kind_api_version(&resource_type);
@@ -425,11 +464,11 @@ pub async fn update_cluster_status(
 
     // Parse body as JSON or YAML (for PUT / merge-patch / apply-patch requests)
     let new_resource: Value = if content_type.contains("yaml") {
-        serde_yaml::from_slice(&body).map_err(|e| {
+        serde_yaml::from_slice(body).map_err(|e| {
             rusternetes_common::Error::InvalidResource(format!("Invalid YAML: {}", e))
         })?
     } else {
-        serde_json::from_slice(&body).map_err(|e| {
+        serde_json::from_slice(body).map_err(|e| {
             rusternetes_common::Error::InvalidResource(format!("Invalid JSON: {}", e))
         })?
     };
@@ -437,10 +476,6 @@ pub async fn update_cluster_status(
     // Handle merge-patch and strategic-merge-patch for /status
     let is_merge_patch =
         content_type.contains("merge-patch") || content_type.contains("strategic-merge-patch");
-
-    // Get the current resource
-    let key = build_key(&resource_type, None, &name);
-    let current_resource: Value = state.storage.get(&key).await?;
 
     // Extract current and new status
     let current_metadata = current_resource
@@ -517,7 +552,9 @@ pub async fn update_cluster_status(
         // from the request. K8s status updates can modify metadata annotations.
         if let Some(metadata_obj) = current_metadata.as_object() {
             let mut merged_metadata = metadata_obj.clone();
-            merged_metadata.remove("resourceVersion");
+            if !is_patch {
+                merged_metadata.remove("resourceVersion");
+            }
             // Merge annotations from the request
             if let Some(new_meta) = new_resource.get("metadata").and_then(|m| m.as_object()) {
                 if let Some(new_annotations) =
@@ -559,7 +596,7 @@ pub async fn update_cluster_status(
     }
 
     // Save the updated resource
-    let mut saved: Value = state.storage.update(&key, &updated_resource).await?;
+    let mut saved: Value = state.storage.update(key, &updated_resource).await?;
 
     // Ensure kind/apiVersion are always present in the response
     if let Some(obj) = saved.as_object_mut() {
@@ -569,8 +606,6 @@ pub async fn update_cluster_status(
         obj.entry("apiVersion".to_string())
             .or_insert_with(|| Value::String(api_version));
     }
-
-    info!("Successfully updated status for {}/{}", resource_type, name);
 
     Ok(Json(saved))
 }

@@ -292,6 +292,49 @@ pub async fn delete_apiservice(
     Ok(Json(deleted))
 }
 
+crate::patch_handler_cluster!(
+    patch_apiservice,
+    Value,
+    "apiservices",
+    "apiregistration.k8s.io"
+);
+
+pub async fn deletecollection_apiservices(
+    State(state): State<Arc<ApiServerState>>,
+    Extension(auth_ctx): Extension<AuthContext>,
+    Query(params): Query<HashMap<String, String>>,
+) -> rusternetes_common::Result<StatusCode> {
+    let attrs = RequestAttributes::new(auth_ctx.user, "deletecollection", "apiservices")
+        .with_api_group("apiregistration.k8s.io");
+    match state.authorizer.authorize(&attrs).await? {
+        Decision::Allow => {}
+        Decision::Deny(reason) => return Err(rusternetes_common::Error::Forbidden(reason)),
+    }
+
+    if !crate::handlers::dryrun::is_dry_run(&params) {
+        let mut items: Vec<Value> = state
+            .storage
+            .list(&build_prefix("apiservices", None))
+            .await?;
+        crate::handlers::filtering::apply_selectors(&mut items, &params)?;
+
+        for item in items {
+            if let Some(name) = item.pointer("/metadata/name").and_then(Value::as_str) {
+                match state
+                    .storage
+                    .delete(&build_key("apiservices", None, name))
+                    .await
+                {
+                    Ok(()) | Err(rusternetes_common::Error::NotFound(_)) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+    }
+
+    Ok(StatusCode::OK)
+}
+
 pub async fn list_apiservices(
     State(state): State<Arc<ApiServerState>>,
     Extension(auth_ctx): Extension<AuthContext>,
@@ -338,7 +381,8 @@ pub async fn list_apiservices(
     }
 
     let prefix = build_prefix("apiservices", None);
-    let items: Vec<Value> = state.storage.list(&prefix).await.unwrap_or_default();
+    let mut items: Vec<Value> = state.storage.list(&prefix).await?;
+    crate::handlers::filtering::apply_selectors(&mut items, &params)?;
 
     let list = serde_json::json!({
         "apiVersion": "apiregistration.k8s.io/v1",

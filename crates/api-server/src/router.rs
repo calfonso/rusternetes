@@ -909,20 +909,6 @@ pub fn build_router(state: Arc<ApiServerState>, console_dir: Option<&Path>) -> R
             "/apis/apiregistration.k8s.io/v1",
             get(handlers::discovery::get_apiregistration_v1_resources),
         )
-        .route(
-            "/apis/apiregistration.k8s.io/v1/apiservices",
-            get(handlers::generic::list_apiservices).post(handlers::generic::create_apiservice),
-        )
-        .route(
-            "/apis/apiregistration.k8s.io/v1/apiservices/:name",
-            get(handlers::generic::get_apiservice)
-                .put(handlers::generic::update_apiservice)
-                .delete(handlers::generic::delete_apiservice),
-        )
-        .route(
-            "/apis/apiregistration.k8s.io/v1/apiservices/:name/status",
-            get(handlers::generic::get_apiservice).put(handlers::generic::update_apiservice_status),
-        )
         .route("/version", get(handlers::discovery::get_version))
         .route("/version/", get(handlers::discovery::get_version))
         // OpenAPI spec endpoints
@@ -2761,6 +2747,25 @@ pub fn build_router(state: Arc<ApiServerState>, console_dir: Option<&Path>) -> R
         .route(
             "/apis/apps/v1/watch/namespaces/:namespace/controllerrevisions",
             get(handlers::watch::watch_controllerrevisions),
+        )
+        .route(
+            "/apis/apiregistration.k8s.io/v1/apiservices",
+            get(handlers::generic::list_apiservices)
+                .post(handlers::generic::create_apiservice)
+                .delete(handlers::generic::deletecollection_apiservices),
+        )
+        .route(
+            "/apis/apiregistration.k8s.io/v1/apiservices/:name",
+            get(handlers::generic::get_apiservice)
+                .put(handlers::generic::update_apiservice)
+                .patch(handlers::generic::patch_apiservice)
+                .delete(handlers::generic::delete_apiservice),
+        )
+        .route(
+            "/apis/apiregistration.k8s.io/v1/apiservices/:name/status",
+            get(handlers::generic::get_apiservice)
+                .put(handlers::generic::update_apiservice_status)
+                .patch(handlers::status::update_cluster_status),
         )
         // CRD fallback — must be inside protected_routes so auth middleware applies
         .fallback(custom_resource_fallback);
