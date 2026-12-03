@@ -838,6 +838,26 @@ pub fn build_router(state: Arc<ApiServerState>, console_dir: Option<&Path>) -> R
             get(handlers::discovery::get_authorization_v1_resources),
         )
         .route(
+            "/apis/metrics.k8s.io",
+            get(|| {
+                handlers::discovery::get_api_group(axum::extract::Path(
+                    "metrics.k8s.io".to_string(),
+                ))
+            }),
+        )
+        .route(
+            "/apis/metrics.k8s.io/",
+            get(|| {
+                handlers::discovery::get_api_group(axum::extract::Path(
+                    "metrics.k8s.io".to_string(),
+                ))
+            }),
+        )
+        .route(
+            "/apis/metrics.k8s.io/v1",
+            get(handlers::discovery::get_metrics_v1_resources),
+        )
+        .route(
             "/apis/metrics.k8s.io/v1beta1",
             get(handlers::discovery::get_metrics_v1beta1_resources),
         )
@@ -2297,6 +2317,27 @@ pub fn build_router(state: Arc<ApiServerState>, console_dir: Option<&Path>) -> R
         .route(
             "/apis/authorization.k8s.io/v1/selfsubjectrulesreviews",
             post(handlers::authorization::create_self_subject_rules_review),
+        )
+        // Metrics API - metrics.k8s.io/v1 (KEP-5207 GA)
+        .route(
+            "/apis/metrics.k8s.io/v1/nodes/:name",
+            get(handlers::metrics::get_node_metrics_v1),
+        )
+        .route(
+            "/apis/metrics.k8s.io/v1/nodes",
+            get(handlers::metrics::list_node_metrics_v1),
+        )
+        .route(
+            "/apis/metrics.k8s.io/v1/namespaces/:namespace/pods/:name",
+            get(handlers::metrics::get_pod_metrics_v1),
+        )
+        .route(
+            "/apis/metrics.k8s.io/v1/namespaces/:namespace/pods",
+            get(handlers::metrics::list_pod_metrics_v1),
+        )
+        .route(
+            "/apis/metrics.k8s.io/v1/pods",
+            get(handlers::metrics::list_all_pod_metrics_v1),
         )
         // Metrics API - metrics.k8s.io/v1beta1
         .route(
