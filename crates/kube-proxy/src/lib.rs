@@ -169,15 +169,14 @@ pub async fn run(storage: Arc<StorageBackend>, config: KubeProxyConfig) -> anyho
 }
 
 fn check_iptables() -> anyhow::Result<()> {
-    let output = std::process::Command::new("/usr/sbin/iptables-legacy")
-        .arg("--version")
-        .output()?;
+    let cmd = iptables::detect_iptables_cmd();
+    let output = std::process::Command::new(cmd).arg("--version").output()?;
 
     if output.status.success() {
         let version = String::from_utf8_lossy(&output.stdout);
-        info!("iptables version: {}", version.trim());
+        info!("iptables version ({}): {}", cmd, version.trim());
         Ok(())
     } else {
-        Err(anyhow::anyhow!("iptables-legacy not available"))
+        Err(anyhow::anyhow!("{} not available", cmd))
     }
 }
