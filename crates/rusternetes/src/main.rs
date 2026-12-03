@@ -10,11 +10,13 @@
 
 use anyhow::Result;
 use clap::Parser;
+use rusternetes_kubelet::backend::{CriBackend, RuntimeKind};
 use rusternetes_storage::{StorageBackend, StorageConfig};
 use std::sync::Arc;
 use tracing::{error, info, Level};
 
 mod backup;
+mod cri_api;
 mod dns;
 
 #[derive(Parser, Debug)]
@@ -24,6 +26,9 @@ mod dns;
 struct Args {
     #[command(subcommand)]
     command: Option<backup::BackupCommand>,
+
+    #[command(flatten)]
+    runtime: rusternetes_kubelet::backend::RuntimeOptions,
 
     /// Storage backend: "sqlite", "etcd", "redis", or "redb"
     #[arg(long, default_value = "sqlite")]
@@ -289,8 +294,24 @@ async fn run() -> Result<()> {
     }
 
     // --- API Server ---
+    let local_cri =
+        if on("api-server") && on("kubelet") && args.runtime.container_runtime == RuntimeKind::Crio
+        {
+            Some(Arc::new(
+                CriBackend::connect_on_network(&args.runtime.cri_endpoint, args.network.clone())
+                    .await?,
+            ))
+        } else {
+            None
+        };
     let api_storage = storage.clone();
     let api_config = rusternetes_api_server::ApiServerConfig {
+        local_pod_runtime: local_cri.as_ref().map(|backend| {
+            Arc::new(cri_api::LocalCri {
+                backend: backend.clone(),
+                node_name: args.node_name.clone(),
+            }) as Arc<dyn rusternetes_api_server::state::LocalPodRuntime>
+        }),
         bind_address: args.bind_address.clone(),
         tls: args.tls,
         tls_cert_file: args.tls_cert_file.clone(),
@@ -373,6 +394,7 @@ async fn run() -> Result<()> {
     // --- Kubelet ---
     let kubelet_storage = storage.clone();
     let kubelet_config = rusternetes_kubelet::KubeletConfig {
+        runtime: args.runtime,
         node_name: args.node_name.clone(),
         volume_dir: args.volume_dir,
         cluster_dns: args.cluster_dns,
@@ -389,7 +411,13 @@ async fn run() -> Result<()> {
     };
     let kubelet_handle = if on("kubelet") {
         Some(tokio::spawn(async move {
-            if let Err(e) = rusternetes_kubelet::run(kubelet_storage, kubelet_config).await {
+            let result = if let Some(backend) = local_cri {
+                rusternetes_kubelet::run_with_backend(kubelet_storage, kubelet_config, backend)
+                    .await
+            } else {
+                rusternetes_kubelet::run(kubelet_storage, kubelet_config).await
+            };
+            if let Err(e) = result {
                 error!("Kubelet error: {}", e);
             }
         }))

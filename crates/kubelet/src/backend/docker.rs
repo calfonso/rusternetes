@@ -203,6 +203,7 @@ impl ContainerBackend for DockerBackend {
                         bc::MemoryStatsStats::V2(v2) => v2.inactive_file,
                     }),
                     cpu_total_usage: s.cpu_stats.cpu_usage.total_usage,
+                    cpu_nano_cores: None,
                     system_cpu_usage: s.cpu_stats.system_cpu_usage,
                     precpu_total_usage: s.precpu_stats.cpu_usage.total_usage,
                     precpu_system_cpu_usage: s.precpu_stats.system_cpu_usage,

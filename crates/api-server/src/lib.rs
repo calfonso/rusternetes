@@ -38,6 +38,7 @@ use tracing::{debug, info, warn};
 
 /// Configuration for the API server component.
 pub struct ApiServerConfig {
+    pub local_pod_runtime: Option<Arc<dyn state::LocalPodRuntime>>,
     pub bind_address: String,
     pub jwt_secret: String,
     pub tls: bool,
@@ -60,6 +61,7 @@ pub struct ApiServerConfig {
 impl Default for ApiServerConfig {
     fn default() -> Self {
         Self {
+            local_pod_runtime: None,
             bind_address: "0.0.0.0:6443".to_string(),
             jwt_secret: "rusternetes-secret-change-in-production".to_string(),
             tls: false,
@@ -221,6 +223,7 @@ pub async fn run(storage: Arc<StorageBackend>, config: ApiServerConfig) -> anyho
             config.skip_auth,
         )
         .with_tls_credentials_required(config.tls && config.client_ca_file.is_some())
+        .with_local_pod_runtime(config.local_pod_runtime)
         .with_ca_cert(ca_cert_pem)
         .with_prometheus_client(prom_client),
     );

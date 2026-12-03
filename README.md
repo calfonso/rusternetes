@@ -151,7 +151,27 @@ cargo build -p rusternetes --features redis
 ./target/release/rusternetes --storage-backend redis --redis-url redis://localhost:6379
 ```
 
-**Prerequisites:** Podman or Docker for the kubelet to manage containers. On Linux with Podman, rootful mode is required for kube-proxy iptables access. See [DEVELOPMENT.md](docs/DEVELOPMENT.md) for detailed setup.
+**Prerequisites:** Podman is the default. `--container-runtime docker` uses the
+same Docker-compatible client and socket selection. On Linux with Podman,
+rootful mode is required for kube-proxy iptables access. See
+[DEVELOPMENT.md](docs/DEVELOPMENT.md) for detailed setup.
+
+On a Linux node with CRI-O running and CNI (pod networking) configured:
+
+```bash
+./target/release/rusternetes --container-runtime crio --cri-endpoint unix:///run/crio/crio.sock
+```
+
+Both `rusternetes` and `kubelet` accept `CONTAINER_RUNTIME=crio` in place of
+`--container-runtime crio`. If omitted, `--cri-endpoint` defaults to
+`/run/crio/crio.sock`. The process needs access to that socket and the node's
+container log and volume paths. CRI-O creates the pod network and uses its
+configured pause image.
+
+The all-in-one API supports noninteractive `kubectl exec` over WebSocket
+(no `-i` or `-t`) and log snapshots with CRI-O. Interactive exec, following or
+reading previous logs, and memory-backed `emptyDir` mounts are not supported
+in this mode.
 
 The all-in-one binary runs cluster DNS without CoreDNS pods. Pods use
 `10.96.0.10:53` over UDP or TCP. DNS listens on port `10053` on the node's

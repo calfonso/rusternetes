@@ -18,6 +18,7 @@ use tracing::info;
 
 /// Configuration for the kubelet component.
 pub struct KubeletConfig {
+    pub runtime: backend::RuntimeOptions,
     pub node_name: String,
     pub volume_dir: String,
     pub cluster_dns: String,
@@ -32,6 +33,7 @@ pub struct KubeletConfig {
 impl Default for KubeletConfig {
     fn default() -> Self {
         Self {
+            runtime: Default::default(),
             node_name: "node-1".to_string(),
             volume_dir: "./volumes".to_string(),
             cluster_dns: "10.96.0.10".to_string(),
@@ -50,6 +52,16 @@ impl Default for KubeletConfig {
 /// This is the main entry point for embedding the kubelet in the all-in-one binary.
 /// Starts the kubelet sync loop and metrics server, blocks until shutdown.
 pub async fn run(storage: Arc<StorageBackend>, config: KubeletConfig) -> anyhow::Result<()> {
+    let backend = config.runtime.connect(&config.network).await?;
+    run_with_backend(storage, config, backend).await
+}
+
+/// Run with a backend shared with another component of the embedded binary.
+pub async fn run_with_backend(
+    storage: Arc<StorageBackend>,
+    config: KubeletConfig,
+    backend: Arc<dyn backend::ContainerBackend>,
+) -> anyhow::Result<()> {
     info!(
         "Starting Rusternetes Kubelet for node: {}",
         config.node_name
@@ -103,6 +115,7 @@ pub async fn run(storage: Arc<StorageBackend>, config: KubeletConfig) -> anyhow:
         kubelet::Kubelet::new(
             config.node_name,
             storage,
+            backend,
             config.sync_interval,
             config.volume_dir,
             cluster_dns,

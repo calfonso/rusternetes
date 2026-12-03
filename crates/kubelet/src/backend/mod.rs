@@ -5,6 +5,10 @@
 //! machine only through [`ContainerBackend`]. Docker and Podman via bollard
 //! are one implementation, [`DockerBackend`].
 
+mod cri;
+mod cri_proto;
+#[cfg(test)]
+mod cri_test;
 mod docker;
 #[cfg(test)]
 pub(crate) mod fake;
@@ -12,11 +16,72 @@ mod types;
 #[cfg(feature = "youki")]
 pub mod youki;
 
+pub use cri::{CriBackend, DEFAULT_CRI_ENDPOINT};
 pub use docker::DockerBackend;
 pub use types::*;
 
 use anyhow::Result;
 use async_trait::async_trait;
+use std::sync::Arc;
+
+#[derive(Clone, Copy, Debug, Default, clap::ValueEnum, PartialEq, Eq)]
+pub enum RuntimeKind {
+    #[default]
+    Podman,
+    Docker,
+    Crio,
+    #[cfg(feature = "youki")]
+    Youki,
+}
+
+#[derive(Clone, Debug, clap::Args)]
+pub struct RuntimeOptions {
+    /// Container runtime (Podman and Docker use the Docker-compatible socket).
+    #[arg(long, env = "CONTAINER_RUNTIME", value_enum, default_value = "podman")]
+    pub container_runtime: RuntimeKind,
+
+    /// Unix socket for CRI-O; accepts an absolute path or unix:///path.
+    #[arg(long, default_value = DEFAULT_CRI_ENDPOINT, value_name = "UNIX_SOCKET")]
+    pub cri_endpoint: String,
+}
+
+impl Default for RuntimeOptions {
+    fn default() -> Self {
+        Self {
+            container_runtime: RuntimeKind::default(),
+            cri_endpoint: DEFAULT_CRI_ENDPOINT.into(),
+        }
+    }
+}
+
+impl RuntimeOptions {
+    pub async fn connect(&self, network: &str) -> Result<Arc<dyn ContainerBackend>> {
+        match self.container_runtime {
+            RuntimeKind::Crio => Ok(Arc::new(
+                CriBackend::connect_on_network(&self.cri_endpoint, network.to_owned()).await?,
+            )),
+            #[cfg(feature = "youki")]
+            RuntimeKind::Youki => {
+                tracing::info!("Using the youki container backend (no container daemon)");
+                Ok(Arc::new(youki::YoukiBackend::new(
+                    youki::YoukiConfig::from_env(),
+                )?))
+            }
+            RuntimeKind::Podman | RuntimeKind::Docker => {
+                #[cfg(feature = "youki")]
+                if self.container_runtime == RuntimeKind::Podman
+                    && std::env::var("KUBELET_CONTAINER_BACKEND").as_deref() == Ok("youki")
+                {
+                    tracing::info!("Using the youki container backend (no container daemon)");
+                    return Ok(Arc::new(youki::YoukiBackend::new(
+                        youki::YoukiConfig::from_env(),
+                    )?));
+                }
+                Ok(Arc::new(DockerBackend::connect_with_local_defaults()?))
+            }
+        }
+    }
+}
 
 /// Container operations the kubelet needs from a runtime.
 ///
@@ -24,6 +89,11 @@ use async_trait::async_trait;
 /// message, since the kubelet matches on a few of them (e.g. name conflicts).
 #[async_trait]
 pub trait ContainerBackend: Send + Sync {
+    /// The backend creates pod sandboxes and sets up their networking itself.
+    fn manages_pod_network(&self) -> bool {
+        false
+    }
+
     /// Whether containers can join network namespaces the kubelet creates
     /// (`network_mode: "ns:<path>"`). CNI networking is only used when true.
     fn joins_kubelet_netns(&self) -> bool {

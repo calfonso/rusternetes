@@ -60,6 +60,8 @@ pub struct CreateExecOptions {
     pub attach_stderr: Option<bool>,
     pub attach_stdin: Option<bool>,
     pub tty: Option<bool>,
+    /// Command timeout in seconds, if supported by the backend.
+    pub timeout_secs: Option<i64>,
 }
 
 /// In-place resource update for a running container (pod resize).
@@ -123,6 +125,8 @@ pub struct HostConfig {
 /// Everything needed to create a container.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ContainerConfig {
+    /// Present on the pause container when the backend owns pod sandboxes.
+    pub sandbox: Option<SandboxConfig>,
     pub image: Option<String>,
     pub entrypoint: Option<Vec<String>>,
     pub cmd: Option<Vec<String>>,
@@ -131,10 +135,44 @@ pub struct ContainerConfig {
     pub working_dir: Option<String>,
     /// `"uid"` or `"uid:gid"`.
     pub user: Option<String>,
+    /// Numeric group if specified independently of the user.
+    pub run_as_group: Option<i64>,
+    pub run_as_non_root: bool,
+    pub supplemental_groups: Vec<i64>,
+    pub selinux: Option<SelinuxConfig>,
+    pub seccomp: Option<SeccompConfig>,
     pub hostname: Option<String>,
     /// `"<port>/<proto>"` keys.
     pub exposed_ports: Option<HashMap<String, HashMap<(), ()>>>,
     pub host_config: Option<HostConfig>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SandboxConfig {
+    pub pod_name: String,
+    pub namespace: String,
+    pub uid: String,
+    pub host_network: bool,
+    pub host_ip: Option<String>,
+    pub host_ipc: bool,
+    pub host_pid: bool,
+    pub share_process_namespace: bool,
+    pub privileged: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SelinuxConfig {
+    pub user: String,
+    pub role: String,
+    pub kind: String,
+    pub level: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum SeccompConfig {
+    RuntimeDefault,
+    Unconfined,
+    Localhost(String),
 }
 
 /// Lifecycle state of a container as the backend reports it.
@@ -281,6 +319,8 @@ pub struct ContainerStats {
     /// cgroup v2 `inactive_file`).
     pub memory_cache: Option<u64>,
     pub cpu_total_usage: u64,
+    /// Instantaneous CPU usage, where 1,000,000,000 is one core.
+    pub cpu_nano_cores: Option<u64>,
     pub system_cpu_usage: Option<u64>,
     pub precpu_total_usage: u64,
     pub precpu_system_cpu_usage: Option<u64>,
