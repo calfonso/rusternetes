@@ -99,6 +99,7 @@ pub struct CustomResourceDefinitionSpec {
 #[serde(rename_all = "camelCase")]
 pub struct CustomResourceDefinitionNames {
     /// Plural is the plural name of the resource (used in URLs: /apis/<group>/<version>/<plural>)
+    #[serde(default)]
     pub plural: String,
 
     /// Singular is the singular name of the resource (used as an alias on CLI)
@@ -106,6 +107,7 @@ pub struct CustomResourceDefinitionNames {
     pub singular: Option<String>,
 
     /// Kind is the serialized kind of the resource (PascalCase)
+    #[serde(default)]
     pub kind: String,
 
     /// ShortNames are short names for the resource (used as aliases on CLI)
@@ -277,6 +279,9 @@ pub struct JSONSchemaProps {
     #[serde(skip_serializing_if = "skip_empty_map")]
     pub definitions: Option<HashMap<String, JSONSchemaProps>>,
 
+    #[serde(rename = "$defs", skip_serializing_if = "skip_empty_map")]
+    pub defs: Option<HashMap<String, JSONSchemaProps>>,
+
     #[serde(rename = "enum", skip_serializing_if = "skip_empty_vec")]
     pub enum_: Option<Vec<serde_json::Value>>,
 
@@ -330,10 +335,13 @@ pub struct JSONSchemaProps {
         rename = "x-kubernetes-validations"
     )]
     pub x_kubernetes_validations: Option<Vec<serde_json::Value>>,
+
+    #[serde(rename = "x-kubernetes-unions", skip_serializing_if = "skip_empty_vec")]
+    pub x_kubernetes_unions: Option<Vec<serde_json::Value>>,
 }
 
 /// JSONSchemaPropsOrArray represents a value that can be either a JSONSchemaProps or an array of them
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, PartialEq)]
 #[serde(untagged)]
 #[allow(clippy::large_enum_variant)]
 pub enum JSONSchemaPropsOrArray {
@@ -341,8 +349,32 @@ pub enum JSONSchemaPropsOrArray {
     Schemas(Vec<JSONSchemaProps>),
 }
 
+impl<'de> Deserialize<'de> for JSONSchemaPropsOrArray {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let mut value = serde_json::Value::deserialize(deserializer)?;
+
+        // The protobuf decoder emits unions as messages. Convert them to
+        // the same shape as a JSON request before decoding the item schema.
+        if let Some(fields) = value.as_object_mut() {
+            if let Some(inner) = fields
+                .remove("jsonSchemas")
+                .or_else(|| fields.remove("schema"))
+            {
+                value = inner;
+            }
+        }
+
+        if value.is_array() {
+            serde_json::from_value(value).map(Self::Schemas)
+        } else {
+            serde_json::from_value(value).map(Self::Schema)
+        }
+        .map_err(serde::de::Error::custom)
+    }
+}
+
 /// JSONSchemaPropsOrBool represents a value that can be either a JSONSchemaProps or a boolean
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, PartialEq)]
 #[serde(untagged)]
 #[allow(clippy::large_enum_variant)]
 pub enum JSONSchemaPropsOrBool {
@@ -350,13 +382,33 @@ pub enum JSONSchemaPropsOrBool {
     Bool(bool),
 }
 
+impl<'de> Deserialize<'de> for JSONSchemaPropsOrBool {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let mut value = serde_json::Value::deserialize(deserializer)?;
+
+        if let Some(fields) = value.as_object_mut() {
+            if let Some(inner) = fields.remove("schema").or_else(|| fields.remove("allows")) {
+                value = inner;
+            }
+        }
+
+        if let Some(allowed) = value.as_bool() {
+            Ok(Self::Bool(allowed))
+        } else {
+            serde_json::from_value(value)
+                .map(Self::Schema)
+                .map_err(serde::de::Error::custom)
+        }
+    }
+}
+
 /// JSONSchemaPropsOrStringArray represents a value that can be either a JSONSchemaProps or a string array
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(untagged)]
 #[allow(clippy::large_enum_variant)]
 pub enum JSONSchemaPropsOrStringArray {
-    Schema(JSONSchemaProps),
     Strings(Vec<String>),
+    Schema(JSONSchemaProps),
 }
 
 /// CustomResourceSubresources defines the status and scale subresources
@@ -626,9 +678,8 @@ mod tests {
         assert_eq!(cluster, r#""Cluster""#);
     }
 
-    /// Test that enum values survive a JSON round-trip through the typed struct.
-    /// This verifies the CRD schema with nested items + enum can be stored as
-    /// raw JSON and deserialized back without losing enum values.
+    /// Nested item schemas must round-trip whether they came from JSON or from
+    /// the protobuf decoder's schema wrapper.
     #[test]
     fn test_enum_survives_json_roundtrip() {
         let crd_json = serde_json::json!({
@@ -676,57 +727,24 @@ mod tests {
             }
         });
 
-        // Deserialize to typed struct
-        let crd: super::super::CustomResourceDefinition =
-            serde_json::from_value(crd_json).expect("Failed to deserialize CRD");
-
-        // Check that enum values are preserved in the typed struct
-        let version = &crd.spec.versions[0];
-        let schema = version.schema.as_ref().expect("no schema");
-        let spec_schema = schema
-            .open_apiv3_schema
-            .properties
-            .as_ref()
-            .unwrap()
-            .get("spec")
-            .unwrap();
-        let bars_schema = spec_schema
-            .properties
-            .as_ref()
-            .unwrap()
-            .get("bars")
-            .unwrap();
-
-        match bars_schema.items.as_ref() {
-            Some(items) => match items.as_ref() {
-                JSONSchemaPropsOrArray::Schema(item_schema) => {
-                    let feeling = item_schema
-                        .properties
-                        .as_ref()
-                        .unwrap()
-                        .get("feeling")
-                        .unwrap();
-                    assert_eq!(
-                        feeling.enum_,
-                        Some(vec![serde_json::json!("Great"), serde_json::json!("Down")]),
-                        "enum values should survive deserialization"
-                    );
-                }
-                JSONSchemaPropsOrArray::Schemas(_) => {
-                    panic!("items should be Schema variant, not Schemas");
-                }
-            },
-            None => panic!("items should not be None"),
-        }
-
-        // Serialize back and check again
-        let roundtripped = serde_json::to_value(&crd).expect("Failed to serialize CRD");
-        let feeling_enum = &roundtripped["spec"]["versions"][0]["schema"]["openAPIV3Schema"]
-            ["properties"]["spec"]["properties"]["bars"]["items"]["properties"]["feeling"]["enum"];
-        assert_eq!(
-            feeling_enum,
-            &serde_json::json!(["Great", "Down"]),
-            "enum values should survive full JSON round-trip"
+        let item_path = concat!(
+            "/spec/versions/0/schema/openAPIV3Schema",
+            "/properties/spec/properties/bars/items"
         );
+        let mut wrapped = crd_json.clone();
+        let items = wrapped.pointer_mut(item_path).unwrap();
+        *items = serde_json::json!({"schema": items.take()});
+
+        for input in [crd_json, wrapped] {
+            let crd: CustomResourceDefinition = serde_json::from_value(input).unwrap();
+            let roundtripped = serde_json::to_value(crd).unwrap();
+            let item_schema = roundtripped.pointer(item_path).unwrap();
+
+            assert_eq!(item_schema["type"], "object");
+            assert_eq!(
+                item_schema["properties"]["feeling"]["enum"],
+                serde_json::json!(["Great", "Down"]),
+            );
+        }
     }
 }
