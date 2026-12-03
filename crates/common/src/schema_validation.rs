@@ -63,9 +63,13 @@ impl SchemaValidator {
     /// Validate a JSON value against a schema WITHOUT checking for unknown fields.
     /// Used for normal (non-strict) validation where unknown fields are pruned
     /// rather than rejected. Still validates types, required fields, enums, etc.
-    pub fn validate_no_unknown_check(schema: &JSONSchemaProps, value: &Value) -> Result<(), Error> {
+    pub fn validate_no_unknown_check(
+        schema: &JSONSchemaProps,
+        value: &Value,
+        base_path: &str,
+    ) -> Result<(), Error> {
         let mut dummy = Vec::new();
-        Self::validate_with_path_skip_unknown(schema, value, "", &mut dummy)
+        Self::validate_with_path_skip_unknown(schema, value, base_path, &mut dummy)
     }
 
     /// Validate with strict mode — returns unknown fields as K8s-formatted errors.
@@ -76,20 +80,16 @@ impl SchemaValidator {
         base_path: &str,
     ) -> Result<(), Error> {
         let mut unknown_fields = Vec::new();
-        Self::validate_with_path(schema, value, "", &mut unknown_fields)?;
+        Self::validate_with_path(schema, value, base_path, &mut unknown_fields)?;
         if !unknown_fields.is_empty() {
             unknown_fields.sort();
             let msg = unknown_fields
                 .iter()
                 .map(|p| {
-                    // Convert ".foo" to "spec.foo" by prepending base_path
-                    let field = p.trim_start_matches('.');
-                    let full_path = if base_path.is_empty() {
-                        field.to_string()
-                    } else {
-                        format!("{}.{}", base_path, field)
-                    };
-                    format!("strict decoding error: unknown field \"{}\"", full_path)
+                    format!(
+                        "strict decoding error: unknown field \"{}\"",
+                        p.trim_start_matches('.')
+                    )
                 })
                 .collect::<Vec<_>>()
                 .join(", ");
@@ -748,6 +748,19 @@ mod tests {
 
         let invalid = json!({});
         assert!(SchemaValidator::validate(&schema, &invalid).is_err());
+
+        for error in [
+            SchemaValidator::validate_strict(&schema, &invalid, "spec").unwrap_err(),
+            SchemaValidator::validate_no_unknown_check(&schema, &invalid, "spec").unwrap_err(),
+        ] {
+            assert!(error.to_string().contains("spec.name: Required value"));
+        }
+
+        let unknown = json!({"name": "test", "extra": true});
+        let strict_err = SchemaValidator::validate_strict(&schema, &unknown, "spec").unwrap_err();
+        assert!(strict_err
+            .to_string()
+            .contains("strict decoding error: unknown field \"spec.extra\""));
     }
 
     #[test]
@@ -968,13 +981,13 @@ mod tests {
         // Valid value: feeling = "Great"
         let valid_cr = json!({"bars": [{"name": "test-bar", "feeling": "Great"}]});
         assert!(
-            SchemaValidator::validate_no_unknown_check(&spec_schema, &valid_cr).is_ok(),
+            SchemaValidator::validate_no_unknown_check(&spec_schema, &valid_cr, "spec").is_ok(),
             "Valid enum value 'Great' should be accepted"
         );
 
         // Invalid value: feeling = "NonExistentValue"
         let invalid_cr = json!({"bars": [{"name": "test-bar", "feeling": "NonExistentValue"}]});
-        let result = SchemaValidator::validate_no_unknown_check(&spec_schema, &invalid_cr);
+        let result = SchemaValidator::validate_no_unknown_check(&spec_schema, &invalid_cr, "spec");
         assert!(
             result.is_err(),
             "Invalid enum value 'NonExistentValue' should be rejected"

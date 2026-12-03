@@ -1366,13 +1366,17 @@ fn validate_custom_resource(
                 // Validate spec if present
                 if let Some(ref spec) = cr.spec {
                     if let Some(spec_schema) = properties.get("spec") {
-                        SchemaValidator::validate_no_unknown_check(spec_schema, spec)?;
+                        SchemaValidator::validate_no_unknown_check(spec_schema, spec, "spec")?;
                     }
                 }
                 // Validate status if present
                 if let Some(ref status) = cr.status {
                     if let Some(status_schema) = properties.get("status") {
-                        SchemaValidator::validate_no_unknown_check(status_schema, status)?;
+                        SchemaValidator::validate_no_unknown_check(
+                            status_schema,
+                            status,
+                            "status",
+                        )?;
                     }
                 }
                 // Validate extra top-level fields (e.g., cronies, hostPort)
@@ -1381,7 +1385,7 @@ fn validate_custom_resource(
                         continue;
                     }
                     if let Some(field_schema) = properties.get(key) {
-                        SchemaValidator::validate_no_unknown_check(field_schema, value)?;
+                        SchemaValidator::validate_no_unknown_check(field_schema, value, key)?;
                     }
                 }
             }
@@ -1866,6 +1870,58 @@ mod tests {
 
         let result = validate_custom_resource(&crd, "v1", &cr);
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_validate_custom_resource_includes_base_field_path() {
+        use rusternetes_common::resources::crd::JSONSchemaProps;
+        use rusternetes_common::resources::CustomResourceValidation;
+
+        let required_obj = |field: &str| {
+            let mut props = std::collections::HashMap::new();
+            props.insert(
+                field.to_string(),
+                JSONSchemaProps {
+                    type_: Some("string".to_string()),
+                    ..Default::default()
+                },
+            );
+            JSONSchemaProps {
+                type_: Some("object".to_string()),
+                required: Some(vec![field.to_string()]),
+                properties: Some(props),
+                ..Default::default()
+            }
+        };
+
+        let mut top_properties = std::collections::HashMap::new();
+        top_properties.insert("spec".to_string(), required_obj("cronSpec"));
+        top_properties.insert("status".to_string(), required_obj("phase"));
+        top_properties.insert("cronies".to_string(), required_obj("schedule"));
+
+        let mut crd = create_test_crd();
+        crd.spec.versions[0].schema = Some(CustomResourceValidation {
+            open_apiv3_schema: JSONSchemaProps {
+                type_: Some("object".to_string()),
+                properties: Some(top_properties),
+                ..Default::default()
+            },
+        });
+
+        let mut spec_missing = create_test_custom_resource();
+        spec_missing.spec = Some(json!({}));
+        let err = validate_custom_resource(&crd, "v1", &spec_missing).unwrap_err();
+        assert!(err.to_string().contains("spec.cronSpec: Required value"));
+
+        let mut status_missing = create_test_custom_resource();
+        status_missing.status = Some(json!({}));
+        let err = validate_custom_resource(&crd, "v1", &status_missing).unwrap_err();
+        assert!(err.to_string().contains("status.phase: Required value"));
+
+        let mut extra_missing = create_test_custom_resource();
+        extra_missing.extra.insert("cronies".to_string(), json!({}));
+        let err = validate_custom_resource(&crd, "v1", &extra_missing).unwrap_err();
+        assert!(err.to_string().contains("cronies.schedule: Required value"));
     }
 
     /// Helper: create a CRD with a schema that has default values
