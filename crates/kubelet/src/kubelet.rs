@@ -1359,12 +1359,6 @@ impl Kubelet {
             .and_then(|s| s.phase.as_ref())
             .map(|p| matches!(p, Phase::Succeeded | Phase::Failed))
             .unwrap_or(false);
-        let restart_policy = pod
-            .spec
-            .as_ref()
-            .and_then(|s| s.restart_policy.as_deref())
-            .unwrap_or("Always");
-        let terminal_and_done = is_terminal_phase && restart_policy != "Always";
         // A pod that is still present, not being deleted and not terminal must
         // be running. If a previous incarnation left the worker state at
         // Terminating/Terminated (e.g. after a failed stop), the pod would never
@@ -1373,7 +1367,7 @@ impl Kubelet {
             current_state,
             PodWorkerState::TerminatingPod | PodWorkerState::TerminatedPod
         ) && pod.metadata.deletion_timestamp.is_none()
-            && !terminal_and_done;
+            && !is_terminal_phase;
         if stale_terminal_state {
             warn!(
                 "Pod {}/{} has stale worker state, resetting to SyncPod",
@@ -1394,7 +1388,7 @@ impl Kubelet {
                 .unwrap_or(PodWorkerState::SyncPod)
         };
 
-        let needs_terminating = (pod.metadata.deletion_timestamp.is_some() || terminal_and_done)
+        let needs_terminating = (pod.metadata.deletion_timestamp.is_some() || is_terminal_phase)
             && matches!(current_state, PodWorkerState::SyncPod);
 
         if needs_terminating {
@@ -1436,6 +1430,7 @@ impl Kubelet {
                         {
                             status.phase = Some(Phase::Succeeded);
                         }
+                        Self::mark_terminal_conditions_not_ready(status);
                         // Refresh init container statuses — set ready=true for
                         // all completed init containers. When the pod reaches
                         // Succeeded, all init containers must have completed.
@@ -1501,6 +1496,7 @@ impl Kubelet {
                         {
                             status.phase = Some(Phase::Succeeded);
                         }
+                        Self::mark_terminal_conditions_not_ready(status);
                     }
                     if !pod_status_equal(&original, &p) {
                         let _ = self.storage.update(&key, &p).await;
@@ -1549,10 +1545,12 @@ impl Kubelet {
             if let Ok(mut p) = self.storage.get::<Pod>(&key).await {
                 let original = p.clone();
                 if let Some(ref mut status) = p.status {
-                    if status.phase != Some(Phase::Failed) {
+                    if status.phase != Some(Phase::Failed) && status.phase != Some(Phase::Succeeded)
+                    {
                         status.phase = Some(Phase::Succeeded);
                     }
                     Self::fixup_init_container_ready(status);
+                    Self::mark_terminal_conditions_not_ready(status);
                 }
                 let fresh_statuses = self.runtime.get_container_statuses(&p).await.ok();
                 if let Some(ref mut status) = p.status {
@@ -1993,6 +1991,15 @@ impl Kubelet {
                                 {
                                     if let Ok(fresh_pod) = self.storage.get::<Pod>(&key).await {
                                         let mut retry_pod = fresh_pod;
+                                        if matches!(
+                                            retry_pod
+                                                .status
+                                                .as_ref()
+                                                .and_then(|s| s.phase.as_ref()),
+                                            Some(Phase::Succeeded | Phase::Failed)
+                                        ) {
+                                            return Ok(());
+                                        }
                                         // Re-fetch ALL statuses for the retry — stale
                                         // init_container_statuses from an intermediate
                                         // write may have ready=false for completed inits.
@@ -2391,6 +2398,13 @@ impl Kubelet {
                         Ok(p) => p,
                         _ => pod.clone(),
                     };
+
+                    if matches!(
+                        fresh_pod.status.as_ref().and_then(|s| s.phase.as_ref()),
+                        Some(Phase::Succeeded | Phase::Failed)
+                    ) {
+                        return Ok(());
+                    }
 
                     // Get container statuses
                     let container_statuses =
@@ -3362,6 +3376,14 @@ impl Kubelet {
                                 Ok(p) => p,
                                 Err(_) => pod.clone(),
                             };
+
+                            if matches!(
+                                new_pod.status.as_ref().and_then(|s| s.phase.as_ref()),
+                                Some(Phase::Succeeded | Phase::Failed)
+                            ) {
+                                return Ok(());
+                            }
+
                             // Update ephemeral container statuses from Docker
                             let ephemeral_container_statuses = self
                                 .runtime
@@ -3413,6 +3435,12 @@ impl Kubelet {
                                 // CAS conflict — re-read and retry once
                                 debug!("Pod status update CAS conflict, retrying: {}", e);
                                 if let Ok(mut fresh_pod) = self.storage.get::<Pod>(&key).await {
+                                    if matches!(
+                                        fresh_pod.status.as_ref().and_then(|s| s.phase.as_ref()),
+                                        Some(Phase::Succeeded | Phase::Failed)
+                                    ) {
+                                        return Ok(());
+                                    }
                                     if let Some(ref mut status) = fresh_pod.status {
                                         status.container_statuses = new_pod
                                             .status
@@ -3817,6 +3845,37 @@ impl Kubelet {
         ]
     }
 
+    fn mark_terminal_conditions_not_ready(status: &mut PodStatus) {
+        let reason = match status.phase {
+            Some(Phase::Succeeded) => "PodCompleted",
+            _ => "ContainersNotReady",
+        };
+        let now = Some(chrono::Utc::now());
+        let conditions = status.conditions.get_or_insert_with(Vec::new);
+
+        for condition_type in ["ContainersReady", "Ready"] {
+            if let Some(current) = conditions
+                .iter_mut()
+                .find(|c| c.condition_type == condition_type)
+            {
+                if current.status != "False" {
+                    current.status = "False".to_string();
+                    current.reason = Some(reason.to_string());
+                    current.last_transition_time = now;
+                }
+            } else {
+                conditions.push(PodCondition {
+                    condition_type: condition_type.to_string(),
+                    status: "False".to_string(),
+                    reason: Some(reason.to_string()),
+                    message: None,
+                    last_transition_time: now,
+                    observed_generation: None,
+                });
+            }
+        }
+    }
+
     /// Build conditions for a pod whose init containers failed.
     fn init_failed_pod_conditions(incomplete_init_names: &[String]) -> Vec<PodCondition> {
         let now = Some(chrono::Utc::now());
@@ -3997,6 +4056,14 @@ impl Kubelet {
             Err(_) => pod.clone(),
         };
         let original = new_pod.clone();
+
+        if matches!(
+            original.status.as_ref().and_then(|s| s.phase.as_ref()),
+            Some(Phase::Succeeded | Phase::Failed)
+        ) && !matches!(phase, Phase::Succeeded | Phase::Failed)
+        {
+            return Ok(());
+        }
 
         let mut status = new_pod.status.take().unwrap_or_default();
         status.phase = Some(phase);
@@ -4860,5 +4927,67 @@ mod tests {
         wait_for_ready(&kubelet, "/registry/pods/ns-a/web").await;
 
         assert!(!kubelet.pod_workers.lock().unwrap()["ns-a/web"].is_closed());
+    }
+
+    #[tokio::test]
+    async fn externally_failed_pod_with_restart_always_stops_containers_and_stays_failed() {
+        use rusternetes_storage::Storage;
+
+        let (_volumes, kubelet, backend) = worker_fixture().await;
+
+        let mut pod = make_pod("ss-0", "demo", None);
+        pod.metadata.uid = "ss-0-uid".to_string();
+        let spec = pod.spec.as_mut().unwrap();
+        spec.restart_policy = Some("Always".to_string());
+        spec.automount_service_account_token = Some(false);
+        spec.node_name = Some("node-1".to_string());
+        pod.status = Some(PodStatus {
+            phase: Some(Phase::Failed),
+            reason: Some("Evicted".to_string()),
+            conditions: Some(super::Kubelet::running_pod_conditions()),
+            container_statuses: Some(vec![make_running_container_status("app")]),
+            ..Default::default()
+        });
+
+        let key = "/registry/pods/demo/ss-0";
+        let pod = kubelet.storage.create(key, &pod).await.unwrap();
+        backend.add("ss-0_app", "running", 0);
+
+        // First sync: transitions SyncPod -> TerminatingPod -> TerminatedPod and stops running containers.
+        Box::pin(kubelet.sync_pod(&pod)).await.unwrap();
+
+        let after_first: Pod = kubelet.storage.get(key).await.unwrap();
+        let status = after_first.status.as_ref().unwrap();
+        assert_eq!(status.phase, Some(Phase::Failed));
+        assert_eq!(
+            backend.state.lock().unwrap().containers["ss-0_app"].state,
+            "exited"
+        );
+        let conditions = status.conditions.as_ref().unwrap();
+        assert_eq!(
+            conditions
+                .iter()
+                .find(|c| c.condition_type == "Ready")
+                .unwrap()
+                .status,
+            "False"
+        );
+        assert_eq!(
+            conditions
+                .iter()
+                .find(|c| c.condition_type == "ContainersReady")
+                .unwrap()
+                .status,
+            "False"
+        );
+
+        // Second sync (in TerminatedPod state): pod remains in storage with Phase::Failed.
+        Box::pin(kubelet.sync_pod(&after_first)).await.unwrap();
+
+        let after_second: Pod = kubelet.storage.get(key).await.unwrap();
+        assert_eq!(
+            after_second.status.as_ref().unwrap().phase,
+            Some(Phase::Failed)
+        );
     }
 }
