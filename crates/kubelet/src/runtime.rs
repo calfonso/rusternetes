@@ -1956,7 +1956,7 @@ impl ContainerRuntime {
                         let proto = port.protocol.as_deref().unwrap_or("TCP").to_lowercase();
                         let port_key = format!("{}/{}", port.container_port, proto);
                         exposed_ports.insert(port_key.clone(), HashMap::new());
-                        if let Some(host_port) = port.host_port {
+                        if let Some(host_port) = port.host_port.filter(|&hp| hp > 0) {
                             // Use the pod spec's hostIP if specified, otherwise 0.0.0.0.
                             // Different pods can bind the same port on different hostIPs.
                             // K8s ref: pkg/kubelet/cm/container_manager_linux.go
@@ -4887,7 +4887,7 @@ impl ContainerRuntime {
                     let port_key = format!("{}/{}", port.container_port, proto);
                     exposed_ports.insert(port_key.clone(), HashMap::new());
 
-                    if let Some(host_port) = port.host_port {
+                    if let Some(host_port) = port.host_port.filter(|&hp| hp > 0) {
                         // Use the pod spec's hostIP if specified, otherwise 0.0.0.0.
                         // K8s allows different pods to bind the same hostPort on
                         // different hostIPs (e.g., 127.0.0.1 vs 172.18.0.6).

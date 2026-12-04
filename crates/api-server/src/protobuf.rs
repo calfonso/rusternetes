@@ -26,9 +26,13 @@ const WIRE_32BIT: u8 = 5;
 pub(crate) enum FieldSpec {
     Str,
     Int,
+    IntOmitZero,
     Bool,
+    BoolOmitZero,
     Float,
+    FloatOmitZero,
     Bytes,
+    BytesOmitEmpty,
     IntOrString,
     JsonRaw,
     StringMap,
@@ -51,9 +55,13 @@ impl FieldSpec {
         match self {
             Self::Str => FieldType::String,
             Self::Int => FieldType::Int,
+            Self::IntOmitZero => FieldType::IntOmitZero,
             Self::Bool => FieldType::Bool,
+            Self::BoolOmitZero => FieldType::BoolOmitZero,
             Self::Float => FieldType::Float,
+            Self::FloatOmitZero => FieldType::FloatOmitZero,
             Self::Bytes => FieldType::Bytes,
+            Self::BytesOmitEmpty => FieldType::BytesOmitEmpty,
             Self::IntOrString => FieldType::IntOrString,
             Self::JsonRaw => FieldType::JsonRaw,
             Self::StringMap => FieldType::StringMap,
@@ -80,10 +88,16 @@ pub enum FieldType {
     String,
     /// Scalar integer field (int32, int64, uint32, uint64)
     Int,
+    /// Scalar integer field omitted when 0 (non-pointer Go field with `omitempty`)
+    IntOmitZero,
     /// Scalar boolean field
     Bool,
+    /// Scalar boolean field omitted when false (non-pointer Go field with `omitempty`)
+    BoolOmitZero,
     /// Scalar floating-point field (double / float)
     Float,
+    /// Scalar floating-point field omitted when 0.0 (non-pointer Go field with `omitempty`)
+    FloatOmitZero,
     /// Nested message — value is the message type name for schema lookup
     Message(String),
     /// Nested message whose decoded fields merge inline into the parent JSON object (Go `,inline`)
@@ -96,6 +110,8 @@ pub enum FieldType {
     Repeated(Box<FieldType>),
     /// Bytes field — base64 encode
     Bytes,
+    /// Bytes field omitted when empty (non-pointer Go `[]byte` with `omitempty`)
+    BytesOmitEmpty,
     /// IntOrString — K8s special type, try string first then int
     IntOrString,
     /// map<string, Message> — encoded as repeated MapEntry with key=string, value=message
@@ -213,11 +229,18 @@ impl ProtoRegistry {
                     pos = new_pos;
 
                     if let Some((name, field_type)) = schema.fields.get(&field_num) {
-                        let is_bool = matches!(field_type, FieldType::Bool)
-                            || matches!(
-                                field_type,
-                                FieldType::Repeated(inner) if matches!(inner.as_ref(), FieldType::Bool)
-                            );
+                        if matches!(field_type, FieldType::IntOmitZero | FieldType::BoolOmitZero)
+                            && value == 0
+                        {
+                            continue;
+                        }
+                        let is_bool = matches!(
+                            field_type,
+                            FieldType::Bool | FieldType::BoolOmitZero
+                        ) || matches!(
+                            field_type,
+                            FieldType::Repeated(inner) if matches!(inner.as_ref(), FieldType::Bool | FieldType::BoolOmitZero)
+                        );
                         let json_val = if is_bool {
                             Value::Bool(value != 0)
                         } else {
@@ -245,11 +268,23 @@ impl ProtoRegistry {
                     pos += 8;
 
                     if let Some((name, field_type)) = schema.fields.get(&field_num) {
-                        let is_float = matches!(field_type, FieldType::Float)
-                            || matches!(
-                                field_type,
-                                FieldType::Repeated(inner) if matches!(inner.as_ref(), FieldType::Float)
-                            );
+                        let is_float = matches!(
+                            field_type,
+                            FieldType::Float | FieldType::FloatOmitZero
+                        ) || matches!(
+                            field_type,
+                            FieldType::Repeated(inner) if matches!(inner.as_ref(), FieldType::Float | FieldType::FloatOmitZero)
+                        );
+                        if matches!(field_type, FieldType::FloatOmitZero)
+                            && f64::from_le_bytes(raw) == 0.0
+                        {
+                            continue;
+                        }
+                        if matches!(field_type, FieldType::IntOmitZero)
+                            && u64::from_le_bytes(raw) == 0
+                        {
+                            continue;
+                        }
                         let json_val = if is_float {
                             json!(f64::from_le_bytes(raw))
                         } else {
@@ -283,10 +318,12 @@ impl ProtoRegistry {
                     pos += len;
 
                     if let Some((name, field_type)) = schema.fields.get(&field_num) {
-                        // Go's go-to-protobuf always emits non-pointer string fields as
+                        // Go's go-to-protobuf always emits non-pointer string/[]byte fields as
                         // length-0 bytes on the wire even when unset (json:",omitempty").
-                        // Omit empty scalar strings so Rust Option<String> decodes as None.
-                        if matches!(field_type, FieldType::String) && field_data.is_empty() {
+                        // Omit empty scalar strings/bytes so Rust Option<String> decodes as None.
+                        if matches!(field_type, FieldType::String | FieldType::BytesOmitEmpty)
+                            && field_data.is_empty()
+                        {
                             continue;
                         }
 
@@ -354,11 +391,23 @@ impl ProtoRegistry {
                     pos += 4;
 
                     if let Some((name, field_type)) = schema.fields.get(&field_num) {
-                        let is_float = matches!(field_type, FieldType::Float)
-                            || matches!(
-                                field_type,
-                                FieldType::Repeated(inner) if matches!(inner.as_ref(), FieldType::Float)
-                            );
+                        let is_float = matches!(
+                            field_type,
+                            FieldType::Float | FieldType::FloatOmitZero
+                        ) || matches!(
+                            field_type,
+                            FieldType::Repeated(inner) if matches!(inner.as_ref(), FieldType::Float | FieldType::FloatOmitZero)
+                        );
+                        if matches!(field_type, FieldType::FloatOmitZero)
+                            && f32::from_le_bytes(raw) == 0.0
+                        {
+                            continue;
+                        }
+                        if matches!(field_type, FieldType::IntOmitZero)
+                            && u32::from_le_bytes(raw) == 0
+                        {
+                            continue;
+                        }
                         let json_val = if is_float {
                             json!(f32::from_le_bytes(raw))
                         } else {
@@ -393,7 +442,7 @@ impl ProtoRegistry {
     fn decode_field_value(&self, field_type: &FieldType, data: &[u8]) -> Value {
         match field_type {
             FieldType::String => Value::String(String::from_utf8_lossy(data).to_string()),
-            FieldType::Bytes => {
+            FieldType::Bytes | FieldType::BytesOmitEmpty => {
                 use base64::Engine;
                 Value::String(base64::engine::general_purpose::STANDARD.encode(data))
             }
@@ -476,14 +525,14 @@ impl ProtoRegistry {
                     }
                 }
             }
-            FieldType::Int => {
+            FieldType::Int | FieldType::IntOmitZero => {
                 if let Some((val, _)) = read_varint(data, 0) {
                     json!(val as i64)
                 } else {
                     Value::Null
                 }
             }
-            FieldType::Float => {
+            FieldType::Float | FieldType::FloatOmitZero => {
                 if data.len() == 8 {
                     json!(f64::from_le_bytes(data.try_into().unwrap()))
                 } else if data.len() == 4 {
@@ -492,7 +541,7 @@ impl ProtoRegistry {
                     Value::Null
                 }
             }
-            FieldType::Bool => {
+            FieldType::Bool | FieldType::BoolOmitZero => {
                 if data.first() == Some(&1) {
                     Value::Bool(true)
                 } else {
@@ -1301,10 +1350,18 @@ mod tests {
         vol_mount.extend(pb_str(4, ""));
         vol_mount.extend(pb_str(6, ""));
 
+        // ContainerPort with go-to-protobuf zero hostPort (field 2 = 0) and containerPort 9080 (field 3)
+        let mut container_port = pb_str(1, "http");
+        container_port.extend(pb_varint(2, 0));
+        container_port.extend(pb_varint(3, 9080));
+        container_port.extend(pb_str(4, "TCP"));
+        container_port.extend(pb_str(5, ""));
+
         // Container with go-to-protobuf empty workingDir, terminationMessagePath, imagePullPolicy
         let mut container = pb_str(1, "conformance-container");
         container.extend(pb_str(2, "registry.k8s.io/conformance:v1.37.2"));
         container.extend(pb_str(5, ""));
+        container.extend(pb_bytes(6, &container_port));
         container.extend(pb_bytes(9, &vol_mount));
         container.extend(pb_str(13, ""));
         container.extend(pb_str(14, ""));
@@ -1361,8 +1418,8 @@ mod tests {
         assert_eq!(spec.scheduler_name, None);
         assert_eq!(spec.priority_class_name, None);
         assert!(spec.host_aliases.is_none());
-        assert_eq!(spec.host_pid, Some(false));
-        assert_eq!(spec.host_ipc, Some(false));
+        assert_eq!(spec.host_pid, None);
+        assert_eq!(spec.host_ipc, None);
 
         let volumes = spec.volumes.as_ref().expect("volumes present");
         assert_eq!(volumes.len(), 1);
@@ -1375,6 +1432,10 @@ mod tests {
         assert_eq!(c.working_dir, None);
         assert_eq!(c.termination_message_path, None);
         assert_eq!(c.image_pull_policy, None);
+        let ports = c.ports.as_ref().expect("ports present");
+        assert_eq!(ports.len(), 1);
+        assert_eq!(ports[0].container_port, 9080);
+        assert_eq!(ports[0].host_port, None);
 
         let mounts = c.volume_mounts.as_ref().expect("volumeMounts present");
         assert_eq!(mounts.len(), 1);

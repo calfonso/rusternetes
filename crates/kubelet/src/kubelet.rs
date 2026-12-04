@@ -1900,7 +1900,7 @@ impl Kubelet {
                     .iter()
                     .flat_map(|c| c.ports.iter().flatten())
                     .filter_map(|p| {
-                        p.host_port.map(|hp| {
+                        p.host_port.filter(|&hp| hp > 0).map(|hp| {
                             let proto = p.protocol.clone().unwrap_or_else(|| "TCP".to_string());
                             let ip = p.host_ip.clone().unwrap_or_default();
                             (hp, proto, ip)
@@ -1939,7 +1939,7 @@ impl Kubelet {
                             if let Some(existing_spec) = &existing.spec {
                                 for c in &existing_spec.containers {
                                     for ep in c.ports.iter().flatten() {
-                                        if let Some(ehp) = ep.host_port {
+                                        if let Some(ehp) = ep.host_port.filter(|&hp| hp > 0) {
                                             let eproto = ep.protocol.as_deref().unwrap_or("TCP");
                                             // Must match port AND protocol to conflict
                                             // K8s ref: pkg/scheduler/framework/types.go — CheckConflict
