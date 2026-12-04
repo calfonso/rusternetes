@@ -1494,6 +1494,7 @@ mod tests {
                 volumes_in_use: None,
                 volumes_attached: None,
                 config: None,
+                declared_features: None,
                 runtime_handlers: None,
                 features: None,
             }),

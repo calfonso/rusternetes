@@ -85,6 +85,22 @@ fn widget_crd() -> Value {
 }
 
 #[tokio::test]
+async fn version_and_openapi_report_v1_37_2() {
+    let (_, app) = router_with_storage();
+
+    let (status, version) = send(&app, "GET", "/version", Value::Null).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(version["minor"], "37");
+    assert_eq!(version["gitVersion"], "v1.37.2");
+
+    for path in ["/openapi/v2", "/openapi/v3/api/v1"] {
+        let (status, spec) = send(&app, "GET", path, Value::Null).await;
+        assert_eq!(status, StatusCode::OK, "{path}: {spec}");
+        assert_eq!(spec["info"]["version"], "v1.37.2", "{path}");
+    }
+}
+
+#[tokio::test]
 async fn crd_openapi_metadata_ref_exposes_standard_fields() {
     let (_, app) = router_with_storage();
 
@@ -109,7 +125,7 @@ async fn crd_openapi_metadata_ref_exposes_standard_fields() {
         assert_eq!(status, StatusCode::OK);
 
         if url == "/openapi/v2" {
-            assert_eq!(doc["info"]["version"], "v1.35.0");
+            assert_eq!(doc["info"]["version"], "v1.37.2");
         }
 
         let metadata = &doc.pointer(schemas).unwrap()["com.example.mygroup.v1.Widget"]

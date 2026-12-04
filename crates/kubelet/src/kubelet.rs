@@ -596,8 +596,8 @@ impl Kubelet {
                     .cri_identity()
                     .unwrap_or("containerd://1.7.0")
                     .to_string(),
-                kubelet_version: "v1.35.0-rusternetes".to_string(),
-                kube_proxy_version: "v1.35.0-rusternetes".to_string(),
+                kubelet_version: "v1.37.2-rusternetes".to_string(),
+                kube_proxy_version: "v1.37.2-rusternetes".to_string(),
                 operating_system: "linux".to_string(),
                 architecture: "amd64".to_string(),
                 swap: None,
@@ -614,6 +614,7 @@ impl Kubelet {
             }),
             config: None,
             features: None,
+            declared_features: Some(Self::declared_features()),
             runtime_handlers: None,
         });
 
@@ -624,17 +625,122 @@ impl Kubelet {
             .unwrap_or_else(|_| "failed to serialize".to_string());
         debug!("Registering node with spec: {}", node_json);
 
-        // Try to create, if it exists, update it
+        // Keep the existing UID, labels, spec and conditions on restart.
         match self.storage.create(&key, &node).await {
             Ok(_) => info!("Node registered successfully"),
-            Err(rusternetes_common::Error::AlreadyExists(_)) => {
-                self.storage.update(&key, &node).await?;
+            Err(Error::AlreadyExists(_)) => {
+                let initial_status = node.status.as_ref().unwrap();
+                let initial_labels = node.metadata.labels.as_ref().unwrap();
+                self.update_node_with_retry(&key, |existing| {
+                    let labels = existing.metadata.labels.get_or_insert_with(HashMap::new);
+                    for (key, value) in initial_labels {
+                        labels.entry(key.clone()).or_insert_with(|| value.clone());
+                    }
+
+                    let status = existing
+                        .status
+                        .get_or_insert_with(|| initial_status.clone());
+                    status.addresses.clone_from(&initial_status.addresses);
+                    status.node_info.clone_from(&initial_status.node_info);
+                    status
+                        .daemon_endpoints
+                        .clone_from(&initial_status.daemon_endpoints);
+                    Self::mark_node_ready(existing, true);
+                    self.fill_node_status_defaults(existing);
+                    Ok(true)
+                })
+                .await?;
                 info!("Node updated successfully");
             }
             Err(e) => return Err(e.into()),
         }
 
         Ok(())
+    }
+
+    async fn update_node_with_retry(
+        &self,
+        key: &str,
+        mutate: impl Fn(&mut Node) -> Result<bool>,
+    ) -> Result<Node> {
+        const ATTEMPTS: usize = 5;
+        for attempt in 1..=ATTEMPTS {
+            let mut node: Node = self.storage.get(key).await?;
+            if !mutate(&mut node)? {
+                return Ok(node);
+            }
+
+            match self.storage.update(key, &node).await {
+                Ok(updated) => return Ok(updated),
+                Err(Error::Conflict(_)) if attempt < ATTEMPTS => {
+                    tokio::time::sleep(Duration::from_millis(20 * attempt as u64)).await;
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        unreachable!()
+    }
+
+    fn mark_node_ready(node: &mut Node, force_heartbeat: bool) -> bool {
+        let conditions = node
+            .status
+            .get_or_insert_with(NodeStatus::default)
+            .conditions
+            .get_or_insert_with(Vec::new);
+        let now = chrono::Utc::now();
+        let mut changed = false;
+
+        let ready = if let Some(ready) = conditions.iter_mut().find(|c| c.condition_type == "Ready")
+        {
+            ready
+        } else {
+            conditions.push(NodeCondition {
+                condition_type: "Ready".into(),
+                status: String::new(),
+                last_heartbeat_time: None,
+                last_transition_time: None,
+                reason: None,
+                message: None,
+            });
+            conditions.last_mut().unwrap()
+        };
+
+        if ready.status != "True" {
+            ready.status = "True".into();
+            ready.last_transition_time = Some(now);
+            ready.reason = Some("KubeletReady".into());
+            ready.message = Some("kubelet is posting ready status".into());
+            changed = true;
+        }
+        if changed
+            || force_heartbeat
+            || ready
+                .last_heartbeat_time
+                .is_none_or(|last| last > now || now - last >= chrono::Duration::seconds(10))
+        {
+            ready.last_heartbeat_time = Some(now);
+            changed = true;
+        }
+
+        if let Some(spec) = &mut node.spec {
+            if let Some(taints) = &mut spec.taints {
+                let before = taints.len();
+                taints.retain(|taint| {
+                    !matches!(
+                        taint.key.as_str(),
+                        "node.kubernetes.io/not-ready" | "node.kubernetes.io/unreachable"
+                    )
+                });
+                if taints.len() != before {
+                    changed = true;
+                    if taints.is_empty() {
+                        spec.taints = None;
+                    }
+                }
+            }
+        }
+
+        changed
     }
 
     /// Detect the node's internal IP address.
@@ -684,7 +790,6 @@ impl Kubelet {
         debug!("Updating node status");
 
         let key = build_key("nodes", None, &self.node_name);
-        let mut node: Node = self.storage.get(&key).await?;
 
         // Get current node resource statistics
         let node_stats = get_node_stats();
@@ -693,17 +798,36 @@ impl Kubelet {
         // is dropped before any subsequent .await points.
         let active_signals = {
             let mut eviction_manager = self.eviction_manager.lock().unwrap();
-            let active_signals = eviction_manager.check_eviction_needed(&node_stats);
-
-            if !active_signals.is_empty() {
-                info!("Resource pressure detected: {:?}", active_signals);
-                eviction_manager.update_node_conditions(&mut node, &active_signals)?;
-            } else {
-                eviction_manager.update_node_conditions(&mut node, &[])?;
-            }
-            active_signals
+            eviction_manager.check_eviction_needed(&node_stats)
         };
+        if !active_signals.is_empty() {
+            info!("Resource pressure detected: {:?}", active_signals);
+        }
 
+        let node = self
+            .update_node_with_retry(&key, |node| {
+                let needs_write = Self::mark_node_ready(node, false);
+                self.eviction_manager
+                    .lock()
+                    .unwrap()
+                    .update_node_conditions(node, &active_signals)?;
+                let features_changed = self.fill_node_status_defaults(node);
+                Ok(needs_write || features_changed)
+            })
+            .await?;
+
+        self.after_node_status_update(&key, node, &active_signals)
+            .await
+    }
+
+    fn declared_features() -> Vec<String> {
+        // Advertise only features implemented by this kubelet.
+        let mut features = vec!["PodReadyToStartContainersCondition".to_owned()];
+        features.sort_unstable();
+        features
+    }
+
+    fn fill_node_status_defaults(&self, node: &mut Node) -> bool {
         // Ensure default node labels are always set (K8s kubelet updateDefaultLabels)
         let labels = node.metadata.labels.get_or_insert_with(HashMap::new);
         labels
@@ -722,8 +846,14 @@ impl Kubelet {
             .entry("beta.kubernetes.io/arch".to_string())
             .or_insert_with(|| "amd64".to_string());
 
+        let mut features_changed = false;
+
         // Ensure capacity, allocatable, and nodeInfo are always set
         if let Some(ref mut status) = node.status {
+            let features = Some(Self::declared_features());
+            features_changed = status.declared_features != features;
+            status.declared_features = features;
+
             if status.capacity.as_ref().is_none_or(|c| c.is_empty()) {
                 status.capacity = Some(HashMap::from([
                     ("cpu".to_string(), "4".to_string()),
@@ -753,8 +883,8 @@ impl Kubelet {
                     kernel_version: "6.1.0-rusternetes".to_string(),
                     os_image: "Rusternetes OS".to_string(),
                     container_runtime_version: "containerd://1.7.0".to_string(),
-                    kubelet_version: "v1.35.0-rusternetes".to_string(),
-                    kube_proxy_version: "v1.35.0-rusternetes".to_string(),
+                    kubelet_version: "v1.37.2-rusternetes".to_string(),
+                    kube_proxy_version: "v1.37.2-rusternetes".to_string(),
                     operating_system: "linux".to_string(),
                     architecture: "amd64".to_string(),
                     swap: None,
@@ -785,45 +915,21 @@ impl Kubelet {
             }
         }
 
-        // Update heartbeat and ensure Ready=True.
-        // Only write to storage if the heartbeat is stale (>10s old) or status changed.
-        // This prevents rv churn that causes PATCH conflicts for external node updates.
-        let mut needs_write = false;
-        if let Some(ref mut status) = node.status {
-            if let Some(ref mut conditions) = status.conditions {
-                for condition in conditions.iter_mut() {
-                    if condition.condition_type == "Ready" {
-                        let now = chrono::Utc::now();
-                        let last = condition
-                            .last_heartbeat_time
-                            .unwrap_or(now - chrono::Duration::seconds(60));
-                        let stale = (now - last).num_seconds() > 10;
-                        if stale {
-                            condition.last_heartbeat_time = Some(now);
-                            needs_write = true;
-                        }
-                        if condition.status != "True" {
-                            condition.status = "True".to_string();
-                            condition.last_transition_time = Some(now);
-                            condition.reason = Some("KubeletReady".to_string());
-                            condition.message = Some("kubelet is posting ready status".to_string());
-                            needs_write = true;
-                        }
-                    }
-                }
-            }
-        }
+        features_changed
+    }
 
-        if needs_write {
-            self.storage.update(&key, &node).await?;
-        }
-
+    async fn after_node_status_update(
+        &self,
+        key: &str,
+        node: Node,
+        active_signals: &[EvictionSignal],
+    ) -> Result<()> {
         // Collect and publish node metrics to storage
         self.publish_node_metrics().await;
 
         // If eviction is needed, trigger pod eviction
         if !active_signals.is_empty() {
-            if let Err(e) = self.handle_eviction(&active_signals).await {
+            if let Err(e) = self.handle_eviction(active_signals).await {
                 error!("Error handling eviction: {}", e);
             }
         }
@@ -831,7 +937,7 @@ impl Kubelet {
         // Check for NoExecute taints and evict pods that don't tolerate them.
         // Re-read the node to get the freshest taint state — a test may have
         // removed taints between the initial read and this check.
-        let fresh_node: Node = self.storage.get(&key).await.unwrap_or(node.clone());
+        let fresh_node: Node = self.storage.get(key).await.unwrap_or(node);
         if let Some(ref spec) = fresh_node.spec {
             if let Some(ref taints) = spec.taints {
                 let no_execute_taints: Vec<_> =
@@ -1810,7 +1916,7 @@ impl Kubelet {
                     .iter()
                     .flat_map(|c| c.ports.iter().flatten())
                     .filter_map(|p| {
-                        p.host_port.map(|hp| {
+                        p.host_port.filter(|&hp| hp > 0).map(|hp| {
                             let proto = p.protocol.clone().unwrap_or_else(|| "TCP".to_string());
                             let ip = p.host_ip.clone().unwrap_or_default();
                             (hp, proto, ip)
@@ -1849,7 +1955,7 @@ impl Kubelet {
                             if let Some(existing_spec) = &existing.spec {
                                 for c in &existing_spec.containers {
                                     for ep in c.ports.iter().flatten() {
-                                        if let Some(ehp) = ep.host_port {
+                                        if let Some(ehp) = ep.host_port.filter(|&hp| hp > 0) {
                                             let eproto = ep.protocol.as_deref().unwrap_or("TCP");
                                             // Must match port AND protocol to conflict
                                             // K8s ref: pkg/scheduler/framework/types.go — CheckConflict
@@ -3888,6 +3994,12 @@ impl Kubelet {
         if pod.metadata.uid != attempted.metadata.uid {
             return Ok(());
         }
+        if matches!(
+            pod.status.as_ref().and_then(|s| s.phase.as_ref()),
+            Some(Phase::Succeeded | Phase::Failed)
+        ) {
+            return Ok(());
+        }
         if let Some(status) = &mut pod.status {
             let ready = !containers.is_empty() && containers.iter().all(|cs| cs.ready);
             let mut conditions = if ready {
@@ -5652,5 +5764,92 @@ mod tests {
             current(&status).last_transition_time,
             stopped.last_transition_time
         );
+    }
+
+    #[tokio::test]
+    async fn registration_recovers_existing_node_after_conflict() {
+        assert_node_recovers(true).await;
+    }
+
+    #[tokio::test]
+    async fn heartbeat_recovers_existing_node_after_conflict() {
+        assert_node_recovers(false).await;
+    }
+
+    async fn assert_node_recovers(register: bool) {
+        use crate::backend::fake::FakeBackend;
+        use rusternetes_common::resources::Node;
+        use rusternetes_storage::{MemoryStorage, Storage, StorageBackend};
+        use std::sync::Arc;
+
+        let volumes = tempfile::tempdir().unwrap();
+        let memory = Arc::new(MemoryStorage::new());
+        let storage = Arc::new(StorageBackend::Memory(memory.clone()));
+        let kubelet = super::Kubelet::new(
+            "node-1".into(),
+            storage.clone(),
+            Arc::new(FakeBackend::new("fake")),
+            3,
+            volumes.path().to_str().unwrap().into(),
+            "10.96.0.10".into(),
+            "cluster.local".into(),
+            "rusternetes".into(),
+            "10.96.0.1".into(),
+            false,
+        )
+        .await
+        .unwrap();
+
+        let now = chrono::Utc::now();
+        let node: Node = serde_json::from_value(serde_json::json!({
+            "apiVersion": "v1",
+            "kind": "Node",
+            "metadata": {"name": "node-1", "uid": "original-node", "labels": {"site": "edge"}},
+            "spec": {
+                "unschedulable": true,
+                "taints": [
+                    {"key": "node.kubernetes.io/unreachable", "effect": "NoExecute"},
+                    {"key": "node.kubernetes.io/not-ready", "effect": "NoSchedule"},
+                    {"key": "maintenance", "effect": "NoSchedule"}
+                ]
+            },
+            "status": {"conditions": [{
+                "type": "Ready", "status": "False",
+                "lastHeartbeatTime": now - chrono::Duration::seconds(1),
+                "lastTransitionTime": now - chrono::Duration::seconds(1)
+            }]}
+        }))
+        .unwrap();
+        let key = "/registry/nodes/node-1";
+        storage.create(key, &node).await.unwrap();
+        memory.inject_conflicts(1);
+
+        if register {
+            kubelet.register_node().await.unwrap();
+        } else {
+            kubelet.update_node_status().await.unwrap();
+        }
+
+        let node: Node = storage.get(key).await.unwrap();
+        assert_eq!(node.metadata.uid, "original-node");
+        assert_eq!(node.metadata.labels.unwrap()["site"], "edge");
+        let spec = node.spec.unwrap();
+        assert_eq!(spec.unschedulable, Some(true));
+        let taints = spec.taints.unwrap();
+        assert_eq!(taints.len(), 1);
+        assert_eq!(taints[0].key, "maintenance");
+        let status = node.status.unwrap();
+        assert_eq!(
+            serde_json::to_value(&status).unwrap()["declaredFeatures"],
+            serde_json::json!(["PodReadyToStartContainersCondition"])
+        );
+        let conditions = status.conditions.unwrap();
+        let ready = conditions
+            .iter()
+            .find(|c| c.condition_type == "Ready")
+            .unwrap();
+        assert_eq!(ready.status, "True");
+        assert!(ready.last_heartbeat_time.unwrap() > now - chrono::Duration::seconds(1));
+        assert!(ready.last_transition_time.unwrap() > now - chrono::Duration::seconds(1));
     }
 }

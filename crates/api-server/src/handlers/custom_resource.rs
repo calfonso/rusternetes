@@ -275,9 +275,40 @@ pub async fn create_custom_resource(
     // the schema are pruned. K8s ref: apiextensions-apiserver/pkg/apiserver/schema/pruning
     prune_custom_resource(&crd, &version, &mut cr);
 
+    let storage_version = crd
+        .spec
+        .versions
+        .iter()
+        .find(|v| v.storage)
+        .map(|v| v.name.as_str())
+        .unwrap_or(version.as_str());
+
+    let mut stored_cr = crate::conversion::convert_custom_resources_with_storage(
+        &crd,
+        vec![cr.clone()],
+        storage_version,
+        &state.storage,
+    )
+    .await?
+    .remove(0);
+
+    if storage_version != version {
+        apply_schema_defaults(&crd, storage_version, &mut stored_cr);
+        prune_custom_resource(&crd, storage_version, &mut stored_cr);
+    }
+
     // Check for dry-run
     if cr_is_dry_run {
-        return Ok((StatusCode::OK, Json(cr)));
+        let mut response_cr = crate::conversion::convert_custom_resources_with_storage(
+            &crd,
+            vec![stored_cr],
+            &version,
+            &state.storage,
+        )
+        .await?
+        .remove(0);
+        apply_schema_defaults(&crd, &version, &mut response_cr);
+        return Ok((StatusCode::OK, Json(response_cr)));
     }
 
     // Build storage key
@@ -288,9 +319,19 @@ pub async fn create_custom_resource(
         build_key(&resource_type, None, &cr_name)
     };
 
-    let created = state.storage.create(&key, &cr).await?;
+    let created = state.storage.create(&key, &stored_cr).await?;
 
-    Ok((StatusCode::CREATED, Json(created)))
+    let mut response_cr = crate::conversion::convert_custom_resources_with_storage(
+        &crd,
+        vec![created],
+        &version,
+        &state.storage,
+    )
+    .await?
+    .remove(0);
+    apply_schema_defaults(&crd, &version, &mut response_cr);
+
+    Ok((StatusCode::CREATED, Json(response_cr)))
 }
 
 /// Get a specific custom resource instance
@@ -341,7 +382,15 @@ pub async fn get_custom_resource(
         build_key(&resource_type, None, &name)
     };
 
-    let mut cr: CustomResource = state.storage.get(&key).await?;
+    let cr: CustomResource = state.storage.get(&key).await?;
+    let mut cr = crate::conversion::convert_custom_resources_with_storage(
+        &crd,
+        vec![cr],
+        &version,
+        &state.storage,
+    )
+    .await?
+    .remove(0);
 
     // Apply schema defaults on read (K8s "defaulting on read")
     apply_schema_defaults(&crd, &version, &mut cr);
@@ -386,7 +435,14 @@ pub async fn list_custom_resources(
         build_prefix(&resource_type, None)
     };
 
-    let mut crs: Vec<CustomResource> = state.storage.list(&prefix).await?;
+    let crs: Vec<CustomResource> = state.storage.list(&prefix).await?;
+    let mut crs = crate::conversion::convert_custom_resources_with_storage(
+        &crd,
+        crs,
+        &version,
+        &state.storage,
+    )
+    .await?;
 
     // Apply schema defaults on read (K8s "defaulting on read")
     for cr in &mut crs {
@@ -406,6 +462,427 @@ pub async fn list_custom_resources(
         crs,
     );
     Ok(Json(list))
+}
+
+fn cr_matches_selectors(
+    cr: &CustomResource,
+    label_selector: Option<&rusternetes_common::label_selector::LabelSelector>,
+    field_selector: Option<&rusternetes_common::field_selector::FieldSelector>,
+) -> bool {
+    if label_selector.is_none() && field_selector.is_none() {
+        return true;
+    }
+    let Ok(val) = serde_json::to_value(cr) else {
+        return false;
+    };
+    if let Some(ls) = label_selector {
+        if !ls.is_empty() && !ls.matches_resource(&val) {
+            return false;
+        }
+    }
+    if let Some(fs) = field_selector {
+        if !fs.is_empty() && !fs.matches(&val) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Watch custom resource instances with version conversion and full field/label selector support.
+pub async fn watch_custom_resources(
+    state: Arc<ApiServerState>,
+    auth_ctx: AuthContext,
+    group: String,
+    version: String,
+    plural: String,
+    namespace: Option<String>,
+    params: crate::handlers::watch::WatchParams,
+) -> Result<axum::response::Response> {
+    use axum::{body::Body, http::header, response::Response};
+    use futures::StreamExt;
+    use rusternetes_common::{
+        field_selector::FieldSelector, label_selector::LabelSelector, types::ObjectMeta,
+    };
+    use rusternetes_storage::WatchEvent;
+    use std::time::Duration;
+    use tokio_stream::wrappers::ReceiverStream;
+
+    let crd_name = format!("{}.{}", plural, group);
+    let crd = get_crd_for_resource(&state, &crd_name).await?;
+
+    let attrs = if let Some(ref ns) = namespace {
+        RequestAttributes::new(auth_ctx.user.clone(), "watch", &plural)
+            .with_api_group(&group)
+            .with_namespace(ns)
+    } else {
+        RequestAttributes::new(auth_ctx.user, "watch", &plural).with_api_group(&group)
+    };
+    match state.authorizer.authorize(&attrs).await? {
+        Decision::Allow => {}
+        Decision::Deny(reason) => {
+            return Err(rusternetes_common::Error::Forbidden(reason));
+        }
+    }
+
+    if let Some(response) = state
+        .watch_cache
+        .retry_after_for_future_revision(params.resource_version.as_deref())
+        .await?
+    {
+        return Ok(response);
+    }
+
+    let label_selector = match params.label_selector.as_deref().filter(|s| !s.is_empty()) {
+        Some(s) => Some(LabelSelector::parse(s).map_err(|e| {
+            rusternetes_common::Error::InvalidResource(format!("Invalid label selector: {}", e))
+        })?),
+        None => None,
+    };
+    let field_selector = match params.field_selector.as_deref().filter(|s| !s.is_empty()) {
+        Some(s) => Some(FieldSelector::parse(s).map_err(|e| {
+            rusternetes_common::Error::InvalidResource(format!("Invalid field selector: {}", e))
+        })?),
+        None => None,
+    };
+
+    let allow_bookmarks = params.allow_watch_bookmarks.unwrap_or(false);
+    let send_initial_events = params.send_initial_events.unwrap_or(false);
+    let timeout_duration = Duration::from_secs(params.timeout_seconds.unwrap_or(600).min(600));
+    let requested_rv = params.resource_version.clone();
+    let bookmark_kind = crd.spec.names.kind.clone();
+    let bookmark_api_version = format!("{}/{}", group, version);
+
+    let resource_type = format!("{}_{}", group.replace('.', "_"), plural);
+    let prefix = build_prefix(&resource_type, namespace.as_deref());
+
+    let current_rev = state.storage.current_revision().await.unwrap_or(1);
+    let replay_revision = requested_rv
+        .as_deref()
+        .filter(|rv| !rv.is_empty() && *rv != "0" && *rv != "1")
+        .and_then(|rv| rv.parse::<i64>().ok())
+        .filter(|&rv| rv > 0 && rv <= current_rev + 1000);
+
+    let watch_stream = if let Some(since_rev) = replay_revision {
+        match state
+            .storage
+            .watch_from_revision(&prefix, since_rev + 1)
+            .await
+        {
+            Ok(stream) => stream,
+            Err(_) => {
+                let Some((history, rx)) =
+                    state.watch_cache.subscribe_from(&prefix, since_rev).await
+                else {
+                    return Ok(crate::watch_cache::WatchCache::retry_response(since_rev));
+                };
+                crate::watch_cache::broadcast_to_stream_with_history(history, rx)
+            }
+        }
+    } else {
+        let rx = state.watch_cache.subscribe(&prefix).await;
+        crate::watch_cache::broadcast_to_stream(rx)
+    };
+
+    let existing_raw: Vec<CustomResource> = state.storage.list(&prefix).await?;
+    let mut existing_converted = crate::conversion::convert_custom_resources_with_storage(
+        &crd,
+        existing_raw,
+        &version,
+        &state.storage,
+    )
+    .await?;
+    for cr in &mut existing_converted {
+        apply_schema_defaults(&crd, &version, cr);
+    }
+
+    let current_rev = state.storage.current_revision().await.unwrap_or(1);
+    let current_rev_str = current_rev.to_string();
+    let (tx, rx) = tokio::sync::mpsc::channel::<std::result::Result<String, std::io::Error>>(256);
+
+    let should_send_initial = send_initial_events
+        || requested_rv.as_deref() == Some("0")
+        || requested_rv.as_deref() == Some("1")
+        || requested_rv.is_none();
+
+    let mut initial_latest_rv: Option<String> = None;
+    let mut matching_objects: HashMap<String, CustomResource> = HashMap::new();
+
+    for cr in existing_converted {
+        if let Some(rv) = cr.metadata.resource_version.as_ref() {
+            initial_latest_rv = Some(rv.clone());
+        }
+        let item_key = if let Some(ref ns) = cr.metadata.namespace {
+            build_key(&resource_type, Some(ns), &cr.metadata.name)
+        } else {
+            build_key(&resource_type, None, &cr.metadata.name)
+        };
+        if cr_matches_selectors(&cr, label_selector.as_ref(), field_selector.as_ref()) {
+            if should_send_initial {
+                let ev = serde_json::json!({
+                    "type": "ADDED",
+                    "object": &cr,
+                });
+                if let Ok(json) = serde_json::to_string(&ev) {
+                    let _ = tx.try_send(Ok(format!("{}\n", json)));
+                }
+            }
+            matching_objects.insert(item_key, cr);
+        }
+    }
+
+    if send_initial_events {
+        let rv = initial_latest_rv
+            .clone()
+            .unwrap_or_else(|| current_rev_str.clone());
+        let ev = serde_json::json!({
+            "type": "BOOKMARK",
+            "object": {
+                "apiVersion": &bookmark_api_version,
+                "kind": &bookmark_kind,
+                "metadata": {
+                    "resourceVersion": rv,
+                    "annotations": { "k8s.io/initial-events-end": "true" }
+                }
+            }
+        });
+        if let Ok(json) = serde_json::to_string(&ev) {
+            let _ = tx.try_send(Ok(format!("{}\n", json)));
+        }
+    } else if (!should_send_initial || matching_objects.is_empty()) && allow_bookmarks {
+        let rv = initial_latest_rv
+            .clone()
+            .or_else(|| requested_rv.clone())
+            .unwrap_or_else(|| current_rev_str.clone());
+        let ev = serde_json::json!({
+            "type": "BOOKMARK",
+            "object": {
+                "apiVersion": &bookmark_api_version,
+                "kind": &bookmark_kind,
+                "metadata": ObjectMeta {
+                    resource_version: Some(rv),
+                    ..Default::default()
+                }
+            }
+        });
+        if let Ok(json) = serde_json::to_string(&ev) {
+            let _ = tx.try_send(Ok(format!("{}\n", json)));
+        }
+    }
+
+    tokio::spawn(async move {
+        let mut latest_rv: String = initial_latest_rv
+            .or_else(|| {
+                requested_rv
+                    .as_deref()
+                    .and_then(|rv| rv.parse::<i64>().ok())
+                    .map(|rv| rv.max(current_rev).to_string())
+            })
+            .unwrap_or_else(|| current_rev.to_string());
+
+        let mut bookmark_interval = tokio::time::interval(Duration::from_secs(1));
+        let mut watch_stream: std::pin::Pin<
+            Box<dyn futures::Stream<Item = rusternetes_common::Result<WatchEvent>> + Send>,
+        > = Box::pin(watch_stream);
+
+        let watch_future = async {
+            loop {
+                tokio::select! {
+                    _ = tx.closed() => {
+                        break;
+                    }
+                    event_opt = watch_stream.next() => {
+                        match event_opt {
+                            Some(Ok(WatchEvent::Added(key, value))) => {
+                                let Ok(raw_cr) = serde_json::from_str::<CustomResource>(&value) else {
+                                    continue;
+                                };
+                                if let Some(rv) = raw_cr.metadata.resource_version.as_ref() {
+                                    latest_rv = rv.clone();
+                                }
+                                let Ok( fresh_crd ) = get_crd_for_resource(&state, &crd_name).await else {
+                                    continue;
+                                };
+                                let Ok(mut converted) = crate::conversion::convert_custom_resources_with_storage(
+                                    &fresh_crd,
+                                    vec![raw_cr],
+                                    &version,
+                                    &state.storage,
+                                ).await else {
+                                    continue;
+                                };
+                                let mut cr = converted.remove(0);
+                                apply_schema_defaults(&fresh_crd, &version, &mut cr);
+
+                                if cr_matches_selectors(&cr, label_selector.as_ref(), field_selector.as_ref())
+                                    && !matching_objects.contains_key(&key)
+                                {
+                                    matching_objects.insert(key, cr.clone());
+                                    let ev = serde_json::json!({ "type": "ADDED", "object": cr });
+                                    if let Ok(json) = serde_json::to_string(&ev) {
+                                        if tx.send(Ok(format!("{}\n", json))).await.is_err() {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            Some(Ok(WatchEvent::Modified(key, value))) => {
+                                let Ok(raw_cr) = serde_json::from_str::<CustomResource>(&value) else {
+                                    continue;
+                                };
+                                if let Some(rv) = raw_cr.metadata.resource_version.as_ref() {
+                                    latest_rv = rv.clone();
+                                }
+                                let Ok(fresh_crd) = get_crd_for_resource(&state, &crd_name).await else {
+                                    continue;
+                                };
+                                let Ok(mut converted) = crate::conversion::convert_custom_resources_with_storage(
+                                    &fresh_crd,
+                                    vec![raw_cr],
+                                    &version,
+                                    &state.storage,
+                                ).await else {
+                                    continue;
+                                };
+                                let mut cr = converted.remove(0);
+                                apply_schema_defaults(&fresh_crd, &version, &mut cr);
+
+                                let now_matches = cr_matches_selectors(
+                                    &cr,
+                                    label_selector.as_ref(),
+                                    field_selector.as_ref(),
+                                );
+                                let was_matching = matching_objects.contains_key(&key);
+
+                                let outgoing = match (was_matching, now_matches) {
+                                    (false, true) => {
+                                        matching_objects.insert(key, cr.clone());
+                                        Some(("ADDED", cr))
+                                    }
+                                    (true, true) => {
+                                        matching_objects.insert(key, cr.clone());
+                                        Some(("MODIFIED", cr))
+                                    }
+                                    (true, false) => {
+                                        let mut prev = matching_objects.remove(&key).unwrap_or(cr.clone());
+                                        prev.metadata.resource_version = cr.metadata.resource_version;
+                                        Some(("DELETED", prev))
+                                    }
+                                    (false, false) => None,
+                                };
+
+                                if let Some((ev_type, obj)) = outgoing {
+                                    let ev = serde_json::json!({ "type": ev_type, "object": obj });
+                                    if let Ok(json) = serde_json::to_string(&ev) {
+                                        if tx.send(Ok(format!("{}\n", json))).await.is_err() {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            Some(Ok(WatchEvent::Deleted(key, prev_value))) => {
+                                let removed = matching_objects.remove(&key);
+                                if let Ok(raw_cr) = serde_json::from_str::<CustomResource>(&prev_value) {
+                                    if let Some(rv) = raw_cr.metadata.resource_version.as_ref() {
+                                        latest_rv = rv.clone();
+                                    }
+                                    let converted_cr = if let Ok(fresh_crd) = get_crd_for_resource(&state, &crd_name).await {
+                                        crate::conversion::convert_custom_resources_with_storage(
+                                            &fresh_crd,
+                                            vec![raw_cr.clone()],
+                                            &version,
+                                            &state.storage,
+                                        )
+                                        .await
+                                        .ok()
+                                        .and_then(|mut v| v.pop())
+                                        .map(|mut cr| {
+                                            apply_schema_defaults(&fresh_crd, &version, &mut cr);
+                                            cr
+                                        })
+                                    } else {
+                                        None
+                                    };
+                                    let was_matching = removed.is_some();
+                                    let cr = converted_cr.or(removed).unwrap_or(raw_cr);
+                                    let should_emit = was_matching
+                                        || cr_matches_selectors(
+                                            &cr,
+                                            label_selector.as_ref(),
+                                            field_selector.as_ref(),
+                                        );
+                                    if should_emit {
+                                        let ev = serde_json::json!({ "type": "DELETED", "object": cr });
+                                        if let Ok(json) = serde_json::to_string(&ev) {
+                                            if tx.send(Ok(format!("{}\n", json))).await.is_err() {
+                                                break;
+                                            }
+                                        }
+                                    }
+                                } else if let Some(prev) = removed {
+                                    let ev = serde_json::json!({ "type": "DELETED", "object": prev });
+                                    if let Ok(json) = serde_json::to_string(&ev) {
+                                        if tx.send(Ok(format!("{}\n", json))).await.is_err() {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            Some(Err(_)) => continue,
+                            None => {
+                                tokio::time::sleep(Duration::from_millis(100)).await;
+                                let new_rx = state.watch_cache.subscribe(&prefix).await;
+                                watch_stream = Box::pin(crate::watch_cache::broadcast_to_stream(new_rx));
+                            }
+                        }
+                    }
+                    _ = bookmark_interval.tick() => {
+                        if allow_bookmarks || send_initial_events {
+                            let ev = serde_json::json!({
+                                "type": "BOOKMARK",
+                                "object": {
+                                    "apiVersion": &bookmark_api_version,
+                                    "kind": &bookmark_kind,
+                                    "metadata": { "resourceVersion": &latest_rv }
+                                }
+                            });
+                            if let Ok(json) = serde_json::to_string(&ev) {
+                                let _ = tx.try_send(Ok(format!("{}\n", json)));
+                            }
+                        }
+                    }
+                }
+            }
+        };
+
+        if tokio::time::timeout(timeout_duration, watch_future)
+            .await
+            .is_err()
+            && (allow_bookmarks || send_initial_events)
+        {
+            let ev = serde_json::json!({
+                "type": "BOOKMARK",
+                "object": {
+                    "apiVersion": &bookmark_api_version,
+                    "kind": &bookmark_kind,
+                    "metadata": { "resourceVersion": &latest_rv }
+                }
+            });
+            if let Ok(json) = serde_json::to_string(&ev) {
+                let _ = tx.try_send(Ok(format!("{}\n", json)));
+            }
+        }
+    });
+
+    let stream = ReceiverStream::new(rx);
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::CACHE_CONTROL, "no-cache, private")
+        .header(header::TRANSFER_ENCODING, "chunked")
+        .body(Body::from_stream(stream))
+        .map_err(|e| {
+            rusternetes_common::Error::Internal(format!("Failed to build response: {}", e))
+        })
 }
 
 /// Update a custom resource instance
@@ -547,9 +1024,42 @@ pub async fn update_custom_resource(
         }
     }
 
+    prune_custom_resource(&crd, &version, &mut cr);
+
+    let storage_version = crd
+        .spec
+        .versions
+        .iter()
+        .find(|v| v.storage)
+        .map(|v| v.name.as_str())
+        .unwrap_or(version.as_str());
+
+    let mut stored_cr = crate::conversion::convert_custom_resources_with_storage(
+        &crd,
+        vec![cr],
+        storage_version,
+        &state.storage,
+    )
+    .await?
+    .remove(0);
+
+    if storage_version != version {
+        apply_schema_defaults(&crd, storage_version, &mut stored_cr);
+        prune_custom_resource(&crd, storage_version, &mut stored_cr);
+    }
+
     // Skip persistence for dry-run after webhooks have run.
     if cr_is_dry_run {
-        return Ok(Json(cr));
+        let mut response_cr = crate::conversion::convert_custom_resources_with_storage(
+            &crd,
+            vec![stored_cr],
+            &version,
+            &state.storage,
+        )
+        .await?
+        .remove(0);
+        apply_schema_defaults(&crd, &version, &mut response_cr);
+        return Ok(Json(response_cr));
     }
 
     // Build storage key
@@ -560,9 +1070,18 @@ pub async fn update_custom_resource(
         build_key(&resource_type, None, &name)
     };
 
-    let updated = state.storage.update(&key, &cr).await?;
+    let updated = state.storage.update(&key, &stored_cr).await?;
+    let mut response_cr = crate::conversion::convert_custom_resources_with_storage(
+        &crd,
+        vec![updated],
+        &version,
+        &state.storage,
+    )
+    .await?
+    .remove(0);
+    apply_schema_defaults(&crd, &version, &mut response_cr);
 
-    Ok(Json(updated))
+    Ok(Json(response_cr))
 }
 
 /// Patch a custom resource instance (JSON Patch, JSON Merge Patch, or Strategic Merge Patch)
@@ -695,8 +1214,16 @@ pub async fn patch_custom_resource(
     let is_apply = content_type.contains("apply-patch");
 
     let patched_json = if let Ok(current) = &current_result {
-        // Resource exists — apply patch
-        let current_json = serde_json::to_value(current).map_err(|e| {
+        // Resource exists — convert to request version first, then apply patch
+        let current_in_version = crate::conversion::convert_custom_resources_with_storage(
+            &crd,
+            vec![current.clone()],
+            &version,
+            &state.storage,
+        )
+        .await?
+        .remove(0);
+        let current_json = serde_json::to_value(&current_in_version).map_err(|e| {
             rusternetes_common::Error::Internal(format!(
                 "Failed to serialize current resource: {}",
                 e
@@ -849,18 +1376,51 @@ pub async fn patch_custom_resource(
     patched.metadata.name = name.clone();
     patched.api_version = format!("{}/{}", group, version);
     patched.kind = crd.spec.names.kind.clone();
+    prune_custom_resource(&crd, &version, &mut patched);
+
+    let storage_version = crd
+        .spec
+        .versions
+        .iter()
+        .find(|v| v.storage)
+        .map(|v| v.name.as_str())
+        .unwrap_or(version.as_str());
+
+    let mut stored_patched = crate::conversion::convert_custom_resources_with_storage(
+        &crd,
+        vec![patched],
+        storage_version,
+        &state.storage,
+    )
+    .await?
+    .remove(0);
+
+    if storage_version != version {
+        apply_schema_defaults(&crd, storage_version, &mut stored_patched);
+        prune_custom_resource(&crd, storage_version, &mut stored_patched);
+    }
 
     // Update or create the resource in storage
     let updated = if current_result.is_ok() {
-        state.storage.update(&key, &patched).await?
+        state.storage.update(&key, &stored_patched).await?
     } else {
         // Server-side apply creates new resource
-        patched.metadata.ensure_uid();
-        patched.metadata.ensure_creation_timestamp();
-        state.storage.create(&key, &patched).await?
+        stored_patched.metadata.ensure_uid();
+        stored_patched.metadata.ensure_creation_timestamp();
+        state.storage.create(&key, &stored_patched).await?
     };
 
-    Ok(Json(updated))
+    let mut response_cr = crate::conversion::convert_custom_resources_with_storage(
+        &crd,
+        vec![updated],
+        &version,
+        &state.storage,
+    )
+    .await?
+    .remove(0);
+    apply_schema_defaults(&crd, &version, &mut response_cr);
+
+    Ok(Json(response_cr))
 }
 
 /// Patch the status subresource of a custom resource
@@ -1587,21 +2147,27 @@ pub async fn get_custom_resource_scale(
     let cr: CustomResource = state.storage.get(&key).await?;
 
     // Extract scale information using JSONPath
-    let spec_replicas = extract_json_path(&cr.spec, &scale_config.spec_replicas_path)
+    let spec_replicas = extract_scale_path(&cr, &scale_config.spec_replicas_path)
         .and_then(|v| v.as_i64())
-        .unwrap_or(0) as i32;
+        .and_then(|v| i32::try_from(v).ok())
+        .ok_or_else(|| {
+            rusternetes_common::Error::InvalidResource(format!(
+                "Missing or invalid replicas at {}",
+                scale_config.spec_replicas_path
+            ))
+        })?;
 
-    let status_replicas = extract_json_path(&cr.status, &scale_config.status_replicas_path)
+    let status_replicas = extract_scale_path(&cr, &scale_config.status_replicas_path)
         .and_then(|v| v.as_i64())
-        .unwrap_or(0) as i32;
+        .and_then(|v| i32::try_from(v).ok())
+        .unwrap_or(0);
 
-    let label_selector = if let Some(ref selector_path) = scale_config.label_selector_path {
-        extract_json_path(&cr.status, selector_path)
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string())
-    } else {
-        None
-    };
+    let label_selector = scale_config
+        .label_selector_path
+        .as_deref()
+        .and_then(|path| extract_scale_path(&cr, path))
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned);
 
     let scale = Scale {
         api_version: "autoscaling/v1".to_string(),
@@ -1696,9 +2262,16 @@ pub async fn update_custom_resource_scale(
     let mut cr: CustomResource = state.storage.get(&key).await?;
 
     // Update the replica count in the spec using JSONPath
-    if let Some(ref mut spec) = cr.spec {
-        set_json_path(spec, &scale_config.spec_replicas_path, scale.spec.replicas);
-    }
+    let path = scale_config
+        .spec_replicas_path
+        .strip_prefix(".spec.")
+        .ok_or_else(|| {
+            rusternetes_common::Error::InvalidResource(
+                "Scale replicas path must start with .spec.".into(),
+            )
+        })?;
+    let spec = cr.spec.get_or_insert_with(|| serde_json::json!({}));
+    set_json_path(spec, path, scale.spec.replicas)?;
 
     // Save the updated resource
     let _updated = state.storage.update(&key, &cr).await?;
@@ -1712,16 +2285,16 @@ pub async fn update_custom_resource_scale(
     .await
 }
 
-/// Helper to extract a value from a JSON object using a simple JSONPath
-fn extract_json_path<'a>(
-    json: &'a Option<serde_json::Value>,
-    path: &str,
-) -> Option<&'a serde_json::Value> {
-    let json = json.as_ref()?;
-    let parts: Vec<&str> = path.trim_start_matches('.').split('.').collect();
+/// Scale paths are rooted at the resource, not at the spec or status object.
+fn extract_scale_path<'a>(cr: &'a CustomResource, path: &str) -> Option<&'a serde_json::Value> {
+    let (root, path) = path.strip_prefix('.')?.split_once('.')?;
+    let mut current = match root {
+        "spec" => cr.spec.as_ref()?,
+        "status" => cr.status.as_ref()?,
+        _ => return None,
+    };
 
-    let mut current = json;
-    for part in parts {
+    for part in path.split('.') {
         current = current.get(part)?;
     }
 
@@ -1729,33 +2302,33 @@ fn extract_json_path<'a>(
 }
 
 /// Helper to set a value in a JSON object using a simple JSONPath
-fn set_json_path(json: &mut serde_json::Value, path: &str, value: i32) {
-    let parts: Vec<&str> = path.trim_start_matches('.').split('.').collect();
-
-    if parts.is_empty() {
-        return;
+fn set_json_path(json: &mut serde_json::Value, path: &str, value: i32) -> Result<()> {
+    if path.split('.').any(str::is_empty) {
+        return Err(rusternetes_common::Error::InvalidResource(format!(
+            "Invalid scale path .spec.{path}"
+        )));
     }
 
-    // Ensure we're working with an object
-    if !json.is_object() {
-        *json = serde_json::json!({});
-    }
-
+    let mut parts = path.split('.').peekable();
     let mut current = json;
-    for (i, part) in parts.iter().enumerate() {
-        if i == parts.len() - 1 {
-            // Last part - set the value
-            if let Some(obj) = current.as_object_mut() {
-                obj.insert(part.to_string(), serde_json::Value::Number(value.into()));
-            }
-        } else {
-            // Intermediate part - navigate or create
-            let obj = current.as_object_mut().unwrap();
-            current = obj
-                .entry(part.to_string())
-                .or_insert_with(|| serde_json::json!({}));
+    while let Some(part) = parts.next() {
+        let object = current.as_object_mut().ok_or_else(|| {
+            rusternetes_common::Error::InvalidResource(format!(
+                "Cannot traverse a non-object at scale path .spec.{path}"
+            ))
+        })?;
+
+        if parts.peek().is_none() {
+            object.insert(part.to_owned(), serde_json::Value::Number(value.into()));
+            break;
         }
+
+        current = object
+            .entry(part.to_owned())
+            .or_insert_with(|| serde_json::json!({}));
     }
+
+    Ok(())
 }
 
 /// Scale represents the scale subresource of a custom resource

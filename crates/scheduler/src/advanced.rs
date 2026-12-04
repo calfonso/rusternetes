@@ -489,7 +489,7 @@ fn collect_host_ports(pod: &Pod) -> Vec<(u16, String, String)> {
         for container in &spec.containers {
             if let Some(ports) = &container.ports {
                 for port in ports {
-                    if let Some(host_port) = port.host_port {
+                    if let Some(host_port) = port.host_port.filter(|&hp| hp > 0) {
                         let protocol = port.protocol.clone().unwrap_or_else(|| "TCP".to_string());
                         let host_ip = port.host_ip.clone().unwrap_or_default();
                         result.push((host_port, protocol, host_ip));
@@ -502,7 +502,7 @@ fn collect_host_ports(pod: &Pod) -> Vec<(u16, String, String)> {
             for container in init_containers {
                 if let Some(ports) = &container.ports {
                     for port in ports {
-                        if let Some(host_port) = port.host_port {
+                        if let Some(host_port) = port.host_port.filter(|&hp| hp > 0) {
                             let protocol =
                                 port.protocol.clone().unwrap_or_else(|| "TCP".to_string());
                             let host_ip = port.host_ip.clone().unwrap_or_default();
@@ -1360,6 +1360,7 @@ mod tests {
             daemon_endpoints: None,
             config: None,
             features: None,
+            declared_features: None,
             runtime_handlers: None,
         });
         node

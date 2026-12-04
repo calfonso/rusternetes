@@ -119,6 +119,7 @@ mod tests {
                 daemon_endpoints: None,
                 config: None,
                 features: None,
+                declared_features: None,
                 runtime_handlers: None,
             }),
         }

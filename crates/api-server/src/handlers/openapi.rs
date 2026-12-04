@@ -557,7 +557,7 @@ pub fn build_swagger_spec_for_crds(crds: &[serde_json::Value]) -> serde_json::Va
         "swagger": "2.0",
         "info": {
             "title": "Rusternetes Kubernetes API",
-            "version": "v1.35.0"
+            "version": "v1.37.2"
         },
         "paths": paths,
         "definitions": definitions
@@ -1100,7 +1100,7 @@ mod tests {
             "swagger": "2.0",
             "info": {
                 "title": "Rusternetes Kubernetes API",
-                "version": "v1.35.0"
+                "version": "v1.37.2"
             },
             "paths": {},
             "definitions": {}

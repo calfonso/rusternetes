@@ -386,6 +386,7 @@ fn test_node_condition_updates_memory_pressure() {
         daemon_endpoints: None,
         config: None,
         features: None,
+        declared_features: None,
         runtime_handlers: None,
     });
 
@@ -429,6 +430,7 @@ fn test_node_condition_updates_disk_pressure() {
         daemon_endpoints: None,
         config: None,
         features: None,
+        declared_features: None,
         runtime_handlers: None,
     });
 
@@ -469,6 +471,7 @@ fn test_node_condition_clears_when_pressure_resolved() {
         daemon_endpoints: None,
         config: None,
         features: None,
+        declared_features: None,
         runtime_handlers: None,
     });
 

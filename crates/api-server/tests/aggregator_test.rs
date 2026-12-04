@@ -104,7 +104,11 @@ async fn build_proxy_headers_emits_impersonation_with_user_groups_extras() {
     let auth = test_user(
         "alice",
         &["dev", "ops"],
-        &[("scopes", &["read", "write"]), ("tenant", &["acme"])],
+        &[
+            ("authentication.kubernetes.io/pod-name", &["pod-1"]),
+            ("scopes", &["read", "write"]),
+            ("tenant", &["acme"]),
+        ],
     );
 
     let mut hdrs = HeaderMap::new();
@@ -144,6 +148,10 @@ async fn build_proxy_headers_emits_impersonation_with_user_groups_extras() {
     assert_eq!(
         extras,
         vec![
+            (
+                "X-Remote-Extra-authentication.kubernetes.io%2fpod-name",
+                "pod-1"
+            ),
             ("X-Remote-Extra-scopes", "read"),
             ("X-Remote-Extra-scopes", "write"),
             ("X-Remote-Extra-tenant", "acme"),

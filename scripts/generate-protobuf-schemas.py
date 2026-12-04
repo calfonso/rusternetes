@@ -289,6 +289,7 @@ def find_k8s_module_dir(gomodcache: Path, module_name: str, k8s_minor: str) -> P
 class GoStructMeta:
     inline_fields: set[int]
     json_renames: dict[int, str]
+    omit_zero_fields: set[int]
     has_typemeta: bool
 
 
@@ -326,6 +327,7 @@ def parse_go_package_meta(pkg_dir: Path) -> dict[str, GoStructMeta]:
                         GoStructMeta(
                             inline_fields=set(),
                             json_renames={},
+                            omit_zero_fields=set(),
                             has_typemeta=pending_runtime_object,
                         ),
                     )
@@ -362,6 +364,13 @@ def parse_go_package_meta(pkg_dir: Path) -> dict[str, GoStructMeta]:
                             st_meta.inline_fields.add(field_num)
                         elif jname and jname != "-":
                             st_meta.json_renames[field_num] = jname
+                            decl_tokens = raw_line.split("`", 1)[0].strip().split()
+                            if (
+                                len(decl_tokens) >= 2
+                                and not decl_tokens[1].startswith("*")
+                                and "omitempty" in jparts[1:]
+                            ):
+                                st_meta.omit_zero_fields.add(field_num)
 
     return meta
 
@@ -379,19 +388,28 @@ def classify_field(
     raw_type: str,
     proto_pkg: str,
     is_inline: bool,
+    omit_zero: bool,
 ) -> tuple[str, str | None]:
     repeated = label == "repeated"
 
     if raw_type == "string":
         return ("RepStr" if repeated else "Str", None)
     if raw_type == "bool":
-        return ("RepBool" if repeated else "Bool", None)
+        if repeated:
+            return ("RepBool", None)
+        return ("BoolOmitZero" if omit_zero else "Bool", None)
     if raw_type == "bytes":
-        return ("RepBytes" if repeated else "Bytes", None)
+        if repeated:
+            return ("RepBytes", None)
+        return ("BytesOmitEmpty" if omit_zero else "Bytes", None)
     if raw_type in INT_SCALARS:
-        return ("RepInt" if repeated else "Int", None)
+        if repeated:
+            return ("RepInt", None)
+        return ("IntOmitZero" if omit_zero else "Int", None)
     if raw_type in FLOAT_SCALARS:
-        return ("RepFloat" if repeated else "Float", None)
+        if repeated:
+            return ("RepFloat", None)
+        return ("FloatOmitZero" if omit_zero else "Float", None)
 
     target_fqn = resolve_type_fqn(raw_type, proto_pkg)
     if target_fqn == INT_OR_STRING_FQN:
@@ -478,13 +496,14 @@ def parse_proto_package(
             label, raw_type, proto_field_name, num_str = m_opt.groups()
             field_num = int(num_str)
             is_inline = bool(st_meta and field_num in st_meta.inline_fields)
+            omit_zero = bool(st_meta and field_num in st_meta.omit_zero_fields)
             json_name = (
                 st_meta.json_renames.get(field_num, proto_field_name)
                 if st_meta
                 else proto_field_name
             )
             rust_spec, target_fqn = classify_field(
-                label, raw_type, proto_pkg, is_inline
+                label, raw_type, proto_pkg, is_inline, omit_zero
             )
             cur_fields.append(
                 FieldDef(

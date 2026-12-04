@@ -29,7 +29,7 @@ struct ServerVersion {
 pub async fn execute(client: &ApiClient, client_only: bool, output: Option<&str>) -> Result<()> {
     let client_version = json!({
         "major": "1",
-        "minor": "35",
+        "minor": "37",
         "gitVersion": format!("v{}", CLIENT_VERSION),
         "gitCommit": "unknown",
         "gitTreeState": "clean",
@@ -138,14 +138,14 @@ mod tests {
     fn test_client_version_json_structure() {
         let client_version = serde_json::json!({
             "major": "1",
-            "minor": "35",
+            "minor": "37",
             "gitVersion": format!("v{}", CLIENT_VERSION),
             "goVersion": "rust",
             "compiler": "rustc",
             "platform": std::env::consts::OS
         });
         assert_eq!(client_version["major"], "1");
-        assert_eq!(client_version["minor"], "35");
+        assert_eq!(client_version["minor"], "37");
         assert!(client_version["gitVersion"]
             .as_str()
             .unwrap()
@@ -179,13 +179,13 @@ mod tests {
         // Only major, minor, gitVersion required; rest have defaults
         let json = r#"{
             "major": "1",
-            "minor": "35",
-            "gitVersion": "v1.35.0"
+            "minor": "37",
+            "gitVersion": "v1.37.2"
         }"#;
         let sv: ServerVersion = serde_json::from_str(json).unwrap();
         assert_eq!(sv.major, "1");
-        assert_eq!(sv.minor, "35");
-        assert_eq!(sv.git_version, "v1.35.0");
+        assert_eq!(sv.minor, "37");
+        assert_eq!(sv.git_version, "v1.37.2");
         assert_eq!(sv.git_commit, "");
         assert_eq!(sv.platform, "");
     }

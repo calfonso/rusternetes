@@ -12,7 +12,9 @@ use anyhow::{ensure, Result};
 use clap::Parser;
 use rusternetes_kubelet::backend::{CriBackend, RuntimeKind};
 use rusternetes_storage::{StorageBackend, StorageConfig};
+use std::future::Future;
 use std::sync::Arc;
+use std::time::Duration;
 use tracing::{error, info, Level};
 
 mod backup;
@@ -209,6 +211,16 @@ fn main() -> Result<()> {
         .thread_stack_size(rusternetes_common::async_runtime::worker_stack_size())
         .build()?
         .block_on(run())
+}
+
+async fn supervise_component<F>(name: &str, mut run: impl FnMut() -> F)
+where
+    F: Future<Output = Result<()>>,
+{
+    while let Err(e) = run().await {
+        error!("{name} failed: {e:#}; retrying in 1s");
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
 }
 
 async fn run() -> Result<()> {
@@ -456,15 +468,14 @@ async fn run() -> Result<()> {
 
     // --- Scheduler ---
     let sched_storage = storage.clone();
-    let sched_config = rusternetes_scheduler::SchedulerConfig {
-        interval: args.scheduler_interval,
-    };
+    let sched_interval = args.scheduler_interval;
     if on("scheduler") {
-        tokio::spawn(async move {
-            if let Err(e) = rusternetes_scheduler::run(sched_storage, sched_config).await {
-                error!("Scheduler error: {}", e);
-            }
-        });
+        tokio::spawn(supervise_component("Scheduler", move || {
+            let sched_config = rusternetes_scheduler::SchedulerConfig {
+                interval: sched_interval,
+            };
+            rusternetes_scheduler::run(sched_storage.clone(), sched_config)
+        }));
     }
 
     // --- Controller Manager ---
@@ -478,11 +489,9 @@ async fn run() -> Result<()> {
         extra_namespaced_resources: Vec::new(),
     };
     if on("controller-manager") {
-        tokio::spawn(async move {
-            if let Err(e) = rusternetes_controller_manager::run(cm_storage, cm_config).await {
-                error!("Controller manager error: {}", e);
-            }
-        });
+        tokio::spawn(supervise_component("Controller manager", move || {
+            rusternetes_controller_manager::run(cm_storage.clone(), cm_config.clone())
+        }));
     }
 
     // --- Kubelet ---
@@ -522,17 +531,18 @@ async fn run() -> Result<()> {
         client_key_file,
     };
     let kubelet_handle = if on("kubelet") {
-        Some(tokio::spawn(async move {
-            let result = if let Some(backend) = local_cri {
-                rusternetes_kubelet::run_with_backend(kubelet_storage, kubelet_config, backend)
-                    .await
-            } else {
-                rusternetes_kubelet::run(kubelet_storage, kubelet_config).await
-            };
-            if let Err(e) = result {
-                error!("Kubelet error: {}", e);
+        Some(tokio::spawn(supervise_component("Kubelet", move || {
+            let storage = kubelet_storage.clone();
+            let config = kubelet_config.clone();
+            let backend = local_cri.clone();
+            async move {
+                if let Some(backend) = backend {
+                    rusternetes_kubelet::run_with_backend(storage, config, backend).await
+                } else {
+                    rusternetes_kubelet::run(storage, config).await
+                }
             }
-        }))
+        })))
     } else {
         None
     };

@@ -104,8 +104,10 @@
     <main class="doc-content">
       <h1>Conformance Status</h1>
       <p class="lead">
-        Rūsternetes is tested against the official Kubernetes v1.35 conformance suite via Sonobuoy.
-        Current pass rate: 398 of 441 tests (90.2%), with fixes coded for all 43 remaining failures.
+        Rūsternetes is verified against the official Kubernetes v1.37.2 conformance suite using CNCF
+        <strong>Hydrophone v0.8.0</strong> (<code>sigs.k8s.io/hydrophone</code>) and the unmodified
+        <code>registry.k8s.io/conformance:v1.37.2</code> image. Current pass rate: <strong>462 of 462 specs (100.0%)</strong>,
+        with 0 failed and 0 pending.
       </p>
 
       <h2>Current Status</h2>
@@ -120,27 +122,120 @@
         <tbody>
           <tr>
             <td>Conformance suite version</td>
-            <td>Kubernetes v1.35</td>
+            <td>Kubernetes v1.37.2 (<code>registry.k8s.io/conformance:v1.37.2</code>, unmodified)</td>
           </tr>
           <tr>
-            <td>Latest round</td>
-            <td>Round 149</td>
+            <td>Runner</td>
+            <td>CNCF Hydrophone v0.8.0 (single-pass <code>-p 1</code>, <code>e2e.log</code> + <code>junit_01.xml</code>)</td>
           </tr>
           <tr>
-            <td>Tests passing</td>
-            <td>398 / 441</td>
+            <td>Cluster topology</td>
+            <td>2-node CRI-O + etcd cluster (mTLS worker CRI, native Protobuf v1.37 decoding, <code>TokenRequest</code> SA tokens)</td>
+          </tr>
+          <tr>
+            <td>Specs passing</td>
+            <td>462 / 462</td>
           </tr>
           <tr>
             <td>Pass rate</td>
-            <td>90.2%</td>
+            <td>100.0%</td>
           </tr>
           <tr>
-            <td>Tests failing</td>
-            <td>43</td>
+            <td>Specs failing / pending</td>
+            <td>0 failed, 0 pending (2,744 non-conformance specs skipped of 3,206 total)</td>
           </tr>
           <tr>
-            <td>Fixes coded</td>
-            <td>43 (all remaining failures)</td>
+            <td>Suite runtime</td>
+            <td>1h 38m 24s single-pass (<code>-p 1</code>) &middot; 39m 06s split parallel (<code>--procs=4</code> + <code>[Serial]</code>)</td>
+          </tr>
+        </tbody>
+      </table>
+
+      <h2>Results by SIG</h2>
+      <p>
+        All ten Kubernetes Special Interest Groups pass at 100.0% (a spec carrying multiple SIG tags counts once under each tagged SIG):
+      </p>
+
+      <table>
+        <thead>
+          <tr>
+            <th>SIG</th>
+            <th>Passed</th>
+            <th>Failed</th>
+            <th>Skipped</th>
+            <th>Pass Rate</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><code>sig-api-machinery</code></td>
+            <td>100 / 100</td>
+            <td>0</td>
+            <td>0</td>
+            <td>100.0%</td>
+          </tr>
+          <tr>
+            <td><code>sig-apps</code></td>
+            <td>60 / 60</td>
+            <td>0</td>
+            <td>0</td>
+            <td>100.0%</td>
+          </tr>
+          <tr>
+            <td><code>sig-architecture</code></td>
+            <td>1 / 1</td>
+            <td>0</td>
+            <td>0</td>
+            <td>100.0%</td>
+          </tr>
+          <tr>
+            <td><code>sig-auth</code></td>
+            <td>27 / 27</td>
+            <td>0</td>
+            <td>0</td>
+            <td>100.0%</td>
+          </tr>
+          <tr>
+            <td><code>sig-cli</code></td>
+            <td>17 / 17</td>
+            <td>0</td>
+            <td>0</td>
+            <td>100.0%</td>
+          </tr>
+          <tr>
+            <td><code>sig-instrumentation</code></td>
+            <td>4 / 4</td>
+            <td>0</td>
+            <td>0</td>
+            <td>100.0%</td>
+          </tr>
+          <tr>
+            <td><code>sig-network</code></td>
+            <td>47 / 47</td>
+            <td>0</td>
+            <td>0</td>
+            <td>100.0%</td>
+          </tr>
+          <tr>
+            <td><code>sig-node</code></td>
+            <td>104 / 104</td>
+            <td>0</td>
+            <td>0</td>
+            <td>100.0%</td>
+          </tr>
+          <tr>
+            <td><code>sig-scheduling</code></td>
+            <td>11 / 11</td>
+            <td>0</td>
+            <td>0</td>
+            <td>100.0%</td>
+          </tr>
+          <tr>
+            <td><code>sig-storage</code></td>
+            <td>91 / 91</td>
+            <td>0</td>
+            <td>0</td>
+            <td>100.0%</td>
           </tr>
         </tbody>
       </table>
@@ -150,7 +245,7 @@
       <table>
         <thead>
           <tr>
-            <th>Round</th>
+            <th>Stage</th>
             <th>Passing</th>
             <th>Total</th>
             <th>Pass Rate</th>
@@ -159,76 +254,85 @@
         </thead>
         <tbody>
           <tr>
-            <td>97</td>
+            <td>v1.35 R97</td>
             <td>~40</td>
             <td>441</td>
             <td>~9%</td>
             <td>Baseline &mdash; initial conformance run</td>
           </tr>
           <tr>
-            <td>101</td>
+            <td>v1.35 R101</td>
             <td>245</td>
             <td>441</td>
             <td>56%</td>
             <td>76 fixes deployed &mdash; core CRUD, watches, basic workloads</td>
           </tr>
           <tr>
-            <td>141</td>
+            <td>v1.35 R141</td>
             <td>368</td>
             <td>441</td>
             <td>83%</td>
             <td>Watch + storage fixes &mdash; resourceVersion, etcd revisions</td>
           </tr>
           <tr>
-            <td>146</td>
-            <td>379</td>
+            <td>v1.35 R160</td>
+            <td>415</td>
             <td>441</td>
-            <td>86%</td>
-            <td>CRD + scheduler fixes &mdash; schema validation, extended resources</td>
+            <td>94.1%</td>
+            <td>Admission, RBAC, namespace lifecycle, OpenAPI parity</td>
           </tr>
           <tr>
-            <td>149</td>
-            <td>398</td>
-            <td>441</td>
-            <td>90%</td>
-            <td>Latest &mdash; admission, RBAC, namespace lifecycle</td>
+            <td>v1.37.2 R1</td>
+            <td>418</td>
+            <td>462</td>
+            <td>90.5%</td>
+            <td>Kubernetes v1.37.2 target upgrade &mdash; new 1.37 GA APIs</td>
+          </tr>
+          <tr>
+            <td>v1.37.2 R2&ndash;R3</td>
+            <td>458</td>
+            <td>462</td>
+            <td>99.1%</td>
+            <td>Single-node CRI-O, projected credentials, aggregator &amp; CRD parity</td>
+          </tr>
+          <tr>
+            <td>v1.37.2 R4</td>
+            <td>462</td>
+            <td>462</td>
+            <td>100.0%</td>
+            <td>2-node CRI-O + etcd, mTLS worker CRI, <code>TokenRequest</code> SA tokens</td>
+          </tr>
+          <tr>
+            <td><strong>v1.37.2 Hydrophone</strong></td>
+            <td><strong>462</strong></td>
+            <td><strong>462</strong></td>
+            <td><strong>100.0%</strong></td>
+            <td><strong>Official CNCF Hydrophone v0.8.0 single-pass <code>-p 1</code> run (<code>e2e.log</code> + <code>junit_01.xml</code>)</strong></td>
           </tr>
         </tbody>
       </table>
 
       <h2>What's Passing</h2>
       <p>
-        The following areas have full or near-full conformance coverage:
+        Every official Kubernetes v1.37.2 <code>[Conformance]</code> area passes end to end:
       </p>
       <ul>
-        <li><strong>Workloads</strong> &mdash; Deployments, ReplicaSets, StatefulSets, DaemonSets, Jobs, CronJobs</li>
-        <li><strong>Services</strong> &mdash; ClusterIP, NodePort, headless services, EndpointSlices</li>
-        <li><strong>RBAC</strong> &mdash; Roles, ClusterRoles, Bindings, ServiceAccount token creation</li>
-        <li><strong>Custom Resources</strong> &mdash; CRD lifecycle, schema validation, status/scale subresources</li>
-        <li><strong>Storage</strong> &mdash; PersistentVolumes, PersistentVolumeClaims, StorageClasses, volume mounts</li>
-        <li><strong>Scheduling</strong> &mdash; Node affinity, pod affinity/anti-affinity, taints/tolerations, priority/preemption</li>
-        <li><strong>Admission</strong> &mdash; Validating webhooks, mutating webhooks, ValidatingAdmissionPolicy (CEL)</li>
-        <li><strong>ConfigMaps &amp; Secrets</strong> &mdash; CRUD, volume projection, environment variable injection</li>
-        <li><strong>Namespaces</strong> &mdash; Lifecycle, finalizers, cascading deletion</li>
-        <li><strong>Events &amp; Logging</strong> &mdash; Pod log streaming, event recording</li>
+        <li><strong>Workloads</strong> &mdash; Deployments, ReplicaSets, ReplicationControllers, StatefulSets, DaemonSets, Jobs, CronJobs</li>
+        <li><strong>Services &amp; Networking</strong> &mdash; ClusterIP, NodePort, headless services, Endpoints, EndpointSlices, cluster DNS, service/pod proxy</li>
+        <li><strong>Auth &amp; Certificates</strong> &mdash; RBAC, bound ServiceAccount tokens via <code>TokenRequest</code> with automatic kubelet rotation, OIDC discovery/JWKS, CSRs, <code>ClusterTrustBundle</code>, <code>PodCertificateRequest</code></li>
+        <li><strong>Custom Resources &amp; Aggregation</strong> &mdash; CRD lifecycle, conversion webhooks, selectable-field lists &amp; watches, strict schema validation, OpenAPI v2/v3 publishing, status/scale subresources, aggregated <code>APIService</code> discovery and mTLS proxy</li>
+        <li><strong>Storage</strong> &mdash; PersistentVolumes, PersistentVolumeClaims, StorageClasses, projected/image/downwardAPI/emptyDir/hostPath mounts, <code>StorageVersionMigration</code></li>
+        <li><strong>Scheduling &amp; DRA</strong> &mdash; Node/pod affinity, taints/tolerations, priority/preemption, topology spread, Dynamic Resource Allocation (<code>resource.k8s.io/v1</code>)</li>
+        <li><strong>Admission</strong> &mdash; Validating/mutating webhooks, <code>ValidatingAdmissionPolicy</code> (CEL), <code>MutatingAdmissionPolicy</code></li>
+        <li><strong>Node &amp; Runtime</strong> &mdash; CRI v1 (CRI-O) and Docker/Podman backends, probes, lifecycle hooks, WebSocket exec and streaming <code>follow=true</code> logs, in-place pod resize, declared node features</li>
+        <li><strong>Wire &amp; Output Formats</strong> &mdash; Native Kubernetes v1.37 Protobuf wire decoding, Table, JSON, YAML, and KYAML output</li>
       </ul>
 
-      <h2>Remaining Failures</h2>
-      <p>
-        The 43 remaining failures fall into these categories:
-      </p>
-      <ul>
-        <li><strong>CRD OpenAPI schema edge cases</strong> &mdash; Complex nested schema validation, x-kubernetes-* extensions</li>
-        <li><strong>Webhook edge cases</strong> &mdash; Timeout handling, failure policy interactions</li>
-        <li><strong>Networking proxy</strong> &mdash; Pod proxy subresource, port-forwarding edge cases</li>
-        <li><strong>Container restart timing</strong> &mdash; Docker container start/stop race conditions, restart backoff</li>
-      </ul>
-
-      <div class="admonition note">
-        <div class="admonition-title">All failures have fixes coded</div>
+      <div class="admonition tip">
+        <div class="admonition-title">Zero remaining conformance failures</div>
         <p>
-          Fixes for all 43 remaining failures have been implemented and are awaiting deployment
-          in the next conformance round. See the full failure tracker for details.
+          All 462 official <code>[Conformance]</code> specs in <code>registry.k8s.io/conformance:v1.37.2</code>
+          pass in a single unmodified CNCF Hydrophone <code>-p 1</code> run with 0 failed and 0 pending specs.
         </p>
       </div>
 
@@ -236,12 +340,12 @@
 
       <h3>Prerequisites</h3>
       <ul>
-        <li>A running Rūsternetes cluster (Docker Compose or all-in-one)</li>
+        <li>A running 2-node Rūsternetes cluster</li>
         <li>The cluster must be bootstrapped: <code>bash scripts/bootstrap-cluster.sh</code></li>
         <li><code>KUBECONFIG</code> set to <code>~/.kube/rusternetes-config</code></li>
       </ul>
 
-      <h3>Start the conformance suite</h3>
+      <h3>Start the conformance suite with Hydrophone</h3>
 
       <pre>
         <div class="code-header">
@@ -250,14 +354,21 @@
           <span class="code-dot green"></span>
           <span class="code-title">terminal</span>
         </div>
-        <code><span class="comment"># Run the full conformance lifecycle</span>
-bash scripts/run-conformance.sh</code>
+        <code><span class="comment"># Install official CNCF Hydrophone runner</span>
+go install sigs.k8s.io/hydrophone@v0.8.0
+
+<span class="comment"># Run all 462 official [Conformance] specs and download e2e.log + junit_01.xml</span>
+hydrophone \
+  <span class="flag">--kubeconfig</span> ~/.kube/rusternetes-config \
+  <span class="flag">--conformance</span> \
+  <span class="flag">--conformance-image</span> registry.k8s.io/conformance:v1.37.2 \
+  <span class="flag">-p</span> 1 \
+  <span class="flag">--output-dir</span> ./conformance-results</code>
       </pre>
 
       <p>
-        This script uses Sonobuoy to run the official Kubernetes e2e conformance test suite
-        against your cluster. The tests take approximately 2&ndash;4 hours to complete depending
-        on hardware.
+        You can also run <code>bash scripts/run-conformance.sh</code>, which uses Hydrophone automatically when
+        installed and falls back to Sonobuoy otherwise.
       </p>
 
       <h3>Monitor progress</h3>
@@ -342,14 +453,28 @@ podman compose -f compose.yml exec e2e tail <span class="flag">-f</span> /tmp/so
             <td>Namespace deletion ordering: delete pods before configmaps</td>
             <td>Fixed namespace finalizer deadlocks</td>
           </tr>
+          <tr>
+            <td>Kubelet <code>TokenRequest</code> minting &amp; mTLS worker CRI</td>
+            <td>Keyless worker nodes mint bound SA tokens over the API and serve exec/logs over mTLS</td>
+          </tr>
+          <tr>
+            <td>Pooled etcd KV/Watch gRPC clients</td>
+            <td>Dedicated 8-connection KV and Watch pools prevent watch streams from starving writes under load</td>
+          </tr>
+          <tr>
+            <td>Terminal pod phase guards &amp; immediate Service Endpoints cleanup</td>
+            <td>Closed parallel-load StatefulSet eviction and selectorless Service deletion races</td>
+          </tr>
+          <tr>
+            <td>Autogenerated Kubernetes v1.37 Protobuf schemas &amp; Go <code>omitempty</code> wire parity</td>
+            <td>Native <code>application/vnd.kubernetes.protobuf</code> decoding across all 45 API packages</td>
+          </tr>
+          <tr>
+            <td>CRD conversion webhooks, selectable-field watches, SA token rotation &amp; <code>WatchCache</code> reaping</td>
+            <td>Unlocked 462 / 462 single-pass CNCF Hydrophone conformance with flat memory usage</td>
+          </tr>
         </tbody>
       </table>
-
-      <h2>Failure Tracking</h2>
-      <p>
-        Conformance failure tracking and root cause analysis is maintained in
-        <code>.work/CONFORMANCE_TRACKER.md</code> in the project repository.
-      </p>
 
       <div class="doc-pager">
         <a href="api-reference.html" class="prev">

@@ -121,6 +121,10 @@ pub struct NodeStatus {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub features: Option<NodeFeatures>,
 
+    /// Kubernetes features supported by the kubelet on this node.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub declared_features: Option<Vec<String>>,
+
     #[serde(skip_serializing_if = "Option::is_none")]
     pub runtime_handlers: Option<Vec<NodeRuntimeHandler>>,
 }

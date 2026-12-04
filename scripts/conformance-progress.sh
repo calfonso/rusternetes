@@ -1,7 +1,7 @@
 #!/bin/bash
 # Conformance test progress monitor for Rusternetes
 # Parses e2e container logs to show real-time pass/fail counts
-# since sonobuoy's built-in progress reporting doesn't work with K8s v1.35
+# since sonobuoy's built-in progress reporting doesn't work with K8s v1.35+
 #
 # Usage: bash scripts/conformance-progress.sh [interval_seconds]
 
@@ -82,7 +82,7 @@ if env_total:
 elif detected_total is not None:
     total = detected_total
 else:
-    total = 441
+    total = 462
 done = passed + failed
 remaining = max(0, total - done)
 pct = f'{passed * 100 / done:.1f}' if done > 0 else '0.0'

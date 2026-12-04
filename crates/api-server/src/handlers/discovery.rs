@@ -1713,8 +1713,8 @@ pub async fn get_api_group(
 pub async fn get_version() -> (StatusCode, Json<VersionInfo>) {
     let version_info = VersionInfo {
         major: "1".to_string(),
-        minor: "35".to_string(),
-        git_version: "v1.35.0".to_string(),
+        minor: "37".to_string(),
+        git_version: "v1.37.2".to_string(),
         git_commit: "rusternetes-v0.1.0".to_string(),
         git_tree_state: "clean".to_string(),
         build_date: "2026-03-10T00:00:00Z".to_string(),

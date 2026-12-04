@@ -1,8 +1,8 @@
 use async_trait::async_trait;
 use rusternetes_common::authz::AuthzStorage;
-use rusternetes_common::Result;
+use rusternetes_common::{Error, Result};
 use serde::{de::DeserializeOwned, Serialize};
-use std::sync::Arc;
+use std::{future::Future, sync::Arc, time::Duration};
 
 pub mod concurrency;
 pub mod etcd;
@@ -187,7 +187,9 @@ impl StorageBackend {
     pub async fn new(config: StorageConfig) -> Result<Self> {
         match config {
             StorageConfig::Etcd { endpoints } => {
-                let storage = etcd::EtcdStorage::new(endpoints).await?;
+                let storage =
+                    connect_with_retry("etcd", || etcd::EtcdStorage::new(endpoints.clone()))
+                        .await?;
                 Ok(StorageBackend::Etcd(storage))
             }
             #[cfg(feature = "sqlite")]
@@ -197,7 +199,8 @@ impl StorageBackend {
             }
             #[cfg(feature = "redis")]
             StorageConfig::Redis { url } => {
-                let storage = RhinoRedisStorage::new_redis(&url).await?;
+                let storage =
+                    connect_with_retry("Redis", || RhinoRedisStorage::new_redis(&url)).await?;
                 Ok(StorageBackend::Redis(storage))
             }
             #[cfg(feature = "redb")]
@@ -215,6 +218,27 @@ impl StorageBackend {
     pub fn new_memory() -> Self {
         StorageBackend::Memory(Arc::new(MemoryStorage::new()))
     }
+}
+
+async fn connect_with_retry<T, F>(backend: &str, mut connect: impl FnMut() -> F) -> Result<T>
+where
+    F: Future<Output = Result<T>>,
+{
+    const ATTEMPTS: usize = 6;
+    for attempt in 1..=ATTEMPTS {
+        let result = tokio::time::timeout(Duration::from_secs(2), connect())
+            .await
+            .unwrap_or_else(|_| Err(Error::Storage(format!("{backend} connection timed out"))));
+
+        match result {
+            Err(error) if attempt < ATTEMPTS => {
+                tracing::warn!("{backend} not ready (attempt {attempt}/{ATTEMPTS}): {error}");
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+            result => return result,
+        }
+    }
+    unreachable!()
 }
 
 #[async_trait]
@@ -413,5 +437,28 @@ pub fn build_prefix(resource_type: &str, namespace: Option<&str>) -> String {
     match namespace {
         Some(ns) => format!("/registry/{}/{}/", resource_type, ns),
         None => format!("/registry/{}/", resource_type),
+    }
+}
+
+#[cfg(test)]
+mod connection_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn external_storage_retries_when_the_service_is_not_ready() {
+        let mut attempts = 0;
+        let result = connect_with_retry("test backend", || {
+            attempts += 1;
+            std::future::ready(if attempts == 1 {
+                Err(Error::Storage("connection refused".into()))
+            } else {
+                Ok("connected")
+            })
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(attempts, 2);
+        assert_eq!(result, "connected");
     }
 }

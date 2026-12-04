@@ -22,7 +22,7 @@ pub fn generate_openapi_spec() -> OpenAPI {
             terms_of_service: None,
             contact: None,
             license: None,
-            version: "v1.35.0".to_string(),
+            version: "v1.37.2".to_string(),
             extensions: IndexMap::new(),
         },
         servers: vec![Server {

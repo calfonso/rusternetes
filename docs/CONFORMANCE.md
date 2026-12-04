@@ -1,57 +1,51 @@
-# Kubernetes v1.35 Conformance
+# Kubernetes v1.37.2 Conformance
 
-Rusternetes is a from-scratch Rust reimplementation of Kubernetes. This document tracks conformance testing progress against the official Kubernetes v1.35 e2e conformance suite.
+Rusternetes is a from-scratch Rust reimplementation of Kubernetes. This document tracks conformance testing results against the official Kubernetes **v1.37.2** e2e conformance suite.
 
-## Conformance Test Results
+## Current Status: 462 / 462 (100.0%)
 
-We run the official Kubernetes conformance test suite (441 tests) via Sonobuoy against a Rusternetes cluster running on Docker Desktop.
+**462 of 462 official `[Conformance]` specs pass (100.0%)** with `0` failed and `0` pending (`2,744` non-conformance specs skipped out of `3,206` total) using the unmodified `registry.k8s.io/conformance:v1.37.2` image and official CNCF **Hydrophone v0.8.0** (`sigs.k8s.io/hydrophone`, single-pass `-p 1` mode, `e2e.log` + `junit_01.xml`) in `1h 38m 24s` (`5904.0s`) on a 2-node CRI-O + etcd cluster (control-plane + worker node and keyless `--worker-only` worker node with mTLS worker CRI, native Kubernetes v1.37 Protobuf wire decoding, and `TokenRequest`-minted ServiceAccount tokens with automatic kubelet rotation).
 
-| Round | Date       | Pass | Fail | Pass Rate | Notes |
-|-------|------------|------|------|-----------|-------|
-| 103   | 2026-03-10 | 245  | 196  | 56%       | Initial baseline |
-| 104   | 2026-03-14 | 405  | 36   | 92%       | Major fix batch |
-| 105   | 2026-03-17 | ~410 | ~31  | 93%       | |
-| 106   | 2026-03-20 | ~416 | ~25  | 94%       | |
-| 107   | 2026-03-23 | ~422 | ~19  | 96%       | Best deployed result |
-| 108   | 2026-03-27 | 263  | 178  | 60%       | Regression (interaction bugs) |
-| 110   | 2026-03-29 | 283  | 158  | 64%       | Fixes committed, not yet deployed |
-| 116   | 2026-03-31 | 128  | 94   | 58%       | Pre-deploy, watch cancel loops |
-| 117   | 2026-03-31 | 89   | 44   | 67%       | Partial run, first deploy of session fixes |
-| 118   | 2026-04-01 | 299  | 142  | 68%       | Full run, all major fixes deployed |
-| 119   | 2026-04-01 | —    | —    | —         | Pre-fix baseline, 16 fixes pending |
-| 120   | 2026-04-01 | —    | —    | —         | Round with 16 new fixes deployed |
-| 125   | 2026-04-04 | 329  | 112  | 74.6%     | New high score — 30 fixes deployed |
-| 127   | 2026-04-07 | 397  | 44   | 90.0%     | Pre-regression baseline |
-| 132   | 2026-04-09 | 363  | 78   | 82.3%     | First round with major fixes deployed |
-| 133   | 2026-04-10 | 370  | 71   | 83.9%     | 47 fixes deployed, 18 staged |
-| 135   | 2026-04-11 | 373  | 68   | 84.6%     | Previous high score |
-| 146   | 2026-04-15 | 379  | 62   | 85.9%     | 16 fixes deployed |
-| 147   | 2026-04-16 | 398  | 43   | 90.2%     | 31 fixes deployed |
-| 155   | 2026-04-24 | 403  | 38   | 91.4%     | Previous high score |
-| 159   | 2026-04-25 | 410  | 31   | 93.0%     | Previous high score |
-| 160   | 2026-04-26 | 415  | 26   | 94.1%     | New high score |
+| Run Mode | Runner | Specs | Passed | Failed | Pending | Time |
+|---|---|---:|---:|---:|---:|---:|
+| Official single-pass (`-p 1`) | CNCF Hydrophone v0.8.0 | 462 | 462 | 0 | 0 | 5904.0s (1h 38m 24s) |
+| Split parallel (`--procs=4`) + `[Serial]` (`--procs=1`) | Ginkgo | 462 | 462 | 0 | 0 | 2345.7s (39m 06s) |
 
-**Current best deployed**: Round 160 at 94.1% (415/441).
+### Results by SIG
 
-**Latest status (Round 160)**: 415/441 conformance tests passing with 26 failures.
+All 10 Kubernetes Special Interest Groups pass at 100.0% (a spec carrying multiple SIG tags counts once in each tagged SIG):
 
-**Total commits**: 1,534+ across 30+ rounds of iterative testing and debugging.
+| SIG | Passed | Failed | Skipped | Pass Rate |
+|---|---:|---:|---:|---:|
+| `sig-api-machinery` | 100 / 100 | 0 | 0 | 100.0% |
+| `sig-apps` | 60 / 60 | 0 | 0 | 100.0% |
+| `sig-architecture` | 1 / 1 | 0 | 0 | 100.0% |
+| `sig-auth` | 27 / 27 | 0 | 0 | 100.0% |
+| `sig-cli` | 17 / 17 | 0 | 0 | 100.0% |
+| `sig-instrumentation` | 4 / 4 | 0 | 0 | 100.0% |
+| `sig-network` | 47 / 47 | 0 | 0 | 100.0% |
+| `sig-node` | 104 / 104 | 0 | 0 | 100.0% |
+| `sig-scheduling` | 11 / 11 | 0 | 0 | 100.0% |
+| `sig-storage` | 91 / 91 | 0 | 0 | 100.0% |
 
-## Failure Categories
+## Conformance Progression
 
-Based on Round 147 analysis (43 failures):
+| Stage | Suite | Pass | Fail | Total | Pass Rate | Notes |
+|---|---|---:|---:|---:|---:|---|
+| v1.35 R103 | v1.35.0 | 245 | 196 | 441 | 55.6% | Initial baseline |
+| v1.35 R127 | v1.35.0 | 397 | 44 | 441 | 90.0% | Core CRUD, watch, and controller fixes |
+| v1.35 R147 | v1.35.0 | 398 | 43 | 441 | 90.2% | 31 fixes deployed |
+| v1.35 R155 | v1.35.0 | 403 | 38 | 441 | 91.4% | Webhook and storage fixes |
+| v1.35 R160 | v1.35.0 | 415 | 26 | 441 | 94.1% | Final v1.35 run |
+| v1.37 R1 | v1.37.2 | 418 | 44 | 462 | 90.5% | Initial Kubernetes v1.37.2 target upgrade |
+| v1.37 R2 | v1.37.2 | 458 | 4 | 462 | 99.1% | Single-node CRI-O, projected credentials, OpenAPI/CRD/aggregator parity |
+| v1.37 R3 | v1.37.2 | 458 | 4 | 462 | 99.1% | OIDC/JWKS + rustls front-proxy hardening |
+| v1.37 R4 | v1.37.2 | 462 | 0 | 462 | 100.0% | 2-node CRI-O + etcd, mTLS worker CRI, `TokenRequest` SA tokens |
+| **v1.37 Hydrophone** | **v1.37.2** | **462** | **0** | **462** | **100.0%** | **Official CNCF Hydrophone v0.8.0 single-pass `-p 1` run (`e2e.log` + `junit_01.xml`), Protobuf v1.37 schemas, CRD conversion/selectable-field watches, projected SA token rotation** |
 
-- **CRD OpenAPI publishing (~9)**: CRD schema definitions in /openapi/v2 missing fields or x-kubernetes-group-version-kind after update/rename.
-- **Service networking (~6)**: Session affinity (NodePort and ClusterIP), basic endpoint serving, endpoint latency, service status lifecycle.
-- **Webhook admission (~5)**: Deny pod/configmap creation, deny attach, deny CR CRUD, mutate CR with pruning, webhook timeout.
-- **EmptyDir volume perms (~4)**: macOS Docker bind mounts don't support 0666/0777 mode bits.
-- **Apps controllers (~3)**: Deployment proportional scaling/rollover, ReplicaSet/RC basic image serving.
-- **Proxy/Aggregator (~3)**: Proxy through service/pod, proxy valid responses, aggregator sample API server.
-- **Node lifecycle (~3)**: Container runtime exit status, preStop hook, exec over websockets.
-- **Init containers (~2)**: RestartNever invoke, RestartAlways failure handling.
-- **Other (~8)**: GC orphan pods, ResourceQuota pod lifecycle, chunking compaction, DaemonSet rolling update, StatefulSet eviction, HostPort conflicts, preemption running path, service endpoints latency.
+## Remaining Failures
 
-Detailed tracking in `.work/CONFORMANCE_TRACKER.md`.
+None (`0` failed, `0` skipped across all `462` official `[Conformance]` specs).
 
 ## API Resources Implemented
 
@@ -156,6 +150,7 @@ Rusternetes implements 60+ resource types across 14 API groups. All resources su
 | ValidatingWebhookConfigurations | Implemented | |
 | MutatingWebhookConfigurations | Implemented | |
 | ValidatingAdmissionPolicies | Implemented | CEL expression evaluation |
+| MutatingAdmissionPolicies | Implemented | CEL mutation & bindings (v1 / v1beta1) |
 
 ### Flow Control (flowcontrol.apiserver.k8s.io/v1)
 
@@ -169,6 +164,14 @@ Rusternetes implements 60+ resource types across 14 API groups. All resources su
 | Resource | Status | Notes |
 |----------|--------|-------|
 | CertificateSigningRequests | Implemented | Approval subresource |
+| ClusterTrustBundles | Implemented | Projected volume trust bundles (v1 / v1beta1) |
+| PodCertificateRequests | Implemented | Projected workload credentials (v1 / v1beta1) |
+
+### Storage Migration (storagemigration.k8s.io/v1)
+
+| Resource | Status | Notes |
+|----------|--------|-------|
+| StorageVersionMigrations | Implemented | Live storage version rewrite controller |
 
 ### Policy (policy/v1)
 
@@ -182,13 +185,15 @@ Rusternetes implements 60+ resource types across 14 API groups. All resources su
 |----------|--------|-------|
 | HorizontalPodAutoscalers | Implemented | |
 
-### Resource (resource.k8s.io/v1beta1)
+### Resource (resource.k8s.io/v1)
 
 | Resource | Status | Notes |
 |----------|--------|-------|
-| ResourceClaims | Implemented | |
-| ResourceSlices | Implemented | |
-| DeviceClasses | Implemented | |
+| ResourceClaims | Implemented | v1, v1beta2, v1beta1 |
+| ResourceClaimTemplates | Implemented | v1, v1beta2, v1beta1 |
+| ResourceSlices | Implemented | v1, v1beta2, v1beta1 |
+| DeviceClasses | Implemented | v1, v1beta2, v1beta1 |
+| DeviceTaintRules | Implemented | Scheduler taint filtering |
 
 ### Snapshot Storage (snapshot.storage.k8s.io/v1)
 
@@ -256,6 +261,23 @@ See `docs/PERFORMANCE_PLAN.md` for the full optimization roadmap.
 
 ## Running Conformance Tests
 
+### Option 1: Official CNCF Hydrophone Runner (Recommended)
+
+```bash
+go install sigs.k8s.io/hydrophone@v0.8.0
+
+hydrophone \
+  --kubeconfig ~/.kube/rusternetes-config \
+  --conformance \
+  --conformance-image registry.k8s.io/conformance:v1.37.2 \
+  -p 1 \
+  --output-dir ./conformance-results
+```
+
+Hydrophone launches the unmodified `registry.k8s.io/conformance:v1.37.2` pod inside the cluster and downloads the official CNCF submission artifacts (`e2e.log` and `junit_01.xml`) to `./conformance-results`.
+
+### Option 2: Helper Script (Hydrophone or Sonobuoy)
+
 ```bash
 # Build and start the cluster
 export KUBELET_VOLUMES_PATH=$(pwd)/.rusternetes/volumes
@@ -268,13 +290,6 @@ bash scripts/run-conformance.sh
 
 # Monitor progress
 bash scripts/conformance-progress.sh
-```
-
-E2e output is written to `/tmp/sonobuoy/results/e2e.log` inside the e2e container. To save logs:
-
-```bash
-E2E_CONTAINER=$(docker ps --filter name=e2e -q)
-docker cp "$E2E_CONTAINER:/tmp/sonobuoy/results/e2e.log" /tmp/e2e-results.log
 ```
 
 KUBECONFIG: `~/.kube/rusternetes-config`
