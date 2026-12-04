@@ -80,7 +80,9 @@ pub struct LogsQuery {
     pub since_time: Option<String>,
 }
 
-fn format_local_logs(logs: &[u8], query: &LogsQuery) -> Result<Vec<u8>> {
+fn resolve_logs_bounds(
+    query: &LogsQuery,
+) -> Result<(Option<chrono::DateTime<chrono::Utc>>, usize)> {
     let since = match (query.since_seconds, &query.since_time) {
         (Some(seconds), None) if seconds >= 0 => chrono::TimeDelta::try_seconds(seconds)
             .and_then(|d| chrono::Utc::now().checked_sub_signed(d)),
@@ -96,6 +98,7 @@ fn format_local_logs(logs: &[u8], query: &LogsQuery) -> Result<Vec<u8>> {
             ))
         }
     };
+
     let limit = query
         .limit_bytes
         .map(usize::try_from)
@@ -103,7 +106,20 @@ fn format_local_logs(logs: &[u8], query: &LogsQuery) -> Result<Vec<u8>> {
         .map_err(|_| Error::InvalidResource("negative limitBytes".into()))?
         .unwrap_or(usize::MAX);
 
+    Ok((since, limit))
+}
+
+fn format_local_logs_slice(
+    logs: &[u8],
+    since: Option<chrono::DateTime<chrono::Utc>>,
+    timestamps: bool,
+    limit: usize,
+) -> Result<Vec<u8>> {
     let mut output = Vec::new();
+    if limit == 0 {
+        return Ok(output);
+    }
+
     for line in logs.split_inclusive(|b| *b == b'\n') {
         let split = line
             .iter()
@@ -118,11 +134,8 @@ fn format_local_logs(logs: &[u8], query: &LogsQuery) -> Result<Vec<u8>> {
                 continue;
             }
         }
-        let bytes = if query.timestamps {
-            line
-        } else {
-            &line[split + 1..]
-        };
+
+        let bytes = if timestamps { line } else { &line[split + 1..] };
         output.extend_from_slice(&bytes[..bytes.len().min(limit - output.len())]);
         if output.len() == limit {
             break;
@@ -130,6 +143,61 @@ fn format_local_logs(logs: &[u8], query: &LogsQuery) -> Result<Vec<u8>> {
     }
 
     Ok(output)
+}
+
+fn format_local_logs(logs: &[u8], query: &LogsQuery) -> Result<Vec<u8>> {
+    let (since, limit) = resolve_logs_bounds(query)?;
+    format_local_logs_slice(logs, since, query.timestamps, limit)
+}
+
+fn tail_raw_lines(logs: &[u8], tail_lines: Option<i32>) -> &[u8] {
+    let Some(tail) = tail_lines else {
+        return logs;
+    };
+    if tail <= 0 || logs.is_empty() {
+        return &[];
+    }
+
+    let mut needed = tail as usize;
+    let search = logs.strip_suffix(b"\n").unwrap_or(logs);
+    for (idx, byte) in search.iter().enumerate().rev() {
+        if *byte == b'\n' {
+            needed -= 1;
+            if needed == 0 {
+                return &logs[idx + 1..];
+            }
+        }
+    }
+
+    logs
+}
+
+fn container_is_terminated(pod: &rusternetes_common::resources::Pod, container_name: &str) -> bool {
+    let Some(status) = pod.status.as_ref() else {
+        return false;
+    };
+    if matches!(
+        status.phase,
+        Some(
+            rusternetes_common::types::Phase::Succeeded | rusternetes_common::types::Phase::Failed
+        )
+    ) {
+        return true;
+    }
+
+    status
+        .container_statuses
+        .iter()
+        .chain(status.init_container_statuses.iter())
+        .chain(status.ephemeral_container_statuses.iter())
+        .flatten()
+        .any(|cs| {
+            cs.name == container_name
+                && matches!(
+                    cs.state,
+                    Some(rusternetes_common::resources::ContainerState::Terminated { .. })
+                )
+        })
 }
 
 #[derive(Debug, Deserialize)]
@@ -245,11 +313,169 @@ pub async fn get_logs(
     // A configured local runtime must not fall back to Docker or fake logs
     // when it cannot resolve this pod.
     if let Some(runtime) = &state.local_pod_runtime {
-        if query.follow || query.previous {
+        if query.previous {
             return Err(Error::InvalidResource(
-                "CRI logs do not yet support follow or previous".into(),
+                "CRI logs do not yet support previous".into(),
             ));
         }
+
+        if query.follow {
+            let (since, limit) = resolve_logs_bounds(&query)?;
+            let initial_raw = runtime
+                .logs(&pod, &container_name, None, None)
+                .await
+                .map_err(|e| Error::Internal(e.to_string()))?;
+            let runtime = runtime.clone();
+            let storage = state.storage.clone();
+            let pod_key = rusternetes_storage::build_key("pods", Some(&namespace), &name);
+            let timestamps = query.timestamps;
+            let tail_lines = query.tail_lines;
+
+            if let Some(ws) = ws {
+                return Ok(ws.on_upgrade(move |mut socket| async move {
+                    use axum::extract::ws::Message;
+                    let mut terminated = container_is_terminated(&pod, &container_name);
+                    let end = if terminated {
+                        initial_raw.len()
+                    } else {
+                        initial_raw
+                            .iter()
+                            .rposition(|b| *b == b'\n')
+                            .map_or(0, |i| i + 1)
+                    };
+                    let mut sent_bytes = 0usize;
+                    if let Ok(chunk) = format_local_logs_slice(
+                        tail_raw_lines(&initial_raw[..end], tail_lines),
+                        since,
+                        timestamps,
+                        limit,
+                    ) {
+                        if !chunk.is_empty() {
+                            sent_bytes += chunk.len();
+                            let _ = socket
+                                .send(Message::Text(String::from_utf8_lossy(&chunk).into_owned()))
+                                .await;
+                        }
+                    }
+                    let mut raw_offset = end;
+
+                    while !terminated && sent_bytes < limit {
+                        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                        let Ok(current_pod) = storage
+                            .get::<rusternetes_common::resources::Pod>(&pod_key)
+                            .await
+                        else {
+                            break;
+                        };
+                        terminated = container_is_terminated(&current_pod, &container_name);
+                        let Ok(raw) = runtime
+                            .logs(&current_pod, &container_name, None, None)
+                            .await
+                        else {
+                            break;
+                        };
+                        let end = if terminated {
+                            raw.len()
+                        } else {
+                            raw.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1)
+                        };
+                        if end > raw_offset {
+                            if let Ok(chunk) = format_local_logs_slice(
+                                &raw[raw_offset..end],
+                                since,
+                                timestamps,
+                                limit - sent_bytes,
+                            ) {
+                                if !chunk.is_empty() {
+                                    sent_bytes += chunk.len();
+                                    if socket
+                                        .send(Message::Text(
+                                            String::from_utf8_lossy(&chunk).into_owned(),
+                                        ))
+                                        .await
+                                        .is_err()
+                                    {
+                                        break;
+                                    }
+                                }
+                            }
+                            raw_offset = end;
+                        }
+                    }
+                    let _ = socket.close().await;
+                }));
+            }
+
+            let stream = async_stream::stream! {
+                let mut terminated = container_is_terminated(&pod, &container_name);
+                let end = if terminated {
+                    initial_raw.len()
+                } else {
+                    initial_raw
+                        .iter()
+                        .rposition(|b| *b == b'\n')
+                        .map_or(0, |i| i + 1)
+                };
+                let mut sent_bytes = 0usize;
+                match format_local_logs_slice(
+                    tail_raw_lines(&initial_raw[..end], tail_lines),
+                    since,
+                    timestamps,
+                    limit,
+                ) {
+                    Ok(chunk) if !chunk.is_empty() => {
+                        sent_bytes += chunk.len();
+                        yield Ok::<bytes::Bytes, std::io::Error>(bytes::Bytes::from(chunk));
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        yield Err(std::io::Error::other(e.to_string()));
+                        return;
+                    }
+                }
+                let mut raw_offset = end;
+
+                while !terminated && sent_bytes < limit {
+                    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                    let Ok(current_pod) =
+                        storage.get::<rusternetes_common::resources::Pod>(&pod_key).await
+                    else {
+                        break;
+                    };
+                    terminated = container_is_terminated(&current_pod, &container_name);
+                    let Ok(raw) = runtime.logs(&current_pod, &container_name, None, None).await
+                    else {
+                        break;
+                    };
+                    let end = if terminated {
+                        raw.len()
+                    } else {
+                        raw.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1)
+                    };
+                    if end > raw_offset {
+                        if let Ok(chunk) = format_local_logs_slice(
+                            &raw[raw_offset..end],
+                            since,
+                            timestamps,
+                            limit - sent_bytes,
+                        ) {
+                            if !chunk.is_empty() {
+                                sent_bytes += chunk.len();
+                                yield Ok(bytes::Bytes::from(chunk));
+                            }
+                        }
+                        raw_offset = end;
+                    }
+                }
+            };
+
+            return Ok(Response::builder()
+                .status(StatusCode::OK)
+                .header("Content-Type", "text/plain; charset=utf-8")
+                .body(Body::from_stream(stream))
+                .unwrap());
+        }
+
         let logs = runtime
             .logs(&pod, &container_name, query.tail_lines, None)
             .await
@@ -2056,5 +2282,131 @@ mod cri_response_tests {
             format_local_logs(logs, &query).unwrap(),
             b"2026-01-02T00:00:00Z result\n"
         );
+    }
+
+    #[tokio::test]
+    async fn cri_follow_logs_streams_new_lines_until_container_terminates() {
+        struct MockLogsRuntime {
+            buffer: Arc<std::sync::Mutex<Vec<u8>>>,
+        }
+
+        #[async_trait::async_trait]
+        impl crate::state::LocalPodRuntime for MockLogsRuntime {
+            async fn exec(
+                &self,
+                _pod: &rusternetes_common::resources::Pod,
+                _container: &str,
+                _command: Vec<String>,
+            ) -> anyhow::Result<crate::state::ExecOutput> {
+                Ok(Default::default())
+            }
+
+            async fn logs(
+                &self,
+                _pod: &rusternetes_common::resources::Pod,
+                _container: &str,
+                _tail_lines: Option<i32>,
+                _limit_bytes: Option<i64>,
+            ) -> anyhow::Result<Vec<u8>> {
+                Ok(self.buffer.lock().unwrap().clone())
+            }
+        }
+
+        let buffer = Arc::new(std::sync::Mutex::new(
+            b"2026-01-01T00:00:00Z line-1\n2026-01-01T00:00:01Z line-2\n".to_vec(),
+        ));
+        let storage = Arc::new(rusternetes_storage::StorageBackend::new_memory());
+        let pod: rusternetes_common::resources::Pod = serde_json::from_value(serde_json::json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": { "name": "runner", "namespace": "conformance" },
+            "spec": { "containers": [{ "name": "e2e", "image": "conformance:v1.37.2" }] },
+            "status": {
+                "phase": "Running",
+                "containerStatuses": [{
+                    "name": "e2e",
+                    "ready": true,
+                    "restartCount": 0,
+                    "image": "conformance:v1.37.2",
+                    "imageID": "conformance:v1.37.2",
+                    "state": { "running": {} }
+                }]
+            }
+        }))
+        .unwrap();
+        let pod_key = rusternetes_storage::build_key("pods", Some("conformance"), "runner");
+        storage.create(&pod_key, &pod).await.unwrap();
+
+        let state = Arc::new(
+            ApiServerState::new(
+                storage.clone(),
+                Arc::new(rusternetes_common::auth::TokenManager::new(b"test")),
+                Arc::new(rusternetes_common::authz::AlwaysAllowAuthorizer),
+                Arc::new(rusternetes_common::observability::MetricsRegistry::new()),
+                true,
+            )
+            .with_local_pod_runtime(Some(Arc::new(MockLogsRuntime {
+                buffer: buffer.clone(),
+            }))),
+        );
+
+        let storage_writer = storage.clone();
+        let buffer_writer = buffer.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+            buffer_writer
+                .lock()
+                .unwrap()
+                .extend_from_slice(b"2026-01-01T00:00:02Z line-3\n");
+            let mut finished: rusternetes_common::resources::Pod =
+                storage_writer.get(&pod_key).await.unwrap();
+            finished.status = Some(
+                serde_json::from_value(serde_json::json!({
+                    "phase": "Running",
+                    "containerStatuses": [{
+                        "name": "e2e",
+                        "ready": false,
+                        "restartCount": 0,
+                        "image": "conformance:v1.37.2",
+                        "imageID": "conformance:v1.37.2",
+                        "state": { "terminated": { "exitCode": 0 } }
+                    }]
+                }))
+                .unwrap(),
+            );
+            storage_writer.update(&pod_key, &finished).await.unwrap();
+        });
+
+        let response = get_logs(
+            State(state),
+            Extension(AuthContext {
+                user: rusternetes_common::auth::UserInfo {
+                    username: "admin".into(),
+                    uid: "1".into(),
+                    groups: vec!["system:masters".into()],
+                    extra: Default::default(),
+                },
+            }),
+            Path(("conformance".into(), "runner".into())),
+            Query(LogsQuery {
+                container: Some("e2e".into()),
+                follow: true,
+                previous: false,
+                timestamps: false,
+                tail_lines: Some(1),
+                limit_bytes: None,
+                since_seconds: None,
+                since_time: None,
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        assert_eq!(&body[..], b"line-2\nline-3\n");
     }
 }
