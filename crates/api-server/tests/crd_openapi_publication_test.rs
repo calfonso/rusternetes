@@ -5,7 +5,8 @@ use axum::{
 };
 use rusternetes_api_server::{router::build_router, state::ApiServerState};
 use rusternetes_common::{
-    auth::TokenManager, authz::AlwaysAllowAuthorizer, observability::MetricsRegistry,
+    auth::TokenManager, authz::AlwaysAllowAuthorizer, kubernetes_version,
+    observability::MetricsRegistry,
 };
 use rusternetes_storage::{build_key, memory::MemoryStorage, Storage, StorageBackend};
 use serde_json::{json, Value};
@@ -85,18 +86,23 @@ fn widget_crd() -> Value {
 }
 
 #[tokio::test]
-async fn version_and_openapi_report_v1_37_2() {
+async fn version_and_openapi_report_workspace_version() {
     let (_, app) = router_with_storage();
 
     let (status, version) = send(&app, "GET", "/version", Value::Null).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(version["minor"], "37");
-    assert_eq!(version["gitVersion"], "v1.37.2");
+    assert_eq!(version["major"], kubernetes_version::MAJOR);
+    assert_eq!(version["minor"], kubernetes_version::MINOR);
+    assert_eq!(version["gitVersion"], kubernetes_version::GIT_VERSION);
 
     for path in ["/openapi/v2", "/openapi/v3/api/v1"] {
         let (status, spec) = send(&app, "GET", path, Value::Null).await;
         assert_eq!(status, StatusCode::OK, "{path}: {spec}");
-        assert_eq!(spec["info"]["version"], "v1.37.2", "{path}");
+        assert_eq!(
+            spec["info"]["version"],
+            kubernetes_version::GIT_VERSION,
+            "{path}"
+        );
     }
 }
 
@@ -125,7 +131,7 @@ async fn crd_openapi_metadata_ref_exposes_standard_fields() {
         assert_eq!(status, StatusCode::OK);
 
         if url == "/openapi/v2" {
-            assert_eq!(doc["info"]["version"], "v1.37.2");
+            assert_eq!(doc["info"]["version"], kubernetes_version::GIT_VERSION);
         }
 
         let metadata = &doc.pointer(schemas).unwrap()["com.example.mygroup.v1.Widget"]

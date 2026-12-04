@@ -3,6 +3,7 @@ use crate::eviction::{get_node_stats, get_pod_stats, EvictionManager, EvictionSi
 use crate::runtime::ContainerRuntime;
 use anyhow::Result;
 use rusternetes_common::{
+    kubernetes_version::NODE_VERSION,
     resources::{
         ContainerState, ContainerStatus, Node, NodeAddress, NodeCondition, NodeSpec, NodeStatus,
         Pod, PodCondition, PodIP, PodStatus,
@@ -596,8 +597,8 @@ impl Kubelet {
                     .cri_identity()
                     .unwrap_or("containerd://1.7.0")
                     .to_string(),
-                kubelet_version: "v1.37.2-rusternetes".to_string(),
-                kube_proxy_version: "v1.37.2-rusternetes".to_string(),
+                kubelet_version: NODE_VERSION.to_string(),
+                kube_proxy_version: NODE_VERSION.to_string(),
                 operating_system: "linux".to_string(),
                 architecture: "amd64".to_string(),
                 swap: None,
@@ -883,8 +884,8 @@ impl Kubelet {
                     kernel_version: "6.1.0-rusternetes".to_string(),
                     os_image: "Rusternetes OS".to_string(),
                     container_runtime_version: "containerd://1.7.0".to_string(),
-                    kubelet_version: "v1.37.2-rusternetes".to_string(),
-                    kube_proxy_version: "v1.37.2-rusternetes".to_string(),
+                    kubelet_version: NODE_VERSION.to_string(),
+                    kube_proxy_version: NODE_VERSION.to_string(),
                     operating_system: "linux".to_string(),
                     architecture: "amd64".to_string(),
                     swap: None,
@@ -5778,7 +5779,7 @@ mod tests {
 
     async fn assert_node_recovers(register: bool) {
         use crate::backend::fake::FakeBackend;
-        use rusternetes_common::resources::Node;
+        use rusternetes_common::{kubernetes_version::NODE_VERSION, resources::Node};
         use rusternetes_storage::{MemoryStorage, Storage, StorageBackend};
         use std::sync::Arc;
 
@@ -5800,8 +5801,18 @@ mod tests {
         .await
         .unwrap();
 
+        let key = "/registry/nodes/node-1";
+        if register {
+            kubelet.register_node().await.unwrap();
+            let node: Node = storage.get(key).await.unwrap();
+            let info = node.status.unwrap().node_info.unwrap();
+            assert_eq!(info.kubelet_version, NODE_VERSION);
+            assert_eq!(info.kube_proxy_version, NODE_VERSION);
+            storage.delete(key).await.unwrap();
+        }
+
         let now = chrono::Utc::now();
-        let node: Node = serde_json::from_value(serde_json::json!({
+        let mut node: Node = serde_json::from_value(serde_json::json!({
             "apiVersion": "v1",
             "kind": "Node",
             "metadata": {"name": "node-1", "uid": "original-node", "labels": {"site": "edge"}},
@@ -5820,7 +5831,16 @@ mod tests {
             }]}
         }))
         .unwrap();
-        let key = "/registry/nodes/node-1";
+        if register {
+            node.status.as_mut().unwrap().node_info = Some(
+                serde_json::from_value(serde_json::json!({
+                    "machineID": "original-machine",
+                    "kubeletVersion": "v1.36.0-rusternetes",
+                    "kubeProxyVersion": "v1.36.0-rusternetes"
+                }))
+                .unwrap(),
+            );
+        }
         storage.create(key, &node).await.unwrap();
         memory.inject_conflicts(1);
 
@@ -5839,6 +5859,9 @@ mod tests {
         assert_eq!(taints.len(), 1);
         assert_eq!(taints[0].key, "maintenance");
         let status = node.status.unwrap();
+        let info = status.node_info.as_ref().unwrap();
+        assert_eq!(info.kubelet_version, NODE_VERSION);
+        assert_eq!(info.kube_proxy_version, NODE_VERSION);
         assert_eq!(
             serde_json::to_value(&status).unwrap()["declaredFeatures"],
             serde_json::json!(["PodReadyToStartContainersCondition"])

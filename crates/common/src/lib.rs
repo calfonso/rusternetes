@@ -9,6 +9,7 @@ pub mod deletion;
 pub mod encryption;
 pub mod error;
 pub mod field_selector;
+pub mod kubernetes_version;
 pub mod label_selector;
 pub mod leader_election;
 pub mod observability;

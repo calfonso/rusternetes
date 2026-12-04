@@ -1,9 +1,8 @@
 use crate::client::ApiClient;
 use anyhow::Result;
+use rusternetes_common::kubernetes_version;
 use serde::Deserialize;
 use serde_json::json;
-
-const CLIENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -28,9 +27,9 @@ struct ServerVersion {
 /// Display kubectl and Kubernetes version information
 pub async fn execute(client: &ApiClient, client_only: bool, output: Option<&str>) -> Result<()> {
     let client_version = json!({
-        "major": "1",
-        "minor": "37",
-        "gitVersion": format!("v{}", CLIENT_VERSION),
+        "major": kubernetes_version::MAJOR,
+        "minor": kubernetes_version::MINOR,
+        "gitVersion": kubernetes_version::GIT_VERSION,
         "gitCommit": "unknown",
         "gitTreeState": "clean",
         "buildDate": "unknown",
@@ -60,7 +59,7 @@ pub async fn execute(client: &ApiClient, client_only: bool, output: Option<&str>
                 print!("{}", crate::kyaml::to_kyaml(&version_info)?);
             }
             _ => {
-                println!("Client Version: v{}", CLIENT_VERSION);
+                println!("Client Version: {}", kubernetes_version::GIT_VERSION);
                 println!("Kustomize Version: v5.0.0");
             }
         }
@@ -114,7 +113,7 @@ pub async fn execute(client: &ApiClient, client_only: bool, output: Option<&str>
                 print!("{}", crate::kyaml::to_kyaml(&version_info)?);
             }
             _ => {
-                println!("Client Version: v{}", CLIENT_VERSION);
+                println!("Client Version: {}", kubernetes_version::GIT_VERSION);
                 println!("Kustomize Version: v5.0.0");
                 println!("Server Version: {}", server_version.git_version);
             }
@@ -127,32 +126,6 @@ pub async fn execute(client: &ApiClient, client_only: bool, output: Option<&str>
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn test_client_version_constant() {
-        // CLIENT_VERSION should be a valid semver string from Cargo.toml
-        assert!(!CLIENT_VERSION.is_empty());
-    }
-
-    #[test]
-    fn test_client_version_json_structure() {
-        let client_version = serde_json::json!({
-            "major": "1",
-            "minor": "37",
-            "gitVersion": format!("v{}", CLIENT_VERSION),
-            "goVersion": "rust",
-            "compiler": "rustc",
-            "platform": std::env::consts::OS
-        });
-        assert_eq!(client_version["major"], "1");
-        assert_eq!(client_version["minor"], "37");
-        assert!(client_version["gitVersion"]
-            .as_str()
-            .unwrap()
-            .starts_with("v"));
-        assert_eq!(client_version["goVersion"], "rust");
-        assert_eq!(client_version["compiler"], "rustc");
-    }
 
     #[test]
     fn test_server_version_deserialization() {
