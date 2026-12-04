@@ -399,6 +399,10 @@ where
         let watch_future = async {
             loop {
                 tokio::select! {
+                    _ = tx.closed() => {
+                        debug!("Watch: client disconnected");
+                        break;
+                    }
                     // Process watch events
                     event_opt = watch_stream.next() => {
                         match event_opt {
@@ -917,6 +921,10 @@ where
         let watch_future = async {
             loop {
                 tokio::select! {
+                    _ = tx.closed() => {
+                        debug!("Watch: client disconnected");
+                        break;
+                    }
                     // Process watch events
                     event_opt = watch_stream.next() => {
                         match event_opt {
@@ -2614,6 +2622,9 @@ pub async fn watch_cluster_scoped_json(
         let watch_future = async {
             loop {
                 tokio::select! {
+                    _ = tx.closed() => {
+                        return;
+                    }
                     event_opt = watch_stream.next() => {
                         match event_opt {
                             Some(Ok(event)) => {
@@ -2809,6 +2820,9 @@ pub async fn watch_namespaced_json(
         let watch_future = async {
             loop {
                 tokio::select! {
+                    _ = tx.closed() => {
+                        return;
+                    }
                     event_opt = watch_stream.next() => {
                         match event_opt {
                             Some(Ok(event)) => {

@@ -358,6 +358,7 @@ pub async fn get_logs(
                         }
                     }
                     let mut raw_offset = end;
+                    drop(initial_raw);
 
                     while !terminated && sent_bytes < limit {
                         tokio::time::sleep(std::time::Duration::from_millis(250)).await;
@@ -434,6 +435,7 @@ pub async fn get_logs(
                     }
                 }
                 let mut raw_offset = end;
+                drop(initial_raw);
 
                 while !terminated && sent_bytes < limit {
                     tokio::time::sleep(std::time::Duration::from_millis(250)).await;

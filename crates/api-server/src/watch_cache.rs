@@ -12,7 +12,7 @@ use rusternetes_storage::StorageBackend;
 use rusternetes_storage::{Storage, WatchEvent, WatchStream};
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
-use tokio::sync::{broadcast, RwLock};
+use tokio::sync::{broadcast, watch, RwLock};
 use tracing::{debug, error, info};
 
 /// Maximum number of events to retain in the history ring buffer per prefix
@@ -37,12 +37,16 @@ pub enum WatchEventData {
     Deleted(String, Arc<String>),  // key, previous value JSON
 }
 
+#[derive(Clone)]
+struct PrefixWatch {
+    events: broadcast::Sender<CachedWatchEvent>,
+    started: watch::Receiver<bool>,
+}
+
 /// WatchCache manages shared watch streams for resource prefixes.
 /// Instead of one etcd watch per client, we have one per prefix.
 pub struct WatchCache {
-    /// Map of resource prefix → broadcast sender
-    /// Each prefix has one etcd watch that broadcasts to all subscribers
-    watchers: RwLock<HashMap<String, broadcast::Sender<CachedWatchEvent>>>,
+    watchers: Arc<RwLock<HashMap<String, PrefixWatch>>>,
     storage: Arc<StorageBackend>,
     /// Ring buffer of recent events per prefix for history replay
     history: Arc<RwLock<HashMap<String, VecDeque<CachedWatchEvent>>>>,
@@ -51,7 +55,7 @@ pub struct WatchCache {
 impl WatchCache {
     pub fn new(storage: Arc<StorageBackend>) -> Self {
         Self {
-            watchers: RwLock::new(HashMap::new()),
+            watchers: Arc::new(RwLock::new(HashMap::new())),
             storage,
             history: Arc::new(RwLock::new(HashMap::new())),
         }
@@ -99,32 +103,50 @@ impl WatchCache {
     /// Returns a broadcast receiver that will receive all events for this prefix.
     /// If no etcd watch exists for this prefix, one is started.
     pub async fn subscribe(&self, prefix: &str) -> broadcast::Receiver<CachedWatchEvent> {
-        // Check if we already have a watcher for this prefix
-        {
-            let watchers = self.watchers.read().await;
-            if let Some(tx) = watchers.get(prefix) {
-                return tx.subscribe();
-            }
-        }
+        let existing = self.watchers.read().await.get(prefix).cloned();
 
-        // Create a new watcher
-        // Buffer size: K8s default watch cache is 1000 events. 16384 used ~1.2GB
-        // of memory with 26 prefixes × 16K events × ~3KB each.
-        let (tx, rx) = broadcast::channel(1000);
-        {
+        let (rx, mut started) = if let Some(watcher) = existing {
+            (watcher.events.subscribe(), watcher.started)
+        } else {
             let mut watchers = self.watchers.write().await;
-            // Double-check after acquiring write lock
-            if let Some(existing_tx) = watchers.get(prefix) {
-                return existing_tx.subscribe();
+            if let Some(watcher) = watchers.get(prefix) {
+                (watcher.events.subscribe(), watcher.started.clone())
+            } else {
+                let (events, rx) = broadcast::channel(1000);
+                let (mark_started, started) = watch::channel(false);
+                watchers.insert(
+                    prefix.to_owned(),
+                    PrefixWatch {
+                        events: events.clone(),
+                        started: started.clone(),
+                    },
+                );
+                self.spawn_watch(prefix, events, mark_started);
+                (rx, started)
             }
-            watchers.insert(prefix.to_string(), tx.clone());
-        }
+        };
 
-        // Start the etcd watch in a background task
+        // Register the client before the underlying watch can deliver events,
+        // but don't return the first client response until storage has subscribed.
+        let _ =
+            tokio::time::timeout(std::time::Duration::from_secs(5), started.wait_for(|v| *v)).await;
+        rx
+    }
+
+    fn spawn_watch(
+        &self,
+        prefix: &str,
+        events: broadcast::Sender<CachedWatchEvent>,
+        started: watch::Sender<bool>,
+    ) {
         let storage = self.storage.clone();
         let prefix_owned = prefix.to_string();
-        let tx_clone = tx.clone();
         let history_ref = self.history.clone();
+        let watchers_ref = self.watchers.clone();
+        // Namespaced prefixes look like `/registry/<kind>/<namespace>/` (>= 4 slashes).
+        // Ephemeral test namespaces are deleted after each test; reaping idle
+        // namespaced watches prevents unbounded etcd gRPC stream + history growth.
+        let is_namespaced_prefix = prefix_owned.matches('/').count() >= 4;
 
         tokio::spawn(async move {
             info!(
@@ -134,8 +156,33 @@ impl WatchCache {
             loop {
                 match storage.watch(&prefix_owned).await {
                     Ok(mut stream) => {
+                        started.send_replace(true);
                         use futures::StreamExt;
-                        while let Some(event_result) = stream.next().await {
+                        let mut idle_check =
+                            tokio::time::interval(std::time::Duration::from_secs(30));
+                        idle_check.tick().await;
+                        loop {
+                            let event_result = tokio::select! {
+                                next_ev = stream.next() => match next_ev {
+                                    Some(ev) => ev,
+                                    None => break,
+                                },
+                                _ = idle_check.tick(), if is_namespaced_prefix => {
+                                    if events.receiver_count() == 0 {
+                                        let mut watchers = watchers_ref.write().await;
+                                        if events.receiver_count() == 0 {
+                                            watchers.remove(&prefix_owned);
+                                            history_ref.write().await.remove(&prefix_owned);
+                                            debug!(
+                                                "WatchCache: reaped idle namespaced watch for {}",
+                                                prefix_owned
+                                            );
+                                            return;
+                                        }
+                                    }
+                                    continue;
+                                }
+                            };
                             // Extract the resourceVersion from the event value's metadata.
                             // Uses string search instead of full JSON parse since the format
                             // is controlled by our inject_resource_version() and is always
@@ -192,7 +239,7 @@ impl WatchCache {
                             }
 
                             // Broadcast to live subscribers (Err is OK if no receivers)
-                            let _ = tx_clone.send(cached);
+                            let _ = events.send(cached);
                         }
                         // A new stream cannot replay changes missed between streams.
                         history_ref.write().await.remove(&prefix_owned);
@@ -214,8 +261,6 @@ impl WatchCache {
                 }
             }
         });
-
-        rx
     }
 
     /// Subscribe to watch events and replay any historical events since the
@@ -332,7 +377,14 @@ mod tests {
         let cache = WatchCache::new(Arc::new(StorageBackend::new_memory()));
         let prefix = "/registry/namespaces/";
         let (tx, _rx) = broadcast::channel(4);
-        cache.watchers.write().await.insert(prefix.into(), tx);
+        let (_, started) = watch::channel(true);
+        cache.watchers.write().await.insert(
+            prefix.into(),
+            PrefixWatch {
+                events: tx,
+                started,
+            },
+        );
         assert!(cache.subscribe_from(prefix, 5).await.is_none());
 
         let event = |revision| CachedWatchEvent {
