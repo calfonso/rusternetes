@@ -66,6 +66,7 @@ pub struct DeviceClaim {
 #[serde(rename_all = "camelCase")]
 pub struct DeviceRequest {
     /// Name can be used to reference this request in a pod.spec.containers[].resources.claims entry
+    #[serde(default)]
     pub name: String,
 
     /// Exactly specifies the details for a single request
@@ -85,7 +86,7 @@ pub struct DeviceRequest {
 #[serde(rename_all = "camelCase")]
 pub struct ExactDeviceRequest {
     /// DeviceClassName references a specific DeviceClass
-    #[serde(rename = "deviceClassName")]
+    #[serde(rename = "deviceClassName", default)]
     pub device_class_name: String,
 
     /// Selectors define criteria which must be satisfied by a specific device
@@ -125,9 +126,10 @@ pub struct ExactDeviceRequest {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct DeviceSubRequest {
+    #[serde(default)]
     pub name: String,
 
-    #[serde(rename = "deviceClassName")]
+    #[serde(rename = "deviceClassName", default)]
     pub device_class_name: String,
 
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -152,6 +154,7 @@ pub struct DeviceSelector {
 #[serde(rename_all = "camelCase")]
 pub struct CELDeviceSelector {
     /// Expression is a CEL expression which evaluates to a boolean
+    #[serde(default)]
     pub expression: String,
 }
 
@@ -159,6 +162,7 @@ pub struct CELDeviceSelector {
 #[serde(rename_all = "camelCase")]
 pub struct DeviceToleration {
     /// Key is the taint key that the toleration applies to
+    #[serde(default)]
     pub key: String,
 
     /// Value is the taint value the toleration matches
@@ -221,7 +225,9 @@ pub struct DeviceClaimConfiguration {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct OpaqueDeviceConfiguration {
+    #[serde(default)]
     pub driver: String,
+    #[serde(default)]
     pub parameters: serde_json::Value,
 }
 

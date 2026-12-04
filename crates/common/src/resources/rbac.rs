@@ -11,6 +11,7 @@ pub struct Role {
     pub metadata: ObjectMeta,
 
     /// Rules holds all the PolicyRules for this Role
+    #[serde(default)]
     pub rules: Vec<PolicyRule>,
 }
 
@@ -42,6 +43,7 @@ pub struct ClusterRole {
     pub metadata: ObjectMeta,
 
     /// Rules holds all the PolicyRules for this ClusterRole
+    #[serde(default)]
     pub rules: Vec<PolicyRule>,
 
     /// AggregationRule is an optional field that describes how to build the Rules for this ClusterRole
@@ -74,6 +76,7 @@ impl ClusterRole {
 pub struct PolicyRule {
     /// Verbs is a list of Verbs that apply to ALL the ResourceKinds and AttributeRestrictions contained in this rule
     /// Examples: get, list, watch, create, update, patch, delete
+    #[serde(default)]
     pub verbs: Vec<String>,
 
     /// APIGroups is the name of the APIGroup that contains the resources
@@ -132,6 +135,7 @@ pub struct RoleBinding {
     pub metadata: ObjectMeta,
 
     /// Subjects holds references to the objects the role applies to
+    #[serde(default)]
     pub subjects: Vec<Subject>,
 
     /// RoleRef can reference a Role in the current namespace or a ClusterRole in the global namespace
@@ -177,6 +181,7 @@ pub struct ClusterRoleBinding {
     pub metadata: ObjectMeta,
 
     /// Subjects holds references to the objects the role applies to
+    #[serde(default)]
     pub subjects: Vec<Subject>,
 
     /// RoleRef can only reference a ClusterRole in the global namespace
@@ -217,9 +222,11 @@ impl ClusterRoleBinding {
 #[serde(rename_all = "camelCase")]
 pub struct Subject {
     /// Kind of object being referenced. Values defined by this API group are "User", "Group", and "ServiceAccount"
+    #[serde(default)]
     pub kind: String,
 
     /// Name of the object being referenced
+    #[serde(default)]
     pub name: String,
 
     /// Namespace of the referenced object. If the object kind is non-namespace, such as "User" or "Group", this field should be empty
@@ -265,13 +272,15 @@ impl Subject {
 #[serde(rename_all = "camelCase")]
 pub struct RoleRef {
     /// APIGroup is the group for the resource being referenced
-    #[serde(alias = "apiGroup")]
+    #[serde(default, alias = "apiGroup")]
     pub api_group: String,
 
     /// Kind is the type of resource being referenced
+    #[serde(default)]
     pub kind: String,
 
     /// Name is the name of resource being referenced
+    #[serde(default)]
     pub name: String,
 }
 

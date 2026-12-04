@@ -115,6 +115,10 @@ fn client_certificate_identity(der: &[u8]) -> Option<VerifiedClientIdentity> {
 }
 
 /// Middleware that adds a default admin AuthContext when skip_auth is enabled
+#[allow(
+    clippy::result_large_err,
+    reason = "Keep the public middleware response type"
+)]
 pub async fn skip_auth_middleware(mut request: Request, next: Next) -> Result<Response, Response> {
     debug!(
         "skip_auth_middleware called for: {} {}",
@@ -152,6 +156,10 @@ fn bearer_token(header: &str) -> Option<&str> {
 }
 
 /// Authentication middleware that extracts and validates JWT tokens
+#[allow(
+    clippy::result_large_err,
+    reason = "Return the HTTP error response directly"
+)]
 pub async fn auth_middleware(
     Extension(token_manager): Extension<Arc<TokenManager>>,
     Extension(bootstrap_token_manager): Extension<Arc<BootstrapTokenManager>>,
@@ -305,6 +313,10 @@ pub fn normalize_boolean_query(uri: &axum::http::Uri) -> Option<axum::http::Uri>
 /// The Kubernetes client defaults to application/vnd.kubernetes.protobuf, but we only
 /// support JSON. Axum's Json extractor rejects non-application/json content types with
 /// HTTP 415, so we rewrite the header before the request reaches the handler.
+#[allow(
+    clippy::result_large_err,
+    reason = "Return the HTTP error response directly"
+)]
 pub async fn normalize_content_type_middleware(
     mut request: Request,
     next: Next,
@@ -1045,6 +1057,10 @@ fn decode_k8s_protobuf_to_json(data: &[u8]) -> Option<Vec<u8>> {
         return None;
     }
 
+    if kind != "CustomResourceDefinition" {
+        return None;
+    }
+
     // For CRDs specifically, try to decode the raw protobuf into a JSON CRD.
     // The CRD protobuf schema has known field numbers:
     //   ObjectMeta = field 1, CRDSpec = field 2
@@ -1775,6 +1791,42 @@ mod tests {
         assert_eq!(val["spec"]["names"]["plural"], "foos");
         assert_eq!(val["spec"]["names"]["kind"], "Foo");
         assert_eq!(val["spec"]["scope"], "Namespaced");
+    }
+
+    #[test]
+    fn test_decode_k8s_protobuf_to_json_rejects_non_crd_kinds() {
+        let mut type_meta = Vec::new();
+        let av = b"example.com/v1";
+        type_meta.push(0x0a);
+        type_meta.push(av.len() as u8);
+        type_meta.extend_from_slice(av);
+
+        let kind_str = b"Widget";
+        type_meta.push(0x12);
+        type_meta.push(kind_str.len() as u8);
+        type_meta.extend_from_slice(kind_str);
+
+        let mut obj_meta = Vec::new();
+        let name = b"widget.example.com";
+        obj_meta.push(0x0a);
+        obj_meta.push(name.len() as u8);
+        obj_meta.extend_from_slice(name);
+
+        let mut raw = Vec::new();
+        raw.push(0x0a);
+        raw.push(obj_meta.len() as u8);
+        raw.extend_from_slice(&obj_meta);
+
+        let mut unknown = Vec::new();
+        unknown.extend_from_slice(b"k8s\0");
+        unknown.push(0x0a);
+        unknown.push(type_meta.len() as u8);
+        unknown.extend_from_slice(&type_meta);
+        unknown.push(0x12);
+        unknown.push(raw.len() as u8);
+        unknown.extend_from_slice(&raw);
+
+        assert!(decode_k8s_protobuf_to_json(&unknown).is_none());
     }
 
     #[test]

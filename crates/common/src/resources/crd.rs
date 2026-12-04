@@ -74,6 +74,7 @@ impl CustomResourceDefinition {
 #[serde(rename_all = "camelCase")]
 pub struct CustomResourceDefinitionSpec {
     /// Group is the API group of the custom resource
+    #[serde(default)]
     pub group: String,
 
     /// Names specify the resource and kind names for the custom resource
@@ -135,6 +136,7 @@ pub enum ResourceScope {
 #[serde(rename_all = "camelCase")]
 pub struct CustomResourceDefinitionVersion {
     /// Name is the version name (e.g., "v1", "v1beta1")
+    #[serde(default)]
     pub name: String,
 
     /// Served indicates whether this version is served by the API server
@@ -434,9 +436,11 @@ pub struct CustomResourceSubresourceStatus {}
 #[serde(rename_all = "camelCase")]
 pub struct CustomResourceSubresourceScale {
     /// SpecReplicasPath is the JSON path in the custom resource for the replica count
+    #[serde(default)]
     pub spec_replicas_path: String,
 
     /// StatusReplicasPath is the JSON path in the custom resource for the status replica count
+    #[serde(default)]
     pub status_replicas_path: String,
 
     /// LabelSelectorPath is the JSON path for the label selector
@@ -469,7 +473,7 @@ pub struct CustomResourceColumnDefinition {
     pub priority: Option<i32>,
 
     /// JSONPath is the JSON path to the field in the custom resource
-    #[serde(rename = "jsonPath")]
+    #[serde(rename = "jsonPath", default)]
     pub json_path: String,
 }
 
@@ -527,7 +531,9 @@ pub struct WebhookClientConfig {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct ServiceReference {
+    #[serde(default)]
     pub namespace: String,
+    #[serde(default)]
     pub name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,

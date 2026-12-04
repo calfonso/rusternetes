@@ -82,6 +82,7 @@ pub struct PersistentVolumeSpec {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HostPathVolumeSource {
+    #[serde(default)]
     pub path: String,
     #[serde(
         default,
@@ -105,7 +106,9 @@ pub enum HostPathType {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NFSVolumeSource {
+    #[serde(default)]
     pub server: String,
+    #[serde(default)]
     pub path: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub read_only: Option<bool>,
@@ -114,8 +117,11 @@ pub struct NFSVolumeSource {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ISCSIVolumeSource {
+    #[serde(default)]
     pub target_portal: String,
+    #[serde(default)]
     pub iqn: String,
+    #[serde(default)]
     pub lun: i32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fs_type: Option<String>,
@@ -126,6 +132,7 @@ pub struct ISCSIVolumeSource {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LocalVolumeSource {
+    #[serde(default)]
     pub path: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fs_type: Option<String>,
@@ -134,6 +141,7 @@ pub struct LocalVolumeSource {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CSIVolumeSource {
+    #[serde(default)]
     pub driver: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub volume_handle: Option<String>,
@@ -207,7 +215,9 @@ pub struct NodeSelectorTerm {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NodeSelectorRequirement {
+    #[serde(default)]
     pub key: String,
+    #[serde(default)]
     pub operator: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub values: Option<Vec<String>>,
@@ -327,7 +337,9 @@ pub struct LabelSelector {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LabelSelectorRequirement {
+    #[serde(default)]
     pub key: String,
+    #[serde(default)]
     pub operator: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub values: Option<Vec<String>>,
@@ -337,7 +349,9 @@ pub struct LabelSelectorRequirement {
 #[serde(rename_all = "camelCase")]
 pub struct TypedLocalObjectReference {
     pub api_group: Option<String>,
+    #[serde(default)]
     pub kind: String,
+    #[serde(default)]
     pub name: String,
 }
 
@@ -347,7 +361,9 @@ pub struct TypedLocalObjectReference {
 pub struct TypedObjectReference {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub api_group: Option<String>,
+    #[serde(default)]
     pub kind: String,
+    #[serde(default)]
     pub name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub namespace: Option<String>,
@@ -402,6 +418,7 @@ pub struct ModifyVolumeStatus {
     pub target_volume_attributes_class_name: Option<String>,
 
     /// status is the status of the ControllerModifyVolume operation
+    #[serde(default)]
     pub status: String,
 }
 
@@ -416,7 +433,9 @@ pub enum PersistentVolumeClaimPhase {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PersistentVolumeClaimCondition {
+    #[serde(default)]
     pub r#type: String,
+    #[serde(default)]
     pub status: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_probe_time: Option<String>,

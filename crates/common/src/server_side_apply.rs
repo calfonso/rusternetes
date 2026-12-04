@@ -13,12 +13,14 @@ use std::collections::HashMap;
 #[serde(rename_all = "camelCase")]
 pub struct ManagedFieldsEntry {
     /// Manager identifier (e.g., "kubectl", "controller-manager")
+    #[serde(default)]
     pub manager: String,
 
     /// Operation type
     pub operation: Operation,
 
     /// API version when this field was last modified
+    #[serde(default)]
     pub api_version: String,
 
     /// Timestamp of last modification

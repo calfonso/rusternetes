@@ -203,7 +203,9 @@ pub struct LoadBalancerIngress {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PortStatus {
+    #[serde(default)]
     pub port: i32,
+    #[serde(default)]
     pub protocol: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,

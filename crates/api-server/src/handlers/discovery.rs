@@ -1699,7 +1699,7 @@ pub async fn get_api_group(
                 "kind": "Status",
                 "apiVersion": "v1",
                 "status": "Failure",
-                "message": format!("the server could not find the requested resource"),
+                "message": "the server could not find the requested resource",
                 "reason": "NotFound",
                 "code": 404
             })),

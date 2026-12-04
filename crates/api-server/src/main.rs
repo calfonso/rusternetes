@@ -1,41 +1,14 @@
-mod admission;
-mod admission_webhook;
-mod bootstrap;
-mod conversion;
-mod dynamic_routes;
-mod extensions;
-#[allow(dead_code)]
-mod flow_control;
-mod gnostic;
-mod handlers;
-mod ip_allocator;
-mod middleware;
-mod openapi;
-mod patch;
-mod prometheus_client;
-pub mod protobuf;
-#[allow(dead_code)]
-mod response;
-mod router;
-#[allow(dead_code)]
-mod spdy;
-#[allow(dead_code)]
-mod spdy_handlers;
-mod state;
-#[allow(dead_code)]
-mod streaming;
-mod watch_cache;
-
 use anyhow::Result;
 use axum_server::tls_rustls::RustlsConfig;
 use clap::Parser;
-use prometheus_client::PrometheusClient;
+use rusternetes_api_server::{
+    bootstrap, middleware, prometheus_client::PrometheusClient, router, state::ApiServerState,
+};
 use rusternetes_common::auth::TokenManager;
 use rusternetes_common::authz::RBACAuthorizer;
 use rusternetes_common::observability::MetricsRegistry;
 use rusternetes_common::tls::TlsConfig;
 use rusternetes_storage::{Storage, StorageBackend, StorageConfig};
-use state::ApiServerState;
 use std::sync::Arc;
 use tracing::debug;
 use tracing::{info, warn, Level};

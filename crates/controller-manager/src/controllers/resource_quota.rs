@@ -368,11 +368,7 @@ impl<S: Storage + 'static> ResourceQuotaController<S> {
                         return false;
                     }
                 }
-                "NotBestEffort" => {
-                    if is_best_effort {
-                        return false;
-                    }
-                }
+                "NotBestEffort" if is_best_effort => return false,
                 _ => {}
             }
         }

@@ -109,10 +109,18 @@ pub struct PodSpec {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub host_network: Option<bool>,
 
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "hostPID",
+        alias = "hostPid",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub host_pid: Option<bool>,
 
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "hostIPC",
+        alias = "hostIpc",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub host_ipc: Option<bool>,
 
     /// Affinity rules for pod scheduling
@@ -229,6 +237,7 @@ pub struct PodSpec {
 #[serde(rename_all = "camelCase")]
 pub struct PodResourceClaim {
     /// Name uniquely identifies this resource claim inside the pod
+    #[serde(default)]
     pub name: String,
 
     /// ResourceClaimName is the name of a ResourceClaim object in the same namespace
@@ -254,6 +263,7 @@ pub struct HostAlias {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PodOS {
+    #[serde(default)]
     pub name: String,
 }
 
@@ -261,6 +271,7 @@ pub struct PodOS {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PodSchedulingGate {
+    #[serde(default)]
     pub name: String,
 }
 
@@ -279,6 +290,7 @@ pub struct PodDNSConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PodDNSConfigOption {
+    #[serde(default)]
     pub name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub value: Option<String>,
@@ -319,14 +331,16 @@ pub struct PodSecurityContext {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Sysctl {
+    #[serde(default)]
     pub name: String,
+    #[serde(default)]
     pub value: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppArmorProfile {
-    #[serde(rename = "type")]
+    #[serde(rename = "type", default)]
     pub type_: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub localhost_profile: Option<String>,
@@ -362,6 +376,7 @@ pub struct WindowsSecurityContextOptions {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LocalObjectReference {
+    #[serde(default)]
     pub name: String,
 }
 
@@ -369,6 +384,7 @@ pub struct LocalObjectReference {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PodReadinessGate {
+    #[serde(default)]
     pub condition_type: String,
 }
 
@@ -376,7 +392,9 @@ pub struct PodReadinessGate {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EphemeralContainer {
+    #[serde(default)]
     pub name: String,
+    #[serde(default)]
     pub image: String,
 
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -445,10 +463,12 @@ pub struct TopologySpreadConstraint {
     pub max_skew: i32,
 
     /// TopologyKey is the key of node labels
+    #[serde(default)]
     pub topology_key: String,
 
     /// WhenUnsatisfiable indicates how to deal with a pod if it doesn't satisfy the spread constraint
     /// Possible values: DoNotSchedule, ScheduleAnyway
+    #[serde(default)]
     pub when_unsatisfiable: String,
 
     /// LabelSelector is used to find matching pods
@@ -476,7 +496,9 @@ pub struct TopologySpreadConstraint {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Container {
+    #[serde(default)]
     pub name: String,
+    #[serde(default)]
     pub image: String,
 
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -601,8 +623,10 @@ pub struct SleepAction {
 #[serde(rename_all = "camelCase")]
 pub struct ContainerResizePolicy {
     /// Name of the resource to which this resource resize policy applies (cpu, memory)
+    #[serde(default)]
     pub resource_name: String,
     /// Restart policy to apply when the specified resource is resized (NotRequired or RestartContainer)
+    #[serde(default)]
     pub restart_policy: String,
 }
 
@@ -659,6 +683,7 @@ pub struct Capabilities {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SeccompProfile {
+    #[serde(default)]
     pub r#type: String, // RuntimeDefault, Unconfined, Localhost
 
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -731,6 +756,7 @@ skip_if_empty!(
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EnvVar {
+    #[serde(default)]
     pub name: String,
 
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -765,8 +791,10 @@ pub struct EnvVarSource {
 #[serde(rename_all = "camelCase")]
 pub struct FileKeySelector {
     /// The name of the volume containing the file
+    #[serde(default)]
     pub volume_name: String,
     /// The relative path of the file to map the key to
+    #[serde(default)]
     pub path: String,
     /// The key to select
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -794,6 +822,7 @@ pub struct EnvFromSource {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ConfigMapEnvSource {
+    #[serde(default)]
     pub name: String,
 
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -804,6 +833,7 @@ pub struct ConfigMapEnvSource {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SecretEnvSource {
+    #[serde(default)]
     pub name: String,
 
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -814,28 +844,40 @@ pub struct SecretEnvSource {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VolumeDevice {
+    #[serde(default)]
     pub name: String,
+    #[serde(default)]
     pub device_path: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ConfigMapKeySelector {
+    #[serde(default)]
     pub name: String,
+    #[serde(default)]
     pub key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub optional: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SecretKeySelector {
+    #[serde(default)]
     pub name: String,
+    #[serde(default)]
     pub key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub optional: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VolumeMount {
+    #[serde(default)]
     pub name: String,
+    #[serde(default)]
     pub mount_path: String,
 
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -857,6 +899,7 @@ pub struct VolumeMount {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Volume {
+    #[serde(default)]
     pub name: String,
 
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1014,6 +1057,7 @@ pub struct ConfigMapProjection {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ServiceAccountTokenProjection {
+    #[serde(default)]
     pub path: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub audience: Option<String>,
@@ -1041,6 +1085,7 @@ pub struct ClusterTrustBundleProjection {
     pub label_selector: Option<crate::types::LabelSelector>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub optional: Option<bool>,
+    #[serde(default)]
     pub path: String,
 }
 
@@ -1067,6 +1112,7 @@ pub struct EmptyDirVolumeSource {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HostPathVolumeSource {
+    #[serde(default)]
     pub path: String,
 
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1108,7 +1154,9 @@ pub struct SecretVolumeSource {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct KeyToPath {
+    #[serde(default)]
     pub key: String,
+    #[serde(default)]
     pub path: String,
 
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1118,6 +1166,7 @@ pub struct KeyToPath {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PersistentVolumeClaimVolumeSource {
+    #[serde(default)]
     pub claim_name: String,
 
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1142,6 +1191,7 @@ pub struct DownwardAPIVolumeSource {
 #[serde(rename_all = "camelCase")]
 pub struct DownwardAPIVolumeFile {
     /// Required: Path is the relative path name of the file to be created
+    #[serde(default)]
     pub path: String,
 
     /// Required: Selects a field of the pod
@@ -1162,6 +1212,7 @@ pub struct DownwardAPIVolumeFile {
 #[serde(rename_all = "camelCase")]
 pub struct ObjectFieldSelector {
     /// Path of the field to select in the specified API version
+    #[serde(default)]
     pub field_path: String,
 
     /// Version of the schema the FieldPath is written in terms of, defaults to "v1"
@@ -1178,6 +1229,7 @@ pub struct ResourceFieldSelector {
     pub container_name: Option<String>,
 
     /// Required: resource to select
+    #[serde(default)]
     pub resource: String,
 
     /// Specifies the output format of the exposed resources, defaults to "1"
@@ -1226,10 +1278,11 @@ pub struct PodIP {
 #[serde(rename_all = "camelCase")]
 pub struct PodCondition {
     /// Type of pod condition (e.g. Ready, ContainersReady, Initialized, PodScheduled)
-    #[serde(rename = "type")]
+    #[serde(rename = "type", default)]
     pub condition_type: String,
 
     /// Status of the condition (True, False, or Unknown)
+    #[serde(default)]
     pub status: String,
 
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1325,8 +1378,11 @@ pub struct PodStatus {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ContainerStatus {
+    #[serde(default)]
     pub name: String,
+    #[serde(default)]
     pub ready: bool,
+    #[serde(default)]
     pub restart_count: u32,
 
     #[serde(
@@ -1390,6 +1446,7 @@ pub struct ContainerStatus {
 #[serde(rename_all = "camelCase")]
 pub struct ResourceStatus {
     /// Name of the resource (e.g., "cpu", "memory", or extended resource)
+    #[serde(default)]
     pub name: String,
 
     /// List of individual resources tracked for this allocation
@@ -1402,7 +1459,7 @@ pub struct ResourceStatus {
 #[serde(rename_all = "camelCase")]
 pub struct ResourceHealth {
     /// Unique identifier of the resource (e.g., device ID)
-    #[serde(rename = "resourceID")]
+    #[serde(rename = "resourceID", default)]
     pub resource_id: String,
 
     /// Health status of the resource (Healthy, Unhealthy, Unknown)
@@ -1427,6 +1484,7 @@ pub enum ContainerState {
         started_at: Option<chrono::DateTime<chrono::Utc>>,
     },
     Terminated {
+        #[serde(default)]
         exit_code: i32,
         signal: Option<i32>,
         reason: Option<String>,
@@ -1445,6 +1503,7 @@ pub enum ContainerState {
             deserialize_with = "crate::time::k8s_time::deserialize"
         )]
         finished_at: Option<chrono::DateTime<chrono::Utc>>,
+        #[serde(alias = "containerID")]
         container_id: Option<String>,
     },
 }
@@ -1505,9 +1564,11 @@ pub struct NodeSelectorTerm {
 #[serde(rename_all = "camelCase")]
 pub struct NodeSelectorRequirement {
     /// The label key
+    #[serde(default)]
     pub key: String,
 
     /// Operator: In, NotIn, Exists, DoesNotExist, Gt, Lt
+    #[serde(default)]
     pub operator: String,
 
     /// An array of string values
@@ -1557,6 +1618,7 @@ pub struct PodAntiAffinity {
 #[serde(rename_all = "camelCase")]
 pub struct PodAffinityTerm {
     /// A label selector over a set of resources
+    #[serde(default)]
     pub label_selector: crate::types::LabelSelector,
 
     /// Namespaces specifies which namespaces the labelSelector applies to
@@ -1564,6 +1626,7 @@ pub struct PodAffinityTerm {
     pub namespaces: Option<Vec<String>>,
 
     /// Topology key for pod placement
+    #[serde(default)]
     pub topology_key: String,
 }
 
@@ -1716,7 +1779,9 @@ pub struct HTTPGetAction {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HTTPHeader {
+    #[serde(default)]
     pub name: String,
+    #[serde(default)]
     pub value: String,
 }
 
@@ -1763,7 +1828,9 @@ pub struct LinuxContainerUser {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct VolumeMountStatus {
+    #[serde(default)]
     pub name: String,
+    #[serde(default)]
     pub mount_path: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub read_only: Option<bool>,
@@ -1775,6 +1842,7 @@ pub struct VolumeMountStatus {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct PodResourceClaimStatus {
+    #[serde(default)]
     pub name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub resource_claim_name: Option<String>,
