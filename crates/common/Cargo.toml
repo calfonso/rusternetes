@@ -48,6 +48,10 @@ jaeger = ["opentelemetry", "opentelemetry_sdk", "opentelemetry-jaeger", "tracing
 otlp = ["opentelemetry", "opentelemetry_sdk", "opentelemetry-otlp", "tracing-opentelemetry"]
 tracing-full = ["opentelemetry", "opentelemetry_sdk", "opentelemetry-stdout", "tracing-opentelemetry"]
 
+[build-dependencies]
+semver = "1"
+toml = "0.9"
+
 [dev-dependencies]
 tempfile = "3.27.0"
 proptest = "1"

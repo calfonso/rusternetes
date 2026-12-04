@@ -4,6 +4,7 @@ use axum::{
     response::{IntoResponse, Response},
     Json,
 };
+use rusternetes_common::kubernetes_version;
 use serde::{Deserialize, Serialize};
 
 /// Version information
@@ -1712,9 +1713,9 @@ pub async fn get_api_group(
 /// Returns the version information for the server
 pub async fn get_version() -> (StatusCode, Json<VersionInfo>) {
     let version_info = VersionInfo {
-        major: "1".to_string(),
-        minor: "37".to_string(),
-        git_version: "v1.37.2".to_string(),
+        major: kubernetes_version::MAJOR.to_string(),
+        minor: kubernetes_version::MINOR.to_string(),
+        git_version: kubernetes_version::GIT_VERSION.to_string(),
         git_commit: "rusternetes-v0.1.0".to_string(),
         git_tree_state: "clean".to_string(),
         build_date: "2026-03-10T00:00:00Z".to_string(),

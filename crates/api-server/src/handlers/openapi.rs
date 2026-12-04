@@ -1,6 +1,7 @@
 /// OpenAPI specification handler
 use crate::openapi::generate_openapi_spec;
 use crate::state::ApiServerState;
+use rusternetes_common::kubernetes_version;
 use tracing::info;
 
 use crate::gnostic;
@@ -557,7 +558,7 @@ pub fn build_swagger_spec_for_crds(crds: &[serde_json::Value]) -> serde_json::Va
         "swagger": "2.0",
         "info": {
             "title": "Rusternetes Kubernetes API",
-            "version": "v1.37.2"
+            "version": kubernetes_version::GIT_VERSION
         },
         "paths": paths,
         "definitions": definitions
@@ -1100,7 +1101,7 @@ mod tests {
             "swagger": "2.0",
             "info": {
                 "title": "Rusternetes Kubernetes API",
-                "version": "v1.37.2"
+                "version": kubernetes_version::GIT_VERSION
             },
             "paths": {},
             "definitions": {}
