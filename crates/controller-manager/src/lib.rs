@@ -24,6 +24,7 @@ use std::sync::Arc;
 use tracing::{error, info};
 
 /// Configuration for the controller-manager component.
+#[derive(Clone)]
 pub struct ControllerManagerConfig {
     pub sync_interval: u64,
     pub admission_plugins: rusternetes_common::admission::PodAdmissionPlugins<StorageBackend>,

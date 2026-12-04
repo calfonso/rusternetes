@@ -325,6 +325,26 @@ impl<S: Storage + 'static> PVBinderController<S> {
                 continue;
             }
 
+            // Dynamically provisioned volumes are created for a particular claim.
+            if let Some(labels) = pv.metadata.labels.as_ref().filter(|labels| {
+                labels.contains_key("pvc-name")
+                    && labels.contains_key("pvc-namespace")
+                    && pv
+                        .metadata
+                        .annotations
+                        .as_ref()
+                        .is_some_and(|a| a.contains_key("pv.kubernetes.io/provisioned-by"))
+            }) {
+                if labels.get("pvc-name").map(String::as_str) != Some(pvc_name)
+                    || labels.get("pvc-namespace").map(String::as_str) != Some(namespace)
+                    || labels
+                        .get("pvc-uid")
+                        .is_some_and(|uid| uid != &pvc.metadata.uid)
+                {
+                    continue;
+                }
+            }
+
             // Check if PV matches PVC requirements
             let matches = self.pv_matches_pvc(&pv.spec, pvc_spec);
             debug!(
@@ -491,12 +511,10 @@ impl<S: Storage + 'static> PVBinderController<S> {
         pvc_spec: &rusternetes_common::resources::PersistentVolumeClaimSpec,
     ) -> bool {
         // Check storage class match
-        if let (Some(pv_class), Some(pvc_class)) =
-            (&pv_spec.storage_class_name, &pvc_spec.storage_class_name)
+        if pv_spec.storage_class_name.as_deref().unwrap_or("")
+            != pvc_spec.storage_class_name.as_deref().unwrap_or("")
         {
-            if pv_class != pvc_class {
-                return false;
-            }
+            return false;
         }
 
         // Check capacity
@@ -786,5 +804,75 @@ mod tests {
         assert!(!controller.storage_sufficient("5Gi", "10Gi"));
         assert!(controller.storage_sufficient("100Mi", "50Mi"));
         assert!(!controller.storage_sufficient("50Mi", "100Mi"));
+    }
+
+    #[tokio::test]
+    async fn dynamically_provisioned_volume_does_not_bind_another_claim() {
+        let storage = Arc::new(MemoryStorage::new());
+        let controller = PVBinderController::new(storage.clone());
+        let pv: PersistentVolume = serde_json::from_value(serde_json::json!({
+            "apiVersion": "v1",
+            "kind": "PersistentVolume",
+            "metadata": {
+                "name": "pvc-demo-one",
+                "annotations": {"pv.kubernetes.io/provisioned-by": "demo.example.io"},
+                "labels": {"provisioner": "demo.example.io", "pvc-namespace": "demo", "pvc-name": "one"}
+            },
+            "spec": {
+                "capacity": {"storage": "1Gi"},
+                "accessModes": ["ReadWriteOnce"],
+                "storageClassName": "demo-local",
+                "hostPath": {"path": "/var/lib/rusternetes/volumes/pvc-demo-one"}
+            }
+        }))
+        .unwrap();
+        let mut wrong_claim: PersistentVolumeClaim = serde_json::from_value(serde_json::json!({
+            "apiVersion": "v1",
+            "kind": "PersistentVolumeClaim",
+            "metadata": {"name": "two", "namespace": "demo"},
+            "spec": {
+                "accessModes": ["ReadWriteOnce"],
+                "resources": {"requests": {"storage": "1Gi"}},
+                "storageClassName": "demo-local"
+            }
+        }))
+        .unwrap();
+        storage
+            .create("/registry/persistentvolumes/pvc-demo-one", &pv)
+            .await
+            .unwrap();
+        storage
+            .create("/registry/persistentvolumeclaims/demo/two", &wrong_claim)
+            .await
+            .unwrap();
+
+        controller.bind_pvc(&mut wrong_claim).await.unwrap();
+
+        assert!(wrong_claim.spec.volume_name.is_none());
+
+        let mut external_pv = pv;
+        external_pv.metadata.name = "external".to_string();
+        external_pv.metadata.labels = Some(std::collections::HashMap::from([(
+            "app".to_string(),
+            "external".to_string(),
+        )]));
+        external_pv.spec.storage_class_name = None;
+        storage
+            .create("/registry/persistentvolumes/external", &external_pv)
+            .await
+            .unwrap();
+
+        controller.bind_pvc(&mut wrong_claim).await.unwrap();
+
+        assert!(wrong_claim.spec.volume_name.is_none());
+
+        external_pv.spec.storage_class_name = Some("demo-local".to_string());
+        storage
+            .update("/registry/persistentvolumes/external", &external_pv)
+            .await
+            .unwrap();
+        controller.bind_pvc(&mut wrong_claim).await.unwrap();
+
+        assert_eq!(wrong_claim.spec.volume_name.as_deref(), Some("external"));
     }
 }

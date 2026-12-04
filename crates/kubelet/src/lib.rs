@@ -18,6 +18,7 @@ use std::sync::Arc;
 use tracing::info;
 
 /// Configuration for the kubelet component.
+#[derive(Clone)]
 pub struct KubeletConfig {
     pub runtime: backend::RuntimeOptions,
     pub node_name: String,
