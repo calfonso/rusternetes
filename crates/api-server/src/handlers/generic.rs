@@ -549,6 +549,18 @@ pub async fn resolve_aggregator_target_with_storage<S: Storage + Send + Sync>(
 /// Hop-by-hop headers and the inbound `Authorization` are intentionally
 /// dropped — the backend trusts the X-Remote-* identity, signed via mTLS, not
 /// the original client's bearer token. This matches kube-aggregator behaviour.
+fn escape_extra_key(key: &str) -> String {
+    let mut out = String::with_capacity(key.len());
+    for &b in key.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{:02x}", b));
+        }
+    }
+    out
+}
+
 pub fn build_proxy_headers(
     auth_ctx: &AuthContext,
     request_headers: &HeaderMap,
@@ -562,7 +574,7 @@ pub fn build_proxy_headers(
     let mut extras: Vec<(&String, &Vec<String>)> = auth_ctx.user.extra.iter().collect();
     extras.sort_by(|a, b| a.0.cmp(b.0));
     for (k, vs) in extras {
-        let header_name = format!("X-Remote-Extra-{}", k);
+        let header_name = format!("X-Remote-Extra-{}", escape_extra_key(k));
         for v in vs {
             out.push((header_name.clone(), v.clone()));
         }
