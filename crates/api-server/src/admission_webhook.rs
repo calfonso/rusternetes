@@ -223,55 +223,61 @@ impl AdmissionWebhookClient {
             rusternetes_common::Error::Network(format!("Failed to create HTTP client: {}", e))
         })?;
 
-        let response = client.post(url).json(review).send().await.map_err(|e| {
-            // Build full error cause chain for diagnostics
-            let mut causes = Vec::new();
-            let mut source: Option<&dyn StdError> = StdError::source(&e);
-            while let Some(cause) = source {
-                causes.push(format!("{}", cause));
-                source = cause.source();
-            }
-            let detail = if e.is_connect() {
-                "connection refused/failed"
-            } else if e.is_timeout() {
-                "timeout"
-            } else if e.is_request() {
-                "request error"
-            } else {
-                "unknown"
-            };
-            let cause_chain = if causes.is_empty() {
-                String::new()
-            } else {
-                format!(" causes=[{}]", causes.join(" -> "))
-            };
-            error!(
-                "Webhook call to {} failed: {} ({}){}",
-                url, e, detail, cause_chain
-            );
-            // Include cause chain so errors like "deadline has elapsed" are visible to clients.
-            // K8s Go context timeout produces "context deadline exceeded" — tests check for
-            // the word "deadline". Reqwest produces "operation timed out" for timeouts and
-            // "deadline has elapsed" for connect timeouts. Normalize to include "deadline".
-            let cause_str = causes.join(": ");
-            let normalized_causes = if e.is_timeout() || cause_str.contains("timed out") {
-                if cause_str.contains("deadline") {
-                    cause_str
-                } else {
-                    format!("{}: context deadline exceeded", cause_str)
+        let response = client
+            .post(url)
+            .header(reqwest::header::ACCEPT, "application/json")
+            .json(review)
+            .send()
+            .await
+            .map_err(|e| {
+                // Build full error cause chain for diagnostics
+                let mut causes = Vec::new();
+                let mut source: Option<&dyn StdError> = StdError::source(&e);
+                while let Some(cause) = source {
+                    causes.push(format!("{}", cause));
+                    source = cause.source();
                 }
-            } else {
-                cause_str
-            };
-            let full_error = if causes.is_empty() && !e.is_timeout() {
-                format!("failed to call webhook: {}", e)
-            } else if causes.is_empty() {
-                format!("failed to call webhook: {}: context deadline exceeded", e)
-            } else {
-                format!("failed to call webhook: {} ({})", e, normalized_causes)
-            };
-            rusternetes_common::Error::Internal(full_error)
-        })?;
+                let detail = if e.is_connect() {
+                    "connection refused/failed"
+                } else if e.is_timeout() {
+                    "timeout"
+                } else if e.is_request() {
+                    "request error"
+                } else {
+                    "unknown"
+                };
+                let cause_chain = if causes.is_empty() {
+                    String::new()
+                } else {
+                    format!(" causes=[{}]", causes.join(" -> "))
+                };
+                error!(
+                    "Webhook call to {} failed: {} ({}){}",
+                    url, e, detail, cause_chain
+                );
+                // Include cause chain so errors like "deadline has elapsed" are visible to clients.
+                // K8s Go context timeout produces "context deadline exceeded" — tests check for
+                // the word "deadline". Reqwest produces "operation timed out" for timeouts and
+                // "deadline has elapsed" for connect timeouts. Normalize to include "deadline".
+                let cause_str = causes.join(": ");
+                let normalized_causes = if e.is_timeout() || cause_str.contains("timed out") {
+                    if cause_str.contains("deadline") {
+                        cause_str
+                    } else {
+                        format!("{}: context deadline exceeded", cause_str)
+                    }
+                } else {
+                    cause_str
+                };
+                let full_error = if causes.is_empty() && !e.is_timeout() {
+                    format!("failed to call webhook: {}", e)
+                } else if causes.is_empty() {
+                    format!("failed to call webhook: {}: context deadline exceeded", e)
+                } else {
+                    format!("failed to call webhook: {} ({})", e, normalized_causes)
+                };
+                rusternetes_common::Error::Internal(full_error)
+            })?;
 
         if !response.status().is_success() {
             return Err(rusternetes_common::Error::Network(format!(
@@ -383,7 +389,7 @@ impl AdmissionWebhookClient {
     /// Resolve a K8s service URL to an endpoint IP.
     /// The API server can't resolve .svc DNS names — look up the service's
     /// endpoint IPs from storage instead.
-    async fn resolve_service_url<S2: Storage>(url: &str, storage: &Arc<S2>) -> String {
+    pub(crate) async fn resolve_service_url<S2: Storage>(url: &str, storage: &Arc<S2>) -> String {
         // Parse service name and namespace from URL like https://name.ns.svc:port/path
         let url_without_scheme = url
             .strip_prefix("https://")

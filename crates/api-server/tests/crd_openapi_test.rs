@@ -180,9 +180,7 @@ async fn noxu_is_discoverable_and_published_immediately_after_strict_create() {
     }
 
     let resources = format!("{gv}/noxus");
-    // A nonzero revision subscribes to MemoryStorage directly. MemoryStorage
-    // doesn't replay history, so create the resource after opening the watch.
-    let watch_uri = format!("{resources}?watch=true&resourceVersion=2&timeoutSeconds=2");
+    let watch_uri = format!("{resources}?watch=true&timeoutSeconds=2");
     let request = Request::get(watch_uri).body(Body::empty()).unwrap();
     let response = app.clone().oneshot(request).await.unwrap();
     assert_eq!(response.status(), StatusCode::OK);
@@ -292,6 +290,34 @@ async fn crontab_served_versions_disappear_from_openapi_after_update() {
         .unwrap()
         .iter()
         .any(|r| r["name"] == "crontabs/scale"));
+
+    let resources = "/apis/stable.example.com/v1/namespaces/default/crontabs";
+    let (status, created) = send(
+        &app,
+        "POST",
+        resources,
+        json!({
+            "apiVersion": "stable.example.com/v1",
+            "kind": "CronTab",
+            "metadata": {"name": "demo"},
+            "spec": {"replicas": 3}
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+
+    let scale_path = format!("{resources}/demo/scale");
+    let (status, mut scale) = send(&app, "GET", &scale_path, Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{scale}");
+    assert_eq!(scale["spec"]["replicas"], 3);
+
+    scale["spec"]["replicas"] = json!(5);
+    let (status, updated) = send(&app, "PUT", &scale_path, scale).await;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+    assert_eq!(updated["spec"]["replicas"], 5);
+
+    let (_, resource) = send(&app, "GET", &format!("{resources}/demo"), Value::Null).await;
+    assert_eq!(resource["spec"], json!({"replicas": 5}));
 
     let old_definition = "com.example.stable.v1beta1.CronTab";
     let (_, v2) = send(&app, "GET", "/openapi/v2", Value::Null).await;
