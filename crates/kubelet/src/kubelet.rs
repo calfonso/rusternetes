@@ -596,8 +596,8 @@ impl Kubelet {
                     .cri_identity()
                     .unwrap_or("containerd://1.7.0")
                     .to_string(),
-                kubelet_version: "v1.35.0-rusternetes".to_string(),
-                kube_proxy_version: "v1.35.0-rusternetes".to_string(),
+                kubelet_version: "v1.37.2-rusternetes".to_string(),
+                kube_proxy_version: "v1.37.2-rusternetes".to_string(),
                 operating_system: "linux".to_string(),
                 architecture: "amd64".to_string(),
                 swap: None,
@@ -614,6 +614,7 @@ impl Kubelet {
             }),
             config: None,
             features: None,
+            declared_features: Some(Self::declared_features()),
             runtime_handlers: None,
         });
 
@@ -810,8 +811,8 @@ impl Kubelet {
                     .lock()
                     .unwrap()
                     .update_node_conditions(node, &active_signals)?;
-                self.fill_node_status_defaults(node);
-                Ok(needs_write)
+                let features_changed = self.fill_node_status_defaults(node);
+                Ok(needs_write || features_changed)
             })
             .await?;
 
@@ -819,7 +820,14 @@ impl Kubelet {
             .await
     }
 
-    fn fill_node_status_defaults(&self, node: &mut Node) {
+    fn declared_features() -> Vec<String> {
+        // Advertise only features implemented by this kubelet.
+        let mut features = vec!["PodReadyToStartContainersCondition".to_owned()];
+        features.sort_unstable();
+        features
+    }
+
+    fn fill_node_status_defaults(&self, node: &mut Node) -> bool {
         // Ensure default node labels are always set (K8s kubelet updateDefaultLabels)
         let labels = node.metadata.labels.get_or_insert_with(HashMap::new);
         labels
@@ -838,8 +846,14 @@ impl Kubelet {
             .entry("beta.kubernetes.io/arch".to_string())
             .or_insert_with(|| "amd64".to_string());
 
+        let mut features_changed = false;
+
         // Ensure capacity, allocatable, and nodeInfo are always set
         if let Some(ref mut status) = node.status {
+            let features = Some(Self::declared_features());
+            features_changed = status.declared_features != features;
+            status.declared_features = features;
+
             if status.capacity.as_ref().is_none_or(|c| c.is_empty()) {
                 status.capacity = Some(HashMap::from([
                     ("cpu".to_string(), "4".to_string()),
@@ -869,8 +883,8 @@ impl Kubelet {
                     kernel_version: "6.1.0-rusternetes".to_string(),
                     os_image: "Rusternetes OS".to_string(),
                     container_runtime_version: "containerd://1.7.0".to_string(),
-                    kubelet_version: "v1.35.0-rusternetes".to_string(),
-                    kube_proxy_version: "v1.35.0-rusternetes".to_string(),
+                    kubelet_version: "v1.37.2-rusternetes".to_string(),
+                    kube_proxy_version: "v1.37.2-rusternetes".to_string(),
                     operating_system: "linux".to_string(),
                     architecture: "amd64".to_string(),
                     swap: None,
@@ -900,6 +914,8 @@ impl Kubelet {
                 }
             }
         }
+
+        features_changed
     }
 
     async fn after_node_status_update(
@@ -5823,6 +5839,10 @@ mod tests {
         assert_eq!(taints.len(), 1);
         assert_eq!(taints[0].key, "maintenance");
         let status = node.status.unwrap();
+        assert_eq!(
+            serde_json::to_value(&status).unwrap()["declaredFeatures"],
+            serde_json::json!(["PodReadyToStartContainersCondition"])
+        );
         let conditions = status.conditions.unwrap();
         let ready = conditions
             .iter()

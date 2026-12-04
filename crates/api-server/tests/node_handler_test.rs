@@ -69,6 +69,7 @@ fn create_test_node(name: &str) -> Node {
             daemon_endpoints: None,
             config: None,
             features: None,
+            declared_features: None,
             runtime_handlers: None,
         }),
     }

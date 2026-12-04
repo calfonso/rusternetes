@@ -2,7 +2,7 @@
 
 **A ground-up reimplementation of Kubernetes in Rust.** [Documentation Site](https://calfonso.github.io/rusternetes/)
 
-216,000+ lines of Rust across 10 crates. 31 controllers. 3,100+ tests. Actively conformance-tested against the official Kubernetes e2e test suite — currently passing 94% of conformance tests (415/441) across 160 rounds of testing.
+216,000+ lines of Rust across 10 crates. 31 controllers. 3,100+ tests. Conformance-tested against the official Kubernetes v1.37.2 e2e test suite — passing **100.0% of `[Conformance]` specs (462/462, 0 failed, 0 skipped)**.
 
 This isn't a wrapper around the Go codebase or a partial mock. Every component — API server, scheduler, controller manager, kubelet, kube-proxy — is written from scratch in Rust, implementing the actual Kubernetes API surface, wire format, and behavioral semantics.
 
@@ -274,17 +274,17 @@ See [Storage Backends](docs/storage/STORAGE_BACKENDS.md) for full details on dep
 
 ## Conformance
 
-Rusternetes is actively tested against the official Kubernetes v1.35 conformance test suite using [Sonobuoy](https://sonobuoy.io/).
+Rusternetes passes **462 / 462 (100.0%)** official Kubernetes **v1.37.2** `[Conformance]` specs (`0` failed, `0` pending) using CNCF **Hydrophone v0.8.0** (`sigs.k8s.io/hydrophone`) and the unmodified `registry.k8s.io/conformance:v1.37.2` image (`1h 38m 24s` single-pass `-p 1` producing official `e2e.log` + `junit_01.xml`; `39m 06s` in 4-worker parallel + serial mode on a 2-node CRI-O + etcd cluster with mTLS worker CRI, native Protobuf v1.37 wire decoding, and `TokenRequest`-minted ServiceAccount tokens). All 10 SIGs pass at 100%: `sig-api-machinery` (100/100), `sig-apps` (60/60), `sig-architecture` (1/1), `sig-auth` (27/27), `sig-cli` (17/17), `sig-instrumentation` (4/4), `sig-network` (47/47), `sig-node` (104/104), `sig-scheduling` (11/11), and `sig-storage` (91/91).
 
-| Round | Pass | Total | Rate | Notes |
-|-------|------|-------|------|-------|
-| 97 | ~40 | 441 | ~9% | Baseline |
-| 101 | 245 | 441 | 56% | 76 fixes deployed |
-| 141 | 368 | 441 | 83% | Watch + storage fixes |
-| 146 | 379 | 441 | 86% | CRD + scheduler fixes |
-| 155 | 403 | 441 | 91.4% | Previous high score |
-| 159 | 410 | 441 | 93.0% | Previous high score |
-| 160 | 415 | 441 | 94.1% | Latest full run |
+| Stage | Suite | Pass | Total | Rate | Notes |
+|-------|-------|------|-------|------|-------|
+| R97 | v1.35.0 | ~40 | 441 | ~9% | Baseline |
+| R101 | v1.35.0 | 245 | 441 | 56% | 76 fixes deployed |
+| R141 | v1.35.0 | 368 | 441 | 83% | Watch + storage fixes |
+| R160 | v1.35.0 | 415 | 441 | 94.1% | Final v1.35 run |
+| v1.37 R1 | v1.37.2 | 418 | 462 | 90.5% | Initial v1.37.2 target upgrade |
+| v1.37 R2–R3 | v1.37.2 | 458 | 462 | 99.1% | Single-node CRI-O + 1.37 API parity |
+| **v1.37 Hydrophone** | **v1.37.2** | **462** | **462** | **100.0%** | **Official CNCF Hydrophone v0.8.0 (`-p 1`), 2-node CRI-O + etcd, 0 failed** |
 
 ```bash
 # Run conformance tests

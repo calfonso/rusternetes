@@ -76,7 +76,7 @@
 
 - **[Testing Guide](testing/TESTING.md)** — How to run tests
 - **[Test Status](testing/TEST_STATUS.md)** — Test coverage report
-- **[CONFORMANCE.md](CONFORMANCE.md)** — Kubernetes v1.35 conformance tracking (90.2% pass rate)
+- **[CONFORMANCE.md](CONFORMANCE.md)** — Kubernetes v1.37.2 conformance results (100.0% pass rate, 462/462)
 
 ## Contributing
 
