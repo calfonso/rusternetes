@@ -453,6 +453,48 @@ fn set_data_volume_permissions(path: &Path, fs_group: Option<u32>) -> std::io::R
     Ok(())
 }
 
+/// Check whether a projected ServiceAccount token file is missing, invalid, or
+/// within the last 20% of its lifetime (minimum 60s), matching Kubernetes
+/// kubelet `token.Manager.requiresRefresh`.
+fn projected_token_needs_refresh(path: &str, expiration_seconds: i64) -> bool {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return true;
+    };
+    let token = raw.trim();
+    let mut parts = token.split('.');
+    let _header = parts.next();
+    let Some(payload_b64) = parts.next() else {
+        return true;
+    };
+    if parts.next().is_none() {
+        return true;
+    }
+
+    use base64::Engine;
+    let Ok(payload_bytes) = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(payload_b64)
+        .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(payload_b64))
+        .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(payload_b64))
+        .or_else(|_| base64::engine::general_purpose::STANDARD.decode(payload_b64))
+    else {
+        return true;
+    };
+    let Ok(claims) = serde_json::from_slice::<serde_json::Value>(&payload_bytes) else {
+        return true;
+    };
+    let Some(exp) = claims.get("exp").and_then(|v| v.as_i64()) else {
+        return true;
+    };
+    let iat = claims.get("iat").and_then(|v| v.as_i64()).unwrap_or(0);
+    let ttl = if iat > 0 && exp > iat {
+        exp - iat
+    } else {
+        expiration_seconds.max(60)
+    };
+    let refresh_margin = (ttl / 5).max(60);
+    chrono::Utc::now().timestamp() >= exp - refresh_margin
+}
+
 /// Join a list of strings into a shell-safe command string.
 /// Wraps arguments containing spaces or special characters in single quotes.
 fn shell_join(args: &[String]) -> String {
@@ -2981,10 +3023,52 @@ impl ContainerRuntime {
                                     }
                                 }
                             }
-                            // ServiceAccountToken projection resync — preserve the token file
+                            // ServiceAccountToken projection resync — rotate before expiration
                             if let Some(sa_token) = &source.service_account_token {
                                 let file_path = format!("{}/{}", volume_dir, sa_token.path);
-                                expected_files.insert(file_path);
+                                expected_files.insert(file_path.clone());
+                                let expiration_seconds =
+                                    sa_token.expiration_seconds.unwrap_or(3600);
+                                if projected_token_needs_refresh(&file_path, expiration_seconds) {
+                                    let sa_name = pod
+                                        .spec
+                                        .as_ref()
+                                        .and_then(|s| s.service_account_name.as_deref())
+                                        .unwrap_or("default");
+                                    let audiences = match &sa_token.audience {
+                                        Some(aud) => vec![aud.clone()],
+                                        None => vec!["rusternetes".to_string()],
+                                    };
+                                    match self
+                                        .mint_service_account_token(
+                                            pod,
+                                            namespace,
+                                            sa_name,
+                                            audiences,
+                                            expiration_seconds,
+                                        )
+                                        .await
+                                    {
+                                        Ok(token) => {
+                                            publish_data_file(
+                                                &file_path,
+                                                &token,
+                                                projected.default_mode.unwrap_or(0o644),
+                                                group,
+                                            )?;
+                                            info!(
+                                                "Refreshed projected service account token for pod {}/{}",
+                                                namespace, pod_name
+                                            );
+                                        }
+                                        Err(error) => {
+                                            warn!(
+                                                %error,
+                                                "Unable to refresh projected service account token for {namespace}/{pod_name}"
+                                            );
+                                        }
+                                    }
+                                }
                             }
                             // DownwardAPI projection resync
                             if let Some(downward_api) = &source.downward_api {
