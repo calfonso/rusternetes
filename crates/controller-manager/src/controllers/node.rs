@@ -265,11 +265,7 @@ impl<S: Storage + 'static> NodeController<S> {
         // Node condition heartbeat is stale — check Lease as fallback.
         // The Lease is updated by a separate kubelet task that doesn't
         // compete with node status updates.
-        if self.is_node_lease_fresh(&node.metadata.name) {
-            return true;
-        }
-
-        false
+        self.is_node_lease_fresh(&node.metadata.name)
     }
 
     /// Async version that checks BOTH node condition AND Lease.

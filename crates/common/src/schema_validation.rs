@@ -638,13 +638,11 @@ impl SchemaValidator {
                     )));
                 }
             }
-            "uuid" => {
-                if value.len() != 36 || value.chars().filter(|c| *c == '-').count() != 4 {
-                    return Err(Error::InvalidResource(format!(
-                        "String at {} must be a valid UUID",
-                        path
-                    )));
-                }
+            "uuid" if value.len() != 36 || value.chars().filter(|c| *c == '-').count() != 4 => {
+                return Err(Error::InvalidResource(format!(
+                    "String at {} must be a valid UUID",
+                    path
+                )));
             }
             _ => {}
         }

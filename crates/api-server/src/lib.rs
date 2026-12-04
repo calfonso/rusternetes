@@ -14,6 +14,7 @@ pub mod openapi;
 pub mod patch;
 pub mod prometheus_client;
 pub mod protobuf;
+mod protobuf_schemas;
 #[allow(dead_code)]
 pub mod response;
 pub mod router;

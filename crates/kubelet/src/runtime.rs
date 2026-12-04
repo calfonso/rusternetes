@@ -4929,7 +4929,8 @@ impl ContainerRuntime {
                 // Validate subPathExpr / subPath BEFORE looking up the volume.
                 // Kubernetes rejects containers whose expanded subpath contains
                 // ".." or is absolute, regardless of whether the volume exists.
-                let expanded_sub_path: Option<String> = if let Some(ref expr) = mount.sub_path_expr
+                let expanded_sub_path: Option<String> = if let Some(expr) =
+                    mount.sub_path_expr.as_deref().filter(|s| !s.is_empty())
                 {
                     debug!(
                         "subPathExpr='{}' for container {} mount {}, env_pairs={:?}",
@@ -4952,31 +4953,27 @@ impl ContainerRuntime {
                                 ));
                         }
                     }
-                } else if let Some(ref sub_path) = mount.sub_path {
-                    if !sub_path.is_empty() {
-                        // Validate plain subPath for path traversal / absolute path
-                        if sub_path.starts_with('/') {
-                            return Err(anyhow::anyhow!(
-                                    "CreateContainerConfigError: subPath must not be an absolute path in container {}",
-                                    container.name
-                                ));
-                        }
-                        if sub_path.contains('`') {
-                            return Err(anyhow::anyhow!(
-                                    "CreateContainerConfigError: subPath must not contain backticks in container {}",
-                                    container.name
-                                ));
-                        }
-                        if sub_path.split('/').any(|c| c == "..") {
-                            return Err(anyhow::anyhow!(
-                                    "CreateContainerConfigError: subPath must not contain '..' in container {}",
-                                    container.name
-                                ));
-                        }
-                        Some(sub_path.clone())
-                    } else {
-                        None
+                } else if let Some(sub_path) = mount.sub_path.as_deref().filter(|s| !s.is_empty()) {
+                    // Validate plain subPath for path traversal / absolute path
+                    if sub_path.starts_with('/') {
+                        return Err(anyhow::anyhow!(
+                                "CreateContainerConfigError: subPath must not be an absolute path in container {}",
+                                container.name
+                            ));
                     }
+                    if sub_path.contains('`') {
+                        return Err(anyhow::anyhow!(
+                                "CreateContainerConfigError: subPath must not contain backticks in container {}",
+                                container.name
+                            ));
+                    }
+                    if sub_path.split('/').any(|c| c == "..") {
+                        return Err(anyhow::anyhow!(
+                                "CreateContainerConfigError: subPath must not contain '..' in container {}",
+                                container.name
+                            ));
+                    }
+                    Some(sub_path.to_string())
                 } else {
                     None
                 };
@@ -13615,6 +13612,69 @@ mod backend_tests {
         assert_eq!(ca_written, expected_ca);
 
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn empty_sub_path_and_sub_path_expr_mount_whole_volume_without_error() {
+        let backend = Arc::new(FakeBackend::new("cri-o://mock"));
+        let (runtime, _volumes) = runtime_with(backend.clone()).await;
+        let pod: rusternetes_common::resources::Pod = serde_json::from_value(serde_json::json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": {
+                "name": "empty-subpath-pod",
+                "namespace": "default",
+                "uid": "empty-subpath-uid"
+            },
+            "spec": {
+                "automountServiceAccountToken": false,
+                "containers": [{
+                    "name": "app",
+                    "image": "example:1",
+                    "volumeMounts": [{
+                        "name": "results",
+                        "mountPath": "/tmp/results",
+                        "subPath": "",
+                        "subPathExpr": ""
+                    }]
+                }],
+                "volumes": [{
+                    "name": "results",
+                    "emptyDir": {}
+                }]
+            }
+        }))
+        .unwrap();
+
+        let paths = runtime.create_pod_volumes(&pod).await.unwrap();
+        runtime
+            .start_container(
+                &pod,
+                &pod.spec.as_ref().unwrap().containers[0],
+                &paths,
+                None,
+                None,
+                Some("10.0.0.2"),
+            )
+            .await
+            .unwrap();
+
+        let state = backend.state.lock().unwrap();
+        let binds = state.containers["empty-subpath-pod_app"]
+            .config
+            .host_config
+            .as_ref()
+            .unwrap()
+            .binds
+            .as_ref()
+            .unwrap();
+        assert!(
+            binds
+                .iter()
+                .any(|b| b.starts_with(&format!("{}:/tmp/results", paths["results"]))),
+            "expected whole volume bind mount without subPath error, got binds: {:?}",
+            binds
+        );
     }
 }
 

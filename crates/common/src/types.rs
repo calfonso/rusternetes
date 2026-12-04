@@ -239,7 +239,9 @@ pub struct LabelSelector {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct LabelSelectorRequirement {
+    #[serde(default)]
     pub key: String,
+    #[serde(default)]
     pub operator: String, // In, NotIn, Exists, DoesNotExist
     #[serde(skip_serializing_if = "Option::is_none")]
     pub values: Option<Vec<String>>,
@@ -358,6 +360,7 @@ pub struct ResourceRequirements {
 #[serde(rename_all = "camelCase")]
 pub struct ResourceClaim {
     /// Name must match the name of one entry in pod.spec.resourceClaims of the Pod
+    #[serde(default)]
     pub name: String,
 
     /// Request is the name chosen for a request in the referenced claim
@@ -370,15 +373,19 @@ pub struct ResourceClaim {
 #[serde(rename_all = "camelCase")]
 pub struct OwnerReference {
     /// API version of the referent
+    #[serde(default)]
     pub api_version: String,
 
     /// Kind of the referent
+    #[serde(default)]
     pub kind: String,
 
     /// Name of the referent
+    #[serde(default)]
     pub name: String,
 
     /// UID of the referent
+    #[serde(default)]
     pub uid: String,
 
     /// If true, AND if the owner has the "foregroundDeletion" finalizer, then
@@ -542,10 +549,11 @@ impl<T> List<T> {
 #[serde(rename_all = "camelCase")]
 pub struct Condition {
     /// Type of condition in CamelCase
-    #[serde(rename = "type")]
+    #[serde(rename = "type", default)]
     pub condition_type: String,
 
     /// Status of the condition: True, False, or Unknown
+    #[serde(default)]
     pub status: String,
 
     /// ObservedGeneration represents the .metadata.generation that the condition was set based upon

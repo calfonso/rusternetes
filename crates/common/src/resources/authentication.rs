@@ -43,6 +43,7 @@ pub struct TokenReviewSpec {
     pub audiences: Option<Vec<String>>,
 
     /// Token is the opaque bearer token.
+    #[serde(default)]
     pub token: String,
 }
 

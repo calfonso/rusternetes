@@ -67,5 +67,6 @@ pub struct ObjectReference {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct LocalObjectReference {
+    #[serde(default)]
     pub name: String,
 }

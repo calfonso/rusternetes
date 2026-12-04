@@ -173,14 +173,11 @@ impl axum::response::IntoResponse for Error {
 /// Extract resource name from error messages and return StatusDetails.
 #[cfg(feature = "axum-support")]
 fn extract_resource_details(msg: &str) -> Option<crate::types::StatusDetails> {
-    let name = if let Some(path) = msg.split(": ").last() {
-        if path.starts_with("/registry/") {
-            path.rsplit('/').next().unwrap_or(path).to_string()
-        } else {
-            path.to_string()
-        }
+    let path = msg.rsplit(": ").next()?;
+    let name = if path.starts_with("/registry/") {
+        path.rsplit('/').next().unwrap_or(path).to_string()
     } else {
-        return None;
+        path.to_string()
     };
 
     if name.is_empty() {

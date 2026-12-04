@@ -14,7 +14,7 @@ use tracing::{info, warn};
 /// Prefers an explicitly configured `--client-ca-file` (failing if it cannot be
 /// read or is empty), then the API server's serving certificate PEM, and
 /// finally well-known default CA paths on disk.
-pub(crate) fn root_ca_pem(
+pub fn root_ca_pem(
     client_ca_file: Option<&str>,
     tls_cert_pem: Option<String>,
 ) -> Result<Option<String>> {

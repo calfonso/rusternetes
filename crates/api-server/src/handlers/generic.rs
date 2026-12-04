@@ -414,6 +414,10 @@ pub struct AggregatorTarget {
 ///
 /// Returns `Ok(None)` when no APIService is registered, `Err(503)` when the
 /// APIService exists but the backing service is unreachable.
+#[allow(
+    clippy::result_large_err,
+    reason = "Return the HTTP error response directly"
+)]
 pub async fn resolve_aggregator_target(
     state: &Arc<ApiServerState>,
     group: &str,
@@ -430,6 +434,10 @@ pub async fn resolve_aggregator_target(
 /// Storage-only flavour of [`resolve_aggregator_target`] — exposed for
 /// integration tests that want to exercise the resolver without spinning up
 /// the whole `ApiServerState`.
+#[allow(
+    clippy::result_large_err,
+    reason = "Return the HTTP error response directly"
+)]
 pub async fn resolve_aggregator_target_with_storage<S: Storage + Send + Sync>(
     storage: &S,
     group: &str,
@@ -777,7 +785,7 @@ pub async fn list_registered_apiservice_groups_with_storage<S: Storage + Send + 
     let mut out = Vec::new();
     for (group, mut versions) in by_group {
         // Highest priority first; ties keep insertion order.
-        versions.sort_by(|a, b| b.1.cmp(&a.1));
+        versions.sort_by_key(|version| std::cmp::Reverse(version.1));
         let versions_arr: Vec<Value> = versions
             .iter()
             .map(|(v, _)| {
