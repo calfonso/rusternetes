@@ -70,10 +70,12 @@ impl ContainerBackend for DockerBackend {
             name: name.to_string(),
             ..Default::default()
         };
-        let created = self
-            .docker
-            .create_container(Some(options), to_bollard_config(config))
-            .await?;
+        let mut config = to_bollard_config(config);
+        config
+            .labels
+            .get_or_insert_with(Default::default)
+            .insert(MANAGED_LABEL.to_string(), "true".to_string());
+        let created = self.docker.create_container(Some(options), config).await?;
         Ok(created.id)
     }
 

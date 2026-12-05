@@ -17,6 +17,8 @@ pub(crate) struct FakeContainer {
     pub created: i64,
     pub exit_code: Option<i64>,
     pub config: ContainerConfig,
+    /// Carries [`MANAGED_LABEL`], as every container the kubelet creates does.
+    pub managed: bool,
 }
 
 #[derive(Default)]
@@ -44,8 +46,18 @@ impl FakeBackend {
         }
     }
 
-    /// Add a container in the given state (`"running"`, `"exited"`, ...).
+    /// Add a kubelet-created container in the given state (`"running"`, `"exited"`, ...).
     pub fn add(&self, name: &str, state: &'static str, created: i64) {
+        self.insert(name, state, created, true);
+    }
+
+    /// Add a container the kubelet did not create (another workload on the
+    /// same Docker daemon).
+    pub fn add_unmanaged(&self, name: &str, state: &'static str, created: i64) {
+        self.insert(name, state, created, false);
+    }
+
+    fn insert(&self, name: &str, state: &'static str, created: i64, managed: bool) {
         let mut st = self.state.lock().unwrap();
         st.next_id += 1;
         let id = format!("id{}", st.next_id);
@@ -57,6 +69,7 @@ impl FakeBackend {
                 created,
                 exit_code: (state == "exited").then_some(0),
                 config: ContainerConfig::default(),
+                managed,
             },
         );
     }
@@ -138,6 +151,7 @@ impl ContainerBackend for FakeBackend {
                 created: chrono::Utc::now().timestamp(),
                 exit_code: None,
                 config,
+                managed: true,
             },
         );
         Ok(id)
@@ -176,10 +190,15 @@ impl ContainerBackend for FakeBackend {
         let st = self.state.lock().unwrap();
         let names = options.filters.get("name");
         let statuses = options.filters.get("status");
+        let managed_only = options
+            .filters
+            .get("label")
+            .is_some_and(|ls| ls.iter().any(|l| l == &format!("{MANAGED_LABEL}=true")));
         Ok(st
             .containers
             .iter()
             .filter(|(_, c)| options.all || c.state == "running")
+            .filter(|(_, c)| !managed_only || c.managed)
             .filter(|(n, _)| names.is_none_or(|ps| ps.iter().any(|p| name_matches(n, p))))
             .filter(|(_, c)| statuses.is_none_or(|ss| ss.iter().any(|s| s == c.state)))
             .map(|(n, c)| ContainerSummary {
