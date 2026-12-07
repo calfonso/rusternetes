@@ -1,6 +1,6 @@
 use crate::backend::{
-    ContainerBackend, ContainerConfig, ContainerStateStatus, CreateExecOptions, HostConfig,
-    ListContainersOptions, LogsOptions, Mount, NetworkSettings, PortBinding,
+    ContainerBackend, ContainerConfig, ContainerStateStatus, ContainerSummary, CreateExecOptions,
+    HostConfig, ListContainersOptions, LogsOptions, Mount, NetworkSettings, PortBinding,
     RemoveContainerOptions, SandboxConfig, SeccompConfig, SelinuxConfig, StartExecResults,
     StatsOptions, StopContainerOptions, UpdateContainerOptions,
 };
@@ -6027,13 +6027,28 @@ impl ContainerRuntime {
 
     /// Stop and force-remove all containers for a pod.
     /// Used for orphaned container cleanup where logs are no longer needed.
+    /// Containers of `pod_name` (`<pod>_<container>`), including stopped ones when
+    /// `all`. The backend `name` filter is a substring match (`db_` also matches
+    /// `mongodb_app`), so results are re-checked for an exact pod prefix.
+    async fn list_pod_containers(
+        &self,
+        pod_name: &str,
+        all: bool,
+    ) -> Result<Vec<ContainerSummary>> {
+        let mut filters = HashMap::new();
+        filters.insert("name".to_string(), vec![format!("{}_", pod_name)]);
+        let mut containers = self
+            .backend
+            .list_containers(ListContainersOptions { all, filters })
+            .await?;
+        containers.retain(|c| c.belongs_to_pod(pod_name));
+        Ok(containers)
+    }
+
     pub async fn stop_and_remove_pod(&self, pod_name: &str) -> Result<()> {
         self.clear_probe_states_for_pod(pod_name);
 
-        let mut filters = HashMap::new();
-        filters.insert("name".to_string(), vec![format!("{}_", pod_name)]);
-        let options = ListContainersOptions { all: true, filters };
-        let containers = self.backend.list_containers(options).await?;
+        let containers = self.list_pod_containers(pod_name, true).await?;
 
         for container in containers {
             if let Some(id) = container.id {
@@ -6066,12 +6081,7 @@ impl ContainerRuntime {
         );
 
         // List all containers with this pod prefix
-        let mut filters = HashMap::new();
-        filters.insert("name".to_string(), vec![format!("{}_", pod_name)]);
-
-        let options = ListContainersOptions { all: true, filters };
-
-        let containers = self.backend.list_containers(options).await?;
+        let containers = self.list_pod_containers(pod_name, true).await?;
 
         // Stop app containers first, then the pause container last.
         // The pause container owns the network namespace — stopping it first
@@ -6259,15 +6269,7 @@ impl ContainerRuntime {
 
     /// Check if a pod's containers are running
     pub async fn is_pod_running(&self, pod_name: &str) -> Result<bool> {
-        let mut filters = HashMap::new();
-        filters.insert("name".to_string(), vec![format!("{}_", pod_name)]);
-
-        let options = ListContainersOptions {
-            all: false, // Only running containers
-            filters,
-        };
-
-        let containers = self.backend.list_containers(options).await?;
+        let containers = self.list_pod_containers(pod_name, false).await?;
         // Check that at least one non-pause container is running.
         // Just the pause container running doesn't count — the app containers may have
         // failed to start (e.g., CreateContainerConfigError from subpath validation).
@@ -6286,15 +6288,7 @@ impl ContainerRuntime {
     /// If app containers exist, all init containers must have completed successfully.
     async fn has_any_app_container(&self, pod: &Pod) -> bool {
         let pod_name = &pod.metadata.name;
-        let mut filters = HashMap::new();
-        filters.insert("name".to_string(), vec![format!("{}_", pod_name)]);
-
-        let options = ListContainersOptions {
-            all: true, // Include exited/created containers
-            filters,
-        };
-
-        let containers = match self.backend.list_containers(options).await {
+        let containers = match self.list_pod_containers(pod_name, true).await {
             Ok(c) => c,
             Err(_) => return false,
         };
@@ -8058,12 +8052,7 @@ impl ContainerRuntime {
         }
 
         // List all containers with this pod prefix
-        let mut filters = HashMap::new();
-        filters.insert("name".to_string(), vec![format!("{}_", pod_name)]);
-
-        let options = ListContainersOptions { all: true, filters };
-
-        let containers = self.backend.list_containers(options).await?;
+        let containers = self.list_pod_containers(pod_name, true).await?;
 
         // First pass: execute preStop hooks on all running containers.
         // We must run ALL preStop hooks before stopping ANY containers, because
@@ -8485,16 +8474,17 @@ impl ContainerRuntime {
         };
 
         let mut containers = self.backend.list_containers(options).await?;
+        // Substring filter: `db_pause` also matches `mongodb_pause`.
+        containers.retain(|c| {
+            c.names
+                .iter()
+                .flatten()
+                .any(|n| n.trim_start_matches('/') == pause_name)
+        });
 
         // If no pause container, try any container matching the pod name
         if containers.is_empty() {
-            let mut filters2 = HashMap::new();
-            filters2.insert("name".to_string(), vec![format!("{}_", pod_name)]);
-            let options2 = ListContainersOptions {
-                all: false,
-                filters: filters2,
-            };
-            containers = self.backend.list_containers(options2).await?;
+            containers = self.list_pod_containers(pod_name, false).await?;
         }
 
         // Get the IP from the pause container (or first matching)
@@ -8850,12 +8840,11 @@ impl ContainerRuntime {
         &self,
         existing_pods: &std::collections::HashSet<String>,
     ) -> Result<usize> {
-        let options = ListContainersOptions {
-            all: true,
-            ..Default::default()
-        };
-
-        let containers = self.backend.list_containers(options).await?;
+        // Never collect containers this kubelet did not create (see MANAGED_LABEL).
+        let containers = self
+            .backend
+            .list_containers(ListContainersOptions::all_managed())
+            .await?;
 
         // Group exited containers by pod name, track which pods have running containers
         let mut exited_by_pod: HashMap<String, Vec<(String, i64)>> = HashMap::new();
@@ -8998,12 +8987,13 @@ impl ContainerRuntime {
     /// Used by orphan cleanup to find and remove stopped containers from
     /// pods that have been deleted from storage.
     pub async fn list_all_pods(&self) -> Result<Vec<String>> {
-        let options = ListContainersOptions {
-            all: true,
-            ..Default::default()
-        };
-
-        let containers = self.backend.list_containers(options).await?;
+        // Only containers this kubelet created: callers remove every pod in the
+        // result that has no Pod object, and a shared Docker daemon also runs
+        // unrelated containers.
+        let containers = self
+            .backend
+            .list_containers(ListContainersOptions::all_managed())
+            .await?;
 
         let mut pod_names = std::collections::HashSet::new();
         for container in containers {
@@ -13348,6 +13338,66 @@ mod backend_tests {
 
         assert_eq!(removed, 3);
         assert_eq!(backend.names(), vec!["kept_app", "kept_newer"]);
+    }
+
+    /// The Docker daemon is shared with other workloads (Compose stacks, buildx
+    /// builders, ...). Container GC and orphan detection must only consider
+    /// containers the kubelet created, whatever their name or state.
+    #[tokio::test]
+    async fn gc_and_orphan_detection_ignore_containers_the_kubelet_did_not_create() {
+        let backend = Arc::new(FakeBackend::new("fake"));
+        backend.add("gone_app", "exited", 1);
+        backend.add_unmanaged("buildx_buildkit_builder0", "running", 1);
+        backend.add_unmanaged("myproject_db_1", "exited", 1);
+        backend.add_unmanaged("grafana", "exited", 1);
+        backend.add_unmanaged("stuck", "created", 1);
+        let (runtime, _v) = runtime_with(backend.clone()).await;
+
+        assert_eq!(runtime.list_all_pods().await.unwrap(), vec!["gone"]);
+
+        let removed = runtime
+            .garbage_collect_containers(&HashSet::new())
+            .await
+            .unwrap();
+
+        assert_eq!(removed, 1);
+        assert_eq!(
+            backend.names(),
+            vec![
+                "buildx_buildkit_builder0",
+                "grafana",
+                "myproject_db_1",
+                "stuck"
+            ]
+        );
+    }
+
+    /// Docker's `name` filter matches substrings: `db_` also matches
+    /// `mongodb_app`. Removing pod `db` must leave pod `mongodb` alone.
+    #[tokio::test]
+    async fn stop_and_remove_pod_only_touches_that_pods_containers() {
+        let backend = Arc::new(FakeBackend::new("fake"));
+        backend.add("db_pause", "running", 1);
+        backend.add("db_app", "running", 1);
+        backend.add("mongodb_pause", "running", 1);
+        backend.add("mongodb_app", "running", 1);
+        let (runtime, _v) = runtime_with(backend.clone()).await;
+
+        runtime.stop_and_remove_pod("db").await.unwrap();
+
+        assert_eq!(backend.names(), vec!["mongodb_app", "mongodb_pause"]);
+    }
+
+    #[tokio::test]
+    async fn is_pod_running_ignores_pods_whose_name_ends_with_it() {
+        let backend = Arc::new(FakeBackend::new("fake"));
+        backend.add("db_pause", "running", 1);
+        backend.add("mongodb_pause", "running", 1);
+        backend.add("mongodb_app", "running", 1);
+        let (runtime, _v) = runtime_with(backend.clone()).await;
+
+        assert!(!runtime.is_pod_running("db").await.unwrap());
+        assert!(runtime.is_pod_running("mongodb").await.unwrap());
     }
 
     #[tokio::test]
