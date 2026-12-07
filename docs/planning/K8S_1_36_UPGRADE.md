@@ -1,5 +1,9 @@
 # Kubernetes 1.36 Conformance Upgrade — Exhaustive Plan
 
+> **Historical — superseded.** This plan targeted the v1.36 upgrade. Rusternetes now
+> targets **Kubernetes v1.37.2** and passes 462/462 (100.0%) official `[Conformance]`
+> specs. See [../CONFORMANCE.md](../CONFORMANCE.md). Kept for historical reference.
+
 ## Context
 
 Kubernetes 1.36 released April 22, 2026. Rūsternetes targets v1.35 at 91.4% (403/441, Round 155). This plan is based on a line-by-line reading of `CHANGELOG/CHANGELOG-1.36.md` (598 lines), systematic analysis of every API type file in `staging/src/k8s.io/api/`, and identification of every conformance test added in 1.36.

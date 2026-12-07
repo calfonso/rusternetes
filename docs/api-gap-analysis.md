@@ -1,5 +1,10 @@
 # Kubernetes 1.35 API Gap Analysis
 
+> **Historical — superseded.** This analysis was performed against the Kubernetes 1.35
+> OpenAPI spec. Rusternetes now targets **Kubernetes v1.37.2** and passes 462/462 (100.0%)
+> official `[Conformance]` specs; the gaps recorded below have since been addressed.
+> See [CONFORMANCE.md](CONFORMANCE.md) for current status. Kept for historical reference.
+
 This document compares rusternetes type definitions against the Kubernetes 1.35 OpenAPI spec
 (`swagger.json`) and identifies missing fields, missing types, and structural deviations.
 

@@ -1,6 +1,6 @@
 # Rūsternetes Documentation
 
-216,000+ lines of Rust. 10 crates. 31 controllers. 3,100+ tests. 90% conformance pass rate. Built-in web console.
+216,000+ lines of Rust. 10 crates. 31 controllers. 3,100+ tests. 100% Kubernetes v1.37.2 conformance (462/462 `[Conformance]` specs). Built-in web console.
 
 ## Start Here
 
