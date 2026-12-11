@@ -1,6 +1,12 @@
 use crate::backend::ContainerBackend;
 use crate::eviction::{get_node_stats, get_pod_stats, EvictionManager, EvictionSignal};
 use crate::runtime::ContainerRuntime;
+
+fn is_retryable_volume_error(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<crate::runtime::UnboundPersistentVolumeClaim>()
+        .is_some()
+}
 use anyhow::Result;
 use rusternetes_common::{
     kubernetes_version::NODE_VERSION,
@@ -79,6 +85,52 @@ pub struct Kubelet {
 /// write it back blindly, and emit a MODIFIED watch event — every cycle.
 pub fn pod_status_equal(a: &Pod, b: &Pod) -> bool {
     serde_json::to_value(&a.status).ok() == serde_json::to_value(&b.status).ok()
+}
+
+/// Node capacity as reported by this host.
+///
+/// The kubelet used to advertise a hardcoded `4` CPU / `8Gi`, so on a larger
+/// machine every pod beyond that budget stayed `Pending` while the host was
+/// mostly idle (and it silently reverted a manually corrected node status on the
+/// next restart). Read the real values, allow an explicit override for hosts
+/// whose cgroup view is narrower than the machine, and only fall back to the old
+/// defaults when nothing can be detected.
+fn detect_node_capacity() -> (String, String) {
+    fn env_or(name: &str, fallback: impl FnOnce() -> String) -> String {
+        std::env::var(name)
+            .ok()
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or_else(fallback)
+    }
+
+    let cpu = env_or("RUSTERNETES_NODE_CPU", || {
+        std::thread::available_parallelism()
+            .map(|value| value.get())
+            .unwrap_or(4)
+            .to_string()
+    });
+
+    let memory = env_or("RUSTERNETES_NODE_MEMORY", || {
+        let total_kib = std::fs::read_to_string("/proc/meminfo")
+            .ok()
+            .and_then(|content| {
+                content.lines().find_map(|line| {
+                    let rest = line.strip_prefix("MemTotal:")?;
+                    let kib = rest.split_whitespace().next()?.parse::<u64>().ok()?;
+                    Some(kib)
+                })
+            })
+            .unwrap_or(0);
+        if total_kib == 0 {
+            "8Gi".to_string()
+        } else {
+            // /proc/meminfo is in KiB; report whole GiB as Kubernetes does.
+            let gib = total_kib / (1024 * 1024);
+            format!("{}Gi", gib.max(1))
+        }
+    });
+
+    (cpu, memory)
 }
 
 fn parse_pod_watch_key(key: &str) -> Option<(&str, &str)> {
@@ -522,10 +574,15 @@ impl Kubelet {
 
         loop {
             full_sync_timer.tick().await;
-            match tokio::time::timeout(Duration::from_secs(5), self.sync_loop()).await {
+            // The node status heartbeat runs in its own task, so a slow full
+            // sync must not be cancelled early. A 5 s cap aborted sync_loop
+            // mid-way on a node with a handful of pods: pods later in the list
+            // were never synced and stayed Pending with no log line, while the
+            // loop "timed out" on every tick.
+            match tokio::time::timeout(Duration::from_secs(120), self.sync_loop()).await {
                 Ok(Ok(())) => {}
                 Ok(Err(e)) => error!("Error in periodic sync: {}", e),
-                Err(_) => warn!("sync_loop timed out after 5s"),
+                Err(_) => warn!("sync_loop timed out after 120s"),
             }
         }
     }
@@ -555,16 +612,17 @@ impl Kubelet {
         });
 
         // Set node status
+        let (capacity_cpu, capacity_memory) = detect_node_capacity();
         node.status = Some(NodeStatus {
             capacity: Some(HashMap::from([
-                ("cpu".to_string(), "4".to_string()),
-                ("memory".to_string(), "8Gi".to_string()),
+                ("cpu".to_string(), capacity_cpu.clone()),
+                ("memory".to_string(), capacity_memory.clone()),
                 ("pods".to_string(), "110".to_string()),
                 ("ephemeral-storage".to_string(), "100Gi".to_string()),
             ])),
             allocatable: Some(HashMap::from([
-                ("cpu".to_string(), "4".to_string()),
-                ("memory".to_string(), "8Gi".to_string()),
+                ("cpu".to_string(), capacity_cpu.clone()),
+                ("memory".to_string(), capacity_memory.clone()),
                 ("pods".to_string(), "110".to_string()),
                 ("ephemeral-storage".to_string(), "100Gi".to_string()),
             ])),
@@ -855,22 +913,22 @@ impl Kubelet {
             features_changed = status.declared_features != features;
             status.declared_features = features;
 
-            if status.capacity.as_ref().is_none_or(|c| c.is_empty()) {
-                status.capacity = Some(HashMap::from([
-                    ("cpu".to_string(), "4".to_string()),
-                    ("memory".to_string(), "8Gi".to_string()),
-                    ("pods".to_string(), "110".to_string()),
-                    ("ephemeral-storage".to_string(), "100Gi".to_string()),
-                ]));
-            }
-            if status.allocatable.as_ref().is_none_or(|a| a.is_empty()) {
-                status.allocatable = Some(HashMap::from([
-                    ("cpu".to_string(), "4".to_string()),
-                    ("memory".to_string(), "8Gi".to_string()),
-                    ("pods".to_string(), "110".to_string()),
-                    ("ephemeral-storage".to_string(), "100Gi".to_string()),
-                ]));
-            }
+            // Always reflect the current host: a node object registered by an
+            // older kubelet kept its 4 CPU / 8Gi forever, and the scheduler then
+            // refused every pod beyond that budget on an idle machine.
+            let (capacity_cpu, capacity_memory) = detect_node_capacity();
+            status.capacity = Some(HashMap::from([
+                ("cpu".to_string(), capacity_cpu.clone()),
+                ("memory".to_string(), capacity_memory.clone()),
+                ("pods".to_string(), "110".to_string()),
+                ("ephemeral-storage".to_string(), "100Gi".to_string()),
+            ]));
+            status.allocatable = Some(HashMap::from([
+                ("cpu".to_string(), capacity_cpu),
+                ("memory".to_string(), capacity_memory),
+                ("pods".to_string(), "110".to_string()),
+                ("ephemeral-storage".to_string(), "100Gi".to_string()),
+            ]));
             // Ensure nodeInfo is populated (may have been lost during updates)
             if status
                 .node_info
@@ -2316,8 +2374,10 @@ impl Kubelet {
                             // The pod worker retries on the next sync cycle.
                             // K8s ref: pkg/kubelet/kubelet.go:2204 — WaitForAttachAndMount
                             //          pkg/kubelet/kubelet_pods.go:2496 — defaultWaitingState
-                            if err_msg.contains("not found in namespace")
-                                && (err_msg.contains("Secret") || err_msg.contains("ConfigMap"))
+                            if is_retryable_volume_error(&e)
+                                || (err_msg.contains("not found in namespace")
+                                    && (err_msg.contains("Secret")
+                                        || err_msg.contains("ConfigMap")))
                             {
                                 warn!(
                                     "Pod {}/{} waiting for volume (will retry): {}",
@@ -2325,6 +2385,7 @@ impl Kubelet {
                                 );
                                 let key = build_key("pods", Some(namespace), pod_name);
                                 if let Ok(mut p) = self.storage.get::<Pod>(&key).await {
+                                    let original = p.clone();
                                     // Set container statuses to Waiting{ContainerCreating}
                                     let container_statuses: Vec<ContainerStatus> = p
                                         .spec
@@ -2362,7 +2423,9 @@ impl Kubelet {
                                         status.container_statuses = Some(container_statuses);
                                         status.conditions = Some(Self::not_ready_pod_conditions());
                                     }
-                                    let _ = self.storage.update(&key, &p).await;
+                                    if !pod_status_equal(&original, &p) {
+                                        let _ = self.storage.update(&key, &p).await;
+                                    }
                                 }
                                 return Ok(());
                             }
@@ -4588,6 +4651,22 @@ mod tests {
         Container, ContainerState, ContainerStatus, Pod, PodStatus,
     };
     use rusternetes_common::types::{ObjectMeta, Phase, TypeMeta};
+
+    #[test]
+    fn unbound_pvc_is_retryable_even_when_wrapped() {
+        let error = anyhow::Error::new(crate::runtime::UnboundPersistentVolumeClaim {
+            namespace: "test".to_string(),
+            name: "data".to_string(),
+        })
+        .context("failed to prepare volumes");
+        assert!(super::is_retryable_volume_error(&error));
+        assert!(!super::is_retryable_volume_error(&anyhow::anyhow!(
+            "PersistentVolumeClaim is not bound to a volume"
+        )));
+        assert!(!super::is_retryable_volume_error(&anyhow::anyhow!(
+            "permission denied"
+        )));
+    }
 
     fn make_container(name: &str) -> Container {
         Container {

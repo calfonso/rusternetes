@@ -306,10 +306,37 @@ impl<S: Storage + 'static> PVBinderController<S> {
             pvc_spec.access_modes
         );
 
-        // Get all available PVs
-        let pvs: Vec<PersistentVolume> = self.storage.list("/registry/persistentvolumes/").await?;
+        // Get all available PVs.
+        //
+        // The dynamic provisioner names a PV after its claim
+        // (`pvc-<namespace>-<claim>`). Binding simply picked the *first* PV whose
+        // class/capacity/access modes matched, so with several identical volumes
+        // a claim could be attached to another workload's volume — silently
+        // mounting the wrong data directory. Prefer the PV that belongs to this
+        // claim and only fall back to any matching volume when none exists.
+        let mut pvs: Vec<PersistentVolume> =
+            self.storage.list("/registry/persistentvolumes/").await?;
+        let expected = format!("pvc-{}-{}", namespace, pvc_name);
+        pvs.sort_by_key(|pv| {
+            if pv.metadata.name == expected || pv.metadata.name.ends_with(pvc_name) {
+                0
+            } else {
+                1
+            }
+        });
 
         debug!("Found {} PVs to check for binding", pvs.len());
+
+        // A PV from the legacy `pvc-<namespace>-<claim>` scheme may only ever
+        // be bound to exactly that claim. Sorting alone was not enough: when a
+        // claim's own PV was missing, it took a freshly provisioned volume of
+        // another workload - mounting someone else's data. Volumes named
+        // `pvc-<uid>` or not following the legacy scheme are left to the
+        // label-based ownership check below.
+        let legacy_prefix = format!("pvc-{namespace}-");
+        pvs.retain(|pv| {
+            pv.metadata.name == expected || !pv.metadata.name.starts_with(&legacy_prefix)
+        });
 
         // Find a matching available PV
         for mut pv in pvs {
