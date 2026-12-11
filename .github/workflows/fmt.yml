@@ -8,31 +8,23 @@ on:
 jobs:
   fmt:
     name: Verify formatting with cargo fmt
-    # Leaseweb runners have no passwordless sudo.
-    runs-on: leaseweb
+    runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Private CARGO_HOME
-        run: bash .github/scripts/private-cargo-home.sh
 
       - name: Clone rhino adjacent to repo
         # `cargo fmt --all` loads workspace metadata, which fails if the
         # optional `rhino` path dep (`../../../rhino` from crates/storage)
         # is missing on disk. The default `sqlite` feature on the
         # rusternetes binary activates it, so rhino has to exist.
-        run: |
-          set -euo pipefail
-          if [ ! -d ../rhino/.git ]; then
-            rm -rf ../rhino
-            git clone --depth 1 https://github.com/calfonso/rhino.git ../rhino
-          fi
+        run: git clone --depth 1 https://github.com/calfonso/rhino.git ../rhino
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt
+        run: |
+          rustup update --no-self-update stable
+          rustup component add --toolchain stable rustfmt
+          rustup default stable
 
       - name: Validate formatting
         # `cargo fmt --all` recurses into path-deps (rhino) too, but the
@@ -41,5 +33,7 @@ jobs:
         # `cargo metadata --no-deps`.
         run: |
           PKGS=$(cargo metadata --no-deps --format-version 1 \
-            | python3 -c 'import json,sys; print(" ".join("-p "+p["name"] for p in json.load(sys.stdin)["packages"]))')
+            | jq -r '.packages[].name' \
+            | sed 's/^/-p /' \
+            | tr '\n' ' ')
           cargo fmt $PKGS -- --check
