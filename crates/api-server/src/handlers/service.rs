@@ -7,7 +7,9 @@ use axum::{
 };
 use rusternetes_common::{
     authz::{Decision, RequestAttributes},
-    resources::{LoadBalancerStatus, Service, ServiceStatus, ServiceType},
+    resources::{
+        IntOrString, LoadBalancerStatus, Service, ServiceSpec, ServiceStatus, ServiceType,
+    },
     List, Result,
 };
 use rusternetes_storage::{build_key, build_prefix, Storage};
@@ -55,6 +57,19 @@ fn apply_session_affinity_defaults(
     }
 }
 
+fn default_service_ports(spec: &mut ServiceSpec) {
+    for port in &mut spec.ports {
+        if matches!(port.target_port, None | Some(IntOrString::Int(0)))
+            || matches!(&port.target_port, Some(IntOrString::String(name)) if name.is_empty())
+        {
+            port.target_port = Some(IntOrString::Int(i32::from(port.port)));
+        }
+        if port.protocol.as_deref().is_none_or(str::is_empty) {
+            port.protocol = Some("TCP".to_string());
+        }
+    }
+}
+
 pub async fn create(
     State(state): State<Arc<ApiServerState>>,
     Extension(auth_ctx): Extension<AuthContext>,
@@ -80,6 +95,7 @@ pub async fn create(
     }
 
     service.metadata.namespace = Some(namespace.clone());
+    ensure_service_name(&mut service.metadata)?;
 
     // Enrich metadata with system fields
     service.metadata.ensure_uid();
@@ -99,18 +115,7 @@ pub async fn create(
 
     apply_session_affinity_defaults(&mut service.spec, false);
 
-    // Default target_port to port value if not set
-    for port in &mut service.spec.ports {
-        if port.target_port.is_none() {
-            port.target_port = Some(rusternetes_common::resources::IntOrString::Int(
-                port.port as i32,
-            ));
-        }
-        // Default protocol to TCP if not set
-        if port.protocol.is_none() {
-            port.protocol = Some("TCP".to_string());
-        }
-    }
+    default_service_ports(&mut service.spec);
 
     // Default internalTrafficPolicy to "Cluster" for ClusterIP/NodePort/LoadBalancer
     // K8s ref: pkg/apis/core/v1/defaults.go:141-146
@@ -357,6 +362,20 @@ pub async fn create(
     Ok((StatusCode::CREATED, Json(created)))
 }
 
+fn ensure_service_name(metadata: &mut rusternetes_common::types::ObjectMeta) -> Result<()> {
+    if metadata.name.is_empty() && metadata.generate_name.is_some() {
+        metadata.ensure_name();
+    }
+
+    if !crate::handlers::pod::valid_dns_label(&metadata.name) {
+        return Err(rusternetes_common::Error::InvalidResource(
+            "metadata.name: must be a DNS-1123 label of at most 63 characters".into(),
+        ));
+    }
+
+    Ok(())
+}
+
 pub async fn get(
     State(state): State<Arc<ApiServerState>>,
     Extension(auth_ctx): Extension<AuthContext>,
@@ -419,6 +438,7 @@ pub async fn update(
     // Clear the affinity config when affinity is set to "None" on update so
     // the stored object matches the K8s API contract.
     apply_session_affinity_defaults(&mut service.spec, true);
+    default_service_ports(&mut service.spec);
 
     // When service type changes to ExternalName, clear ClusterIP and NodePorts
     if matches!(service.spec.service_type, Some(ServiceType::ExternalName)) {
@@ -459,6 +479,11 @@ pub async fn update(
 
     // Get the old service for concurrency control and generation tracking
     let old_service: Service = state.storage.get(&key).await?;
+    service.status = old_service.status.clone();
+    service.metadata.uid = old_service.metadata.uid.clone();
+    service.metadata.deletion_timestamp = old_service.metadata.deletion_timestamp;
+    service.metadata.deletion_grace_period_seconds =
+        old_service.metadata.deletion_grace_period_seconds;
 
     // Check resourceVersion for optimistic concurrency control
     crate::handlers::lifecycle::check_resource_version(
@@ -488,6 +513,7 @@ pub async fn update(
     }
 
     let updated = state.storage.update(&key, &service).await?;
+    remove_finalized_service(&state, &key, &updated).await?;
 
     Ok(Json(updated))
 }
@@ -497,6 +523,7 @@ pub async fn delete_service(
     Extension(auth_ctx): Extension<AuthContext>,
     Path((namespace, name)): Path<(String, String)>,
     Query(params): Query<HashMap<String, String>>,
+    body: axum::body::Bytes,
 ) -> Result<Json<Service>> {
     info!("Deleting service: {}/{}", namespace, name);
 
@@ -520,8 +547,16 @@ pub async fn delete_service(
     let key = build_key("services", Some(&namespace), &name);
     let service = state.storage.get::<Service>(&key).await?;
 
+    let options = crate::router::delete_options(&body)?;
+    crate::router::check_delete_preconditions(&service.metadata, &options)?;
+
     // If dry-run, skip delete operation
-    if is_dry_run {
+    if is_dry_run
+        || options
+            .dry_run
+            .as_ref()
+            .is_some_and(|v| v.iter().any(|s| s == "All"))
+    {
         info!(
             "Dry-run: Service {}/{} validated successfully (not deleted)",
             namespace, name
@@ -550,6 +585,25 @@ pub async fn delete_service(
     }
 }
 
+async fn remove_finalized_service(
+    state: &ApiServerState,
+    key: &str,
+    service: &Service,
+) -> Result<bool> {
+    if service.metadata.deletion_timestamp.is_none() || service.metadata.has_finalizers() {
+        return Ok(false);
+    }
+    match state.storage.delete(key).await {
+        Ok(()) | Err(rusternetes_common::Error::NotFound(_)) => {
+            if let Some(ip) = service.spec.cluster_ip.as_deref() {
+                state.ip_allocator.release(ip);
+            }
+        }
+        Err(e) => return Err(e),
+    }
+    Ok(true)
+}
+
 pub async fn list(
     State(state): State<Arc<ApiServerState>>,
     Extension(auth_ctx): Extension<AuthContext>,
@@ -557,8 +611,26 @@ pub async fn list(
     headers: HeaderMap,
     Query(params): Query<WatchParams>,
 ) -> Result<Response> {
-    // Check if this is a watch request
-    if params.watch.unwrap_or(false) {
+    let watch = params.watch.unwrap_or(false);
+    let attrs = RequestAttributes::new(
+        auth_ctx.user.clone(),
+        if watch { "watch" } else { "list" },
+        "services",
+    )
+    .with_namespace(&namespace)
+    .with_api_group("");
+    if let Decision::Deny(reason) = state.authorizer.authorize(&attrs).await? {
+        return Err(rusternetes_common::Error::Forbidden(reason));
+    }
+    if let Some(response) = state
+        .watch_cache
+        .retry_after_for_future_revision(params.resource_version.as_deref())
+        .await?
+    {
+        return Ok(response);
+    }
+
+    if watch {
         info!("Watch request for services in namespace: {}", namespace);
         return crate::handlers::watch::watch_services(
             State(state),
@@ -571,18 +643,9 @@ pub async fn list(
 
     debug!("Listing services in namespace: {}", namespace);
 
-    // Check authorization
-    let attrs = RequestAttributes::new(auth_ctx.user, "list", "services")
-        .with_namespace(&namespace)
-        .with_api_group("");
-
-    match state.authorizer.authorize(&attrs).await? {
-        Decision::Allow => {}
-        Decision::Deny(reason) => {
-            return Err(rusternetes_common::Error::Forbidden(reason));
-        }
-    }
-
+    // Capture the resume point before listing so an intervening write
+    // cannot be missed by the follow-up watch.
+    let resource_version = state.storage.current_revision().await?.to_string();
     let prefix = build_prefix("services", Some(&namespace));
     let mut services = state.storage.list::<Service>(&prefix).await?;
 
@@ -596,11 +659,6 @@ pub async fn list(
     }
     crate::handlers::filtering::apply_selectors(&mut services, &params_map)?;
 
-    let resource_version = match state.storage.current_revision().await {
-        Ok(rev) => rev.to_string(),
-        Err(_) => "1".to_string(),
-    };
-
     // Check if table format is requested
     let accept = headers.get("accept").and_then(|v| v.to_str().ok());
     if crate::handlers::table::wants_table(accept) {
@@ -613,7 +671,7 @@ pub async fn list(
     }
 
     // Wrap in proper List object
-    let list = List::new("ServiceList", "v1", services);
+    let list = List::new("ServiceList", "v1", services).with_resource_version(resource_version);
     Ok(Json(list).into_response())
 }
 
@@ -627,8 +685,25 @@ pub async fn list_all_services(
     // Debug log the params
     info!("list_all_services called with watch={:?}", params.watch);
 
-    // Check if this is a watch request
-    if params.watch.unwrap_or(false) {
+    let watch = params.watch.unwrap_or(false);
+    let attrs = RequestAttributes::new(
+        auth_ctx.user.clone(),
+        if watch { "watch" } else { "list" },
+        "services",
+    )
+    .with_api_group("");
+    if let Decision::Deny(reason) = state.authorizer.authorize(&attrs).await? {
+        return Err(rusternetes_common::Error::Forbidden(reason));
+    }
+    if let Some(response) = state
+        .watch_cache
+        .retry_after_for_future_revision(params.resource_version.as_deref())
+        .await?
+    {
+        return Ok(response);
+    }
+
+    if watch {
         info!("Watch request for all services");
         return crate::handlers::watch::watch_cluster_scoped::<Service>(
             state, auth_ctx, "services", "", params,
@@ -638,16 +713,7 @@ pub async fn list_all_services(
 
     debug!("Listing all services");
 
-    // Check authorization (cluster-wide list)
-    let attrs = RequestAttributes::new(auth_ctx.user, "list", "services").with_api_group("");
-
-    match state.authorizer.authorize(&attrs).await? {
-        Decision::Allow => {}
-        Decision::Deny(reason) => {
-            return Err(rusternetes_common::Error::Forbidden(reason));
-        }
-    }
-
+    let resource_version = state.storage.current_revision().await?.to_string();
     let prefix = build_prefix("services", None);
     let mut services = state.storage.list::<Service>(&prefix).await?;
 
@@ -661,11 +727,6 @@ pub async fn list_all_services(
     }
     crate::handlers::filtering::apply_selectors(&mut services, &params_map)?;
 
-    let resource_version = match state.storage.current_revision().await {
-        Ok(rev) => rev.to_string(),
-        Err(_) => "1".to_string(),
-    };
-
     // Check if table format is requested
     let accept = headers.get("accept").and_then(|v| v.to_str().ok());
     if crate::handlers::table::wants_table(accept) {
@@ -677,7 +738,7 @@ pub async fn list_all_services(
         return Ok(Json(table).into_response());
     }
 
-    let list = List::new("ServiceList", "v1", services);
+    let list = List::new("ServiceList", "v1", services).with_resource_version(resource_version);
     Ok(Json(list).into_response())
 }
 
@@ -692,6 +753,7 @@ pub async fn patch(
     body: axum::body::Bytes,
 ) -> rusternetes_common::Result<Json<Service>> {
     let (namespace, name) = path.0.clone();
+    let is_dry_run = crate::handlers::dryrun::is_dry_run(&query.0);
     let result = crate::handlers::generic_patch::patch_namespaced_resource::<Service>(
         state.clone(),
         auth_ctx,
@@ -707,6 +769,9 @@ pub async fn patch(
     // Post-patch: handle service type transitions
     let mut service = result.0;
     let key = rusternetes_storage::build_key("services", Some(&namespace), &name);
+    if is_dry_run || remove_finalized_service(&state, &key, &service).await? {
+        return Ok(Json(service));
+    }
     let mut needs_update = false;
 
     if matches!(service.spec.service_type, Some(ServiceType::ExternalName)) {
@@ -819,6 +884,20 @@ pub async fn deletecollection_services(
 #[cfg(test)]
 mod tests {
     use rusternetes_common::resources::{LoadBalancerStatus, Service, ServiceSpec, ServiceStatus};
+
+    #[test]
+    fn service_validates_generated_name_instead_of_empty_name() {
+        let mut service = Service::new("", ServiceSpec::default());
+        service.metadata.generate_name = Some("proxy-service-".into());
+
+        super::ensure_service_name(&mut service.metadata).unwrap();
+
+        assert!(service.metadata.name.starts_with("proxy-service-"));
+        assert_eq!(service.metadata.name.len(), "proxy-service-".len() + 5);
+
+        service.metadata.name = "invalid:name".into();
+        assert!(super::ensure_service_name(&mut service.metadata).is_err());
+    }
 
     #[test]
     fn test_service_status_load_balancer_initialization() {

@@ -10,7 +10,7 @@
 use crate::{middleware::AuthContext, state::ApiServerState};
 use axum::{
     extract::{Path, State},
-    http::Uri,
+    http::{Method, Uri},
     Extension, Json,
 };
 use rusternetes_common::{
@@ -46,6 +46,26 @@ fn extract_resource_type_from_uri(uri: &Uri) -> String {
     }
 }
 
+fn api_group_version(uri: &Uri) -> (&str, &str) {
+    let mut parts = uri.path().trim_start_matches('/').split('/');
+    if parts.next() == Some("apis") {
+        (
+            parts.next().unwrap_or_default(),
+            parts.next().unwrap_or_default(),
+        )
+    } else {
+        ("", "v1")
+    }
+}
+
+fn status_kind(state: &ApiServerState, uri: &Uri, resource: &str) -> (String, String) {
+    let (group, version) = api_group_version(uri);
+    state
+        .extensions
+        .resource_kind(group, Some(version), resource)
+        .unwrap_or_else(|| resource_type_to_kind_api_version(resource))
+}
+
 /// Map resource type to Kind and apiVersion for TypeMeta injection.
 fn resource_type_to_kind_api_version(resource_type: &str) -> (String, String) {
     match resource_type {
@@ -74,9 +94,20 @@ fn resource_type_to_kind_api_version(resource_type: &str) -> (String, String) {
             "apiextensions.k8s.io/v1".into(),
         ),
         "endpointslices" => ("EndpointSlice".into(), "discovery.k8s.io/v1".into()),
+        "storageversionmigrations" => (
+            "StorageVersionMigration".into(),
+            "storagemigration.k8s.io/v1".into(),
+        ),
+        "podcertificaterequests" => (
+            "PodCertificateRequest".into(),
+            "certificates.k8s.io/v1".into(),
+        ),
+        "poddisruptionbudgets" => ("PodDisruptionBudget".into(), "policy/v1".into()),
+        "apiservices" => ("APIService".into(), "apiregistration.k8s.io/v1".into()),
+        "devicetaintrules" => ("DeviceTaintRule".into(), "resource.k8s.io/v1".into()),
         _ => {
             let s = resource_type.strip_suffix('s').unwrap_or(resource_type);
-            let kind = format!("{}{}", &s[..1].to_uppercase(), &s[1..]);
+            let kind = format!("{}{}", s[..1].to_uppercase(), &s[1..]);
             (kind, "v1".into())
         }
     }
@@ -110,6 +141,7 @@ pub async fn update_status(
 
     // Check authorization - use 'update' verb with '/status' subresource
     let attrs = RequestAttributes::new(auth_ctx.user, "update", &resource_type)
+        .with_api_group(api_group_version(&uri).0)
         .with_namespace(&namespace)
         .with_name(&name)
         .with_subresource("status");
@@ -162,7 +194,7 @@ pub async fn update_status(
             result_obj.remove("resourceVersion");
             // Ensure TypeMeta
             if !result_obj.contains_key("kind") || !result_obj.contains_key("apiVersion") {
-                let (kind, api_version) = resource_type_to_kind_api_version(&resource_type);
+                let (kind, api_version) = status_kind(&state, &uri, &resource_type);
                 result_obj
                     .entry("kind".to_string())
                     .or_insert_with(|| Value::String(kind));
@@ -175,7 +207,7 @@ pub async fn update_status(
         let mut saved: Value = state.storage.update(&key, &result).await?;
         // Ensure kind/apiVersion in response
         if let Some(obj) = saved.as_object_mut() {
-            let (kind, api_version) = resource_type_to_kind_api_version(&resource_type);
+            let (kind, api_version) = status_kind(&state, &uri, &resource_type);
             obj.entry("kind".to_string())
                 .or_insert_with(|| Value::String(kind));
             obj.entry("apiVersion".to_string())
@@ -290,7 +322,7 @@ pub async fn update_status(
     // may strip kind/apiVersion and K8s clients require them in responses.
     if let Some(obj) = updated_resource.as_object_mut() {
         if !obj.contains_key("kind") || !obj.contains_key("apiVersion") {
-            let (kind, api_version) = resource_type_to_kind_api_version(&resource_type);
+            let (kind, api_version) = status_kind(&state, &uri, &resource_type);
             obj.entry("kind".to_string())
                 .or_insert_with(|| Value::String(kind));
             obj.entry("apiVersion".to_string())
@@ -304,7 +336,7 @@ pub async fn update_status(
     // Ensure kind/apiVersion are always present in the response — the storage round-trip
     // may strip them if the original stored resource was missing TypeMeta fields.
     if let Some(obj) = saved.as_object_mut() {
-        let (kind, api_version) = resource_type_to_kind_api_version(&resource_type);
+        let (kind, api_version) = status_kind(&state, &uri, &resource_type);
         obj.entry("kind".to_string())
             .or_insert_with(|| Value::String(kind));
         obj.entry("apiVersion".to_string())
@@ -324,6 +356,7 @@ pub async fn update_cluster_status(
     State(state): State<Arc<ApiServerState>>,
     Extension(auth_ctx): Extension<AuthContext>,
     uri: Uri,
+    method: Method,
     headers: axum::http::HeaderMap,
     Path(name): Path<String>,
     body: axum::body::Bytes,
@@ -341,6 +374,7 @@ pub async fn update_cluster_status(
     // Check authorization
     let attrs = RequestAttributes::new(auth_ctx.user, "update", &resource_type)
         .with_name(&name)
+        .with_api_group(api_group_version(&uri).0)
         .with_subresource("status");
 
     match state.authorizer.authorize(&attrs).await? {
@@ -350,11 +384,48 @@ pub async fn update_cluster_status(
         }
     }
 
+    let key = build_key(&resource_type, None, &name);
+    let is_patch = method == Method::PATCH;
+    let mut first_uid = None;
+    const MAX_RETRIES: u32 = 5;
+
+    for attempt in 0..=MAX_RETRIES {
+        let current: Value = state.storage.get(&key).await?;
+        let uid = current.pointer("/metadata/uid").cloned();
+        if *first_uid.get_or_insert_with(|| uid.clone()) != uid {
+            return Err(rusternetes_common::Error::Conflict(format!(
+                "{resource_type} {name} was replaced during the status update"
+            )));
+        }
+
+        // Apply status patches to the latest object on a storage conflict.
+        match update_cluster_status_once(&state, &uri, &key, content_type, &body, current, is_patch)
+            .await
+        {
+            Err(rusternetes_common::Error::Conflict(_)) if is_patch && attempt < MAX_RETRIES => {
+                tokio::time::sleep(std::time::Duration::from_millis(1 << attempt)).await;
+            }
+            result => return result,
+        }
+    }
+
+    unreachable!("the final status update attempt always returns")
+}
+
+async fn update_cluster_status_once(
+    state: &Arc<ApiServerState>,
+    uri: &Uri,
+    key: &str,
+    content_type: &str,
+    body: &[u8],
+    current_resource: Value,
+    is_patch: bool,
+) -> Result<Json<Value>> {
+    let resource_type = extract_resource_type_from_uri(uri);
+
     // Handle JSON Patch (RFC 6902) — body is an array of patch operations
     if content_type.contains("json-patch") {
-        let key = build_key(&resource_type, None, &name);
-        let current_resource: Value = state.storage.get(&key).await?;
-        let patch_ops: Value = serde_json::from_slice(&body).map_err(|e| {
+        let patch_ops: Value = serde_json::from_slice(body).map_err(|e| {
             rusternetes_common::Error::InvalidResource(format!("Invalid JSON patch: {}", e))
         })?;
 
@@ -391,7 +462,7 @@ pub async fn update_cluster_status(
             result_obj.remove("resourceVersion");
             // Ensure TypeMeta
             if !result_obj.contains_key("kind") || !result_obj.contains_key("apiVersion") {
-                let (kind, api_version) = resource_type_to_kind_api_version(&resource_type);
+                let (kind, api_version) = status_kind(state, uri, &resource_type);
                 result_obj
                     .entry("kind".to_string())
                     .or_insert_with(|| Value::String(kind));
@@ -401,10 +472,10 @@ pub async fn update_cluster_status(
             }
         }
 
-        let mut saved: Value = state.storage.update(&key, &result).await?;
+        let mut saved: Value = state.storage.update(key, &result).await?;
         // Ensure kind/apiVersion in response
         if let Some(obj) = saved.as_object_mut() {
-            let (kind, api_version) = resource_type_to_kind_api_version(&resource_type);
+            let (kind, api_version) = status_kind(state, uri, &resource_type);
             obj.entry("kind".to_string())
                 .or_insert_with(|| Value::String(kind));
             obj.entry("apiVersion".to_string())
@@ -415,11 +486,11 @@ pub async fn update_cluster_status(
 
     // Parse body as JSON or YAML (for PUT / merge-patch / apply-patch requests)
     let new_resource: Value = if content_type.contains("yaml") {
-        serde_yaml::from_slice(&body).map_err(|e| {
+        serde_yaml::from_slice(body).map_err(|e| {
             rusternetes_common::Error::InvalidResource(format!("Invalid YAML: {}", e))
         })?
     } else {
-        serde_json::from_slice(&body).map_err(|e| {
+        serde_json::from_slice(body).map_err(|e| {
             rusternetes_common::Error::InvalidResource(format!("Invalid JSON: {}", e))
         })?
     };
@@ -427,10 +498,6 @@ pub async fn update_cluster_status(
     // Handle merge-patch and strategic-merge-patch for /status
     let is_merge_patch =
         content_type.contains("merge-patch") || content_type.contains("strategic-merge-patch");
-
-    // Get the current resource
-    let key = build_key(&resource_type, None, &name);
-    let current_resource: Value = state.storage.get(&key).await?;
 
     // Extract current and new status
     let current_metadata = current_resource
@@ -507,7 +574,9 @@ pub async fn update_cluster_status(
         // from the request. K8s status updates can modify metadata annotations.
         if let Some(metadata_obj) = current_metadata.as_object() {
             let mut merged_metadata = metadata_obj.clone();
-            merged_metadata.remove("resourceVersion");
+            if !is_patch {
+                merged_metadata.remove("resourceVersion");
+            }
             // Merge annotations from the request
             if let Some(new_meta) = new_resource.get("metadata").and_then(|m| m.as_object()) {
                 if let Some(new_annotations) =
@@ -540,7 +609,7 @@ pub async fn update_cluster_status(
     // Ensure TypeMeta fields are present
     if let Some(obj) = updated_resource.as_object_mut() {
         if !obj.contains_key("kind") || !obj.contains_key("apiVersion") {
-            let (kind, api_version) = resource_type_to_kind_api_version(&resource_type);
+            let (kind, api_version) = status_kind(state, uri, &resource_type);
             obj.entry("kind".to_string())
                 .or_insert_with(|| Value::String(kind));
             obj.entry("apiVersion".to_string())
@@ -549,18 +618,16 @@ pub async fn update_cluster_status(
     }
 
     // Save the updated resource
-    let mut saved: Value = state.storage.update(&key, &updated_resource).await?;
+    let mut saved: Value = state.storage.update(key, &updated_resource).await?;
 
     // Ensure kind/apiVersion are always present in the response
     if let Some(obj) = saved.as_object_mut() {
-        let (kind, api_version) = resource_type_to_kind_api_version(&resource_type);
+        let (kind, api_version) = status_kind(state, uri, &resource_type);
         obj.entry("kind".to_string())
             .or_insert_with(|| Value::String(kind));
         obj.entry("apiVersion".to_string())
             .or_insert_with(|| Value::String(api_version));
     }
-
-    info!("Successfully updated status for {}/{}", resource_type, name);
 
     Ok(Json(saved))
 }
@@ -580,6 +647,7 @@ pub async fn get_status(
 
     // Check authorization
     let attrs = RequestAttributes::new(auth_ctx.user, "get", &resource_type)
+        .with_api_group(api_group_version(&uri).0)
         .with_namespace(&namespace)
         .with_name(&name)
         .with_subresource("status");
@@ -596,7 +664,7 @@ pub async fn get_status(
 
     // Ensure kind/apiVersion are present in the response
     if let Some(obj) = resource.as_object_mut() {
-        let (kind, api_version) = resource_type_to_kind_api_version(&resource_type);
+        let (kind, api_version) = status_kind(&state, &uri, &resource_type);
         obj.entry("kind".to_string())
             .or_insert_with(|| Value::String(kind));
         obj.entry("apiVersion".to_string())
@@ -618,6 +686,7 @@ pub async fn get_cluster_status(
 
     // Check authorization
     let attrs = RequestAttributes::new(auth_ctx.user, "get", &resource_type)
+        .with_api_group(api_group_version(&uri).0)
         .with_name(&name)
         .with_subresource("status");
 
@@ -633,7 +702,7 @@ pub async fn get_cluster_status(
 
     // Ensure kind/apiVersion are present in the response
     if let Some(obj) = resource.as_object_mut() {
-        let (kind, api_version) = resource_type_to_kind_api_version(&resource_type);
+        let (kind, api_version) = status_kind(&state, &uri, &resource_type);
         obj.entry("kind".to_string())
             .or_insert_with(|| Value::String(kind));
         obj.entry("apiVersion".to_string())

@@ -3,6 +3,7 @@ pub mod admission_webhook;
 pub mod bootstrap;
 pub mod conversion;
 pub mod dynamic_routes;
+pub mod extensions;
 #[allow(dead_code)]
 pub mod flow_control;
 pub mod gnostic;
@@ -13,6 +14,7 @@ pub mod openapi;
 pub mod patch;
 pub mod prometheus_client;
 pub mod protobuf;
+mod protobuf_schemas;
 #[allow(dead_code)]
 pub mod response;
 pub mod router;
@@ -38,6 +40,8 @@ use tracing::{debug, info, warn};
 
 /// Configuration for the API server component.
 pub struct ApiServerConfig {
+    pub extensions: extensions::ApiExtensions,
+    pub local_pod_runtime: Option<Arc<dyn state::LocalPodRuntime>>,
     pub bind_address: String,
     pub jwt_secret: String,
     pub tls: bool,
@@ -60,6 +64,8 @@ pub struct ApiServerConfig {
 impl Default for ApiServerConfig {
     fn default() -> Self {
         Self {
+            extensions: Default::default(),
+            local_pod_runtime: None,
             bind_address: "0.0.0.0:6443".to_string(),
             jwt_secret: "rusternetes-secret-change-in-production".to_string(),
             tls: false,
@@ -94,7 +100,7 @@ pub async fn run(storage: Arc<StorageBackend>, config: ApiServerConfig) -> anyho
 
     let metrics = Arc::new(MetricsRegistry::new().with_api_server_metrics()?);
 
-    let ca_cert_pem = if config.tls {
+    let tls_config = if config.tls {
         info!("TLS enabled - loading/generating certificates");
         let tls_config = if let (Some(ref cert_file), Some(ref key_file)) =
             (&config.tls_cert_file, &config.tls_key_file)
@@ -110,10 +116,15 @@ pub async fn run(storage: Arc<StorageBackend>, config: ApiServerConfig) -> anyho
         } else {
             anyhow::bail!("TLS enabled but no certificate provided");
         };
-        tls_config.cert_pem.clone()
+        Some(tls_config)
     } else {
         None
     };
+
+    let ca_cert_pem = bootstrap::root_ca_pem(
+        config.client_ca_file.as_deref(),
+        tls_config.as_ref().and_then(|tls| tls.cert_pem.clone()),
+    )?;
 
     // Bootstrap kubernetes Service
     let api_port = config
@@ -123,6 +134,18 @@ pub async fn run(storage: Arc<StorageBackend>, config: ApiServerConfig) -> anyho
         .and_then(|p| p.parse::<u16>().ok())
         .unwrap_or(6443);
 
+    if let Err(e) = bootstrap::bootstrap_system_namespaces(storage.clone()).await {
+        warn!(
+            "Failed to bootstrap the system namespaces: {}. Continuing anyway.",
+            e
+        );
+    }
+    if let Err(e) = bootstrap::bootstrap_root_ca(storage.clone(), ca_cert_pem.as_deref()).await {
+        warn!(
+            "Failed to bootstrap kube-root-ca.crt ConfigMaps: {}. Continuing anyway.",
+            e
+        );
+    }
     if let Err(e) = bootstrap::bootstrap_kubernetes_service(storage.clone(), api_port).await {
         warn!(
             "Failed to bootstrap kubernetes Service Endpoints: {}. Continuing anyway.",
@@ -203,6 +226,9 @@ pub async fn run(storage: Arc<StorageBackend>, config: ApiServerConfig) -> anyho
             metrics,
             config.skip_auth,
         )
+        .with_extensions(config.extensions)
+        .with_tls_credentials_required(config.tls && config.client_ca_file.is_some())
+        .with_local_pod_runtime(config.local_pod_runtime)
         .with_ca_cert(ca_cert_pem)
         .with_prometheus_client(prom_client),
     );
@@ -232,20 +258,7 @@ pub async fn run(storage: Arc<StorageBackend>, config: ApiServerConfig) -> anyho
 
     let app = router::build_router(state, config.console_dir.as_deref());
 
-    if config.tls {
-        let tls_config = if let (Some(cert_file), Some(key_file)) =
-            (config.tls_cert_file, config.tls_key_file)
-        {
-            TlsConfig::from_pem_files(&cert_file, &key_file)?
-        } else {
-            let sans: Vec<String> = config
-                .tls_san
-                .split(',')
-                .map(|s| s.trim().to_string())
-                .collect();
-            TlsConfig::generate_self_signed("rusternetes-api", sans)?
-        };
-
+    if let Some(tls_config) = tls_config {
         let server_config = if let Some(ref client_ca) = config.client_ca_file {
             info!(
                 "Client certificate authentication enabled (CA: {})",
@@ -257,7 +270,8 @@ pub async fn run(storage: Arc<StorageBackend>, config: ApiServerConfig) -> anyho
         };
         let rustls_config = RustlsConfig::from_config(server_config);
         info!("HTTPS server listening on {}", config.bind_address);
-        let mut server = axum_server::bind_rustls(config.bind_address.parse()?, rustls_config);
+        let mut server = axum_server::bind(config.bind_address.parse()?)
+            .acceptor(middleware::ClientIdentityAcceptor::new(rustls_config));
         server
             .http_builder()
             .http2()

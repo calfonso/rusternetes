@@ -11,12 +11,22 @@ use tokio::time;
 use tracing::{debug, error, info, warn};
 
 pub struct JobController<S: Storage> {
+    admission: super::PodAdmissionPlugins<S>,
     storage: Arc<S>,
 }
 
 impl<S: Storage + 'static> JobController<S> {
     pub fn new(storage: Arc<S>) -> Self {
-        Self { storage }
+        Self {
+            storage,
+            admission: Vec::new(),
+        }
+    }
+
+    pub fn with_admission_plugins(mut self, mut plugins: super::PodAdmissionPlugins<S>) -> Self {
+        plugins.append(&mut self.admission);
+        self.admission = plugins;
+        self
     }
 
     pub async fn run(self: Arc<Self>) -> Result<()> {
@@ -214,6 +224,10 @@ impl<S: Storage + 'static> JobController<S> {
 
         // Skip reconciliation for Jobs being deleted — GC handles pod cleanup
         if job.metadata.is_being_deleted() {
+            return Ok(());
+        }
+
+        if super::namespace::namespace_is_terminating(self.storage.as_ref(), namespace).await? {
             return Ok(());
         }
 
@@ -1154,10 +1168,8 @@ impl<S: Storage + 'static> JobController<S> {
                         match &status.phase {
                             Some(Phase::Running) | Some(Phase::Pending) => active += 1,
                             Some(Phase::Succeeded) => succeeded += 1,
-                            Some(Phase::Failed) => {
-                                if !ignored_pods.contains(&pod.metadata.name) {
-                                    failed += 1;
-                                }
+                            Some(Phase::Failed) if !ignored_pods.contains(&pod.metadata.name) => {
+                                failed += 1;
                             }
                             _ => {}
                         }
@@ -1350,7 +1362,7 @@ impl<S: Storage + 'static> JobController<S> {
             }
         }
 
-        let pod = Pod {
+        let mut pod = Pod {
             type_meta: rusternetes_common::types::TypeMeta {
                 kind: "Pod".to_string(),
                 api_version: "v1".to_string(),
@@ -1399,6 +1411,8 @@ impl<S: Storage + 'static> JobController<S> {
                 observed_generation: None,
             }),
         };
+
+        super::admit_pod(&self.admission, &*self.storage, &mut pod).await?;
 
         // Check ResourceQuota before creating pod
         super::check_resource_quota(&*self.storage, namespace).await?;

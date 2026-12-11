@@ -168,7 +168,7 @@ pub async fn create_token_request(
         uid: sa.metadata.uid.clone(),
         iat: now.timestamp(),
         exp: expiration_timestamp.timestamp(),
-        iss: "https://kubernetes.default.svc.cluster.local".to_string(),
+        iss: rusternetes_common::auth::SERVICE_ACCOUNT_ISSUER.to_string(),
         aud: vec!["rusternetes".to_string()],
         kubernetes: Some(rusternetes_common::auth::KubernetesClaims {
             namespace: namespace.clone(),
@@ -222,6 +222,19 @@ pub async fn create_token_request(
                         }
                     }
                 }
+            }
+            if let Some(ref mut k8s) = claims.kubernetes {
+                k8s.pod = Some(rusternetes_common::auth::KubeRef {
+                    name: bound_ref.name.clone().unwrap_or_default(),
+                    uid: bound_ref.uid.clone().unwrap_or_default(),
+                });
+                k8s.node = claims
+                    .node_name
+                    .as_ref()
+                    .map(|nn| rusternetes_common::auth::KubeRef {
+                        name: nn.clone(),
+                        uid: claims.node_uid.clone().unwrap_or_default(),
+                    });
             }
         }
     }

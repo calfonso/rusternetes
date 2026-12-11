@@ -6,7 +6,9 @@ use axum::{
     response::{IntoResponse, Response},
     Extension,
 };
-use rusternetes_common::auth::{BootstrapTokenManager, TokenManager, UserInfo};
+use rusternetes_common::auth::{
+    BootstrapTokenManager, TokenManager, UserInfo, SERVICE_ACCOUNT_ISSUER,
+};
 use std::sync::{Arc, LazyLock};
 use tracing::{debug, info, warn};
 
@@ -20,7 +22,103 @@ pub struct AuthContext {
     pub user: UserInfo,
 }
 
+#[derive(Clone)]
+struct VerifiedClientIdentity(UserInfo);
+
+/// Capture the client identity only after rustls verifies the certificate.
+#[derive(Clone)]
+pub struct ClientIdentityAcceptor(axum_server::tls_rustls::RustlsAcceptor);
+
+impl ClientIdentityAcceptor {
+    pub fn new(config: axum_server::tls_rustls::RustlsConfig) -> Self {
+        Self(axum_server::tls_rustls::RustlsAcceptor::new(config))
+    }
+}
+
+impl<S: Send + 'static> axum_server::accept::Accept<tokio::net::TcpStream, S>
+    for ClientIdentityAcceptor
+{
+    type Stream = <axum_server::tls_rustls::RustlsAcceptor as axum_server::accept::Accept<
+        tokio::net::TcpStream,
+        S,
+    >>::Stream;
+    type Service = ClientIdentityService<S>;
+    type Future = std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = std::io::Result<(Self::Stream, Self::Service)>> + Send,
+        >,
+    >;
+
+    fn accept(&self, stream: tokio::net::TcpStream, service: S) -> Self::Future {
+        let tls = self.0.accept(stream, service);
+        Box::pin(async move {
+            let (stream, service) = tls.await?;
+            let identity = stream
+                .get_ref()
+                .1
+                .peer_certificates()
+                .and_then(|certs| certs.first())
+                .and_then(|cert| client_certificate_identity(cert.as_ref()));
+            Ok((stream, ClientIdentityService { service, identity }))
+        })
+    }
+}
+
+#[derive(Clone)]
+pub struct ClientIdentityService<S> {
+    service: S,
+    identity: Option<VerifiedClientIdentity>,
+}
+
+impl<S, B> tower::Service<axum::http::Request<B>> for ClientIdentityService<S>
+where
+    S: tower::Service<axum::http::Request<B>>,
+{
+    type Response = S::Response;
+    type Error = S::Error;
+    type Future = S::Future;
+
+    fn poll_ready(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), Self::Error>> {
+        self.service.poll_ready(cx)
+    }
+
+    fn call(&mut self, mut request: axum::http::Request<B>) -> Self::Future {
+        if let Some(identity) = &self.identity {
+            request.extensions_mut().insert(identity.clone());
+        }
+        self.service.call(request)
+    }
+}
+
+fn client_certificate_identity(der: &[u8]) -> Option<VerifiedClientIdentity> {
+    let (_, certificate) = x509_parser::parse_x509_certificate(der).ok()?;
+    let subject = certificate.subject();
+    let username = subject.iter_common_name().next()?.as_str().ok()?;
+    if username.is_empty() {
+        return None;
+    }
+    let mut groups: Vec<_> = subject
+        .iter_organization()
+        .filter_map(|org| org.as_str().ok())
+        .map(str::to_owned)
+        .collect();
+    groups.push("system:authenticated".into());
+    Some(VerifiedClientIdentity(UserInfo {
+        username: username.into(),
+        uid: String::new(),
+        groups,
+        extra: Default::default(),
+    }))
+}
+
 /// Middleware that adds a default admin AuthContext when skip_auth is enabled
+#[allow(
+    clippy::result_large_err,
+    reason = "Keep the public middleware response type"
+)]
 pub async fn skip_auth_middleware(mut request: Request, next: Next) -> Result<Response, Response> {
     debug!(
         "skip_auth_middleware called for: {} {}",
@@ -58,12 +156,44 @@ fn bearer_token(header: &str) -> Option<&str> {
 }
 
 /// Authentication middleware that extracts and validates JWT tokens
+#[allow(
+    clippy::result_large_err,
+    reason = "Return the HTTP error response directly"
+)]
 pub async fn auth_middleware(
     Extension(token_manager): Extension<Arc<TokenManager>>,
     Extension(bootstrap_token_manager): Extension<Arc<BootstrapTokenManager>>,
     mut request: Request,
     next: Next,
 ) -> Result<Response, Response> {
+    authenticate_request(
+        &mut request,
+        &token_manager,
+        &bootstrap_token_manager,
+        false,
+    )?;
+    Ok(next.run(request).await)
+}
+
+pub async fn require_credentials_middleware(
+    Extension(token_manager): Extension<Arc<TokenManager>>,
+    Extension(bootstrap_token_manager): Extension<Arc<BootstrapTokenManager>>,
+    mut request: Request,
+    next: Next,
+) -> Response {
+    match authenticate_request(&mut request, &token_manager, &bootstrap_token_manager, true) {
+        Ok(()) => next.run(request).await,
+        Err(response) => response,
+    }
+}
+
+#[allow(clippy::result_large_err)]
+fn authenticate_request(
+    request: &mut Request,
+    token_manager: &TokenManager,
+    bootstrap_token_manager: &BootstrapTokenManager,
+    require_credentials: bool,
+) -> Result<(), Response> {
     // Extract Bearer token from Authorization header
     let auth_header = request
         .headers()
@@ -71,9 +201,24 @@ pub async fn auth_middleware(
         .and_then(|h| h.to_str().ok())
         .unwrap_or("");
 
-    let user = if let Some(token) = bearer_token(auth_header) {
-        // Try to validate as a service account token first
-        if let Ok(claims) = token_manager.validate_token(token) {
+    let user = if let Some(identity) = request.extensions().get::<VerifiedClientIdentity>() {
+        identity.0.clone()
+    } else if let Some(token) = bearer_token(auth_header) {
+        // On formerly certificate-only listeners, do not grant access with
+        // the legacy HMAC fallback or a token issued for another audience.
+        let claims = if require_credentials {
+            token_manager.public_jwk().and_then(|_| {
+                token_manager
+                    .validate_token_with_audiences(
+                        token,
+                        &["rusternetes".into(), SERVICE_ACCOUNT_ISSUER.into()],
+                    )
+                    .ok()
+            })
+        } else {
+            token_manager.validate_token(token).ok()
+        };
+        if let Some(claims) = claims {
             let user_info = UserInfo::from_service_account_claims(&claims);
             debug!(
                 "Authenticated user (service account): {}",
@@ -95,6 +240,12 @@ pub async fn auth_middleware(
             warn!("Invalid token");
             return Err((StatusCode::UNAUTHORIZED, "Invalid token").into_response());
         }
+    } else if require_credentials {
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            "Client certificate or bearer token required",
+        )
+            .into_response());
     } else {
         // Anonymous user
         debug!("Anonymous request");
@@ -104,7 +255,7 @@ pub async fn auth_middleware(
     // Insert UserInfo into request extensions
     request.extensions_mut().insert(AuthContext { user });
 
-    Ok(next.run(request).await)
+    Ok(())
 }
 
 /// Query parameters that hold a boolean.
@@ -162,6 +313,10 @@ pub fn normalize_boolean_query(uri: &axum::http::Uri) -> Option<axum::http::Uri>
 /// The Kubernetes client defaults to application/vnd.kubernetes.protobuf, but we only
 /// support JSON. Axum's Json extractor rejects non-application/json content types with
 /// HTTP 415, so we rewrite the header before the request reaches the handler.
+#[allow(
+    clippy::result_large_err,
+    reason = "Return the HTTP error response directly"
+)]
 pub async fn normalize_content_type_middleware(
     mut request: Request,
     next: Next,
@@ -902,6 +1057,10 @@ fn decode_k8s_protobuf_to_json(data: &[u8]) -> Option<Vec<u8>> {
         return None;
     }
 
+    if kind != "CustomResourceDefinition" {
+        return None;
+    }
+
     // For CRDs specifically, try to decode the raw protobuf into a JSON CRD.
     // The CRD protobuf schema has known field numbers:
     //   ObjectMeta = field 1, CRDSpec = field 2
@@ -1632,6 +1791,42 @@ mod tests {
         assert_eq!(val["spec"]["names"]["plural"], "foos");
         assert_eq!(val["spec"]["names"]["kind"], "Foo");
         assert_eq!(val["spec"]["scope"], "Namespaced");
+    }
+
+    #[test]
+    fn test_decode_k8s_protobuf_to_json_rejects_non_crd_kinds() {
+        let mut type_meta = Vec::new();
+        let av = b"example.com/v1";
+        type_meta.push(0x0a);
+        type_meta.push(av.len() as u8);
+        type_meta.extend_from_slice(av);
+
+        let kind_str = b"Widget";
+        type_meta.push(0x12);
+        type_meta.push(kind_str.len() as u8);
+        type_meta.extend_from_slice(kind_str);
+
+        let mut obj_meta = Vec::new();
+        let name = b"widget.example.com";
+        obj_meta.push(0x0a);
+        obj_meta.push(name.len() as u8);
+        obj_meta.extend_from_slice(name);
+
+        let mut raw = Vec::new();
+        raw.push(0x0a);
+        raw.push(obj_meta.len() as u8);
+        raw.extend_from_slice(&obj_meta);
+
+        let mut unknown = Vec::new();
+        unknown.extend_from_slice(b"k8s\0");
+        unknown.push(0x0a);
+        unknown.push(type_meta.len() as u8);
+        unknown.extend_from_slice(&type_meta);
+        unknown.push(0x12);
+        unknown.push(raw.len() as u8);
+        unknown.extend_from_slice(&raw);
+
+        assert!(decode_k8s_protobuf_to_json(&unknown).is_none());
     }
 
     #[test]

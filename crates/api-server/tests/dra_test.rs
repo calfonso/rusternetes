@@ -1,18 +1,34 @@
 //! Integration tests for Dynamic Resource Allocation (DRA) API handlers
 //!
-//! Tests cover resource.k8s.io/v1 API group including:
+//! Tests cover resource.k8s.io/v1 and resource.k8s.io/v1alpha3 API group including:
 //! - ResourceClaim (namespace-scoped with status subresource)
 //! - ResourceClaimTemplate (namespace-scoped)
 //! - DeviceClass (cluster-scoped)
 //! - ResourceSlice (cluster-scoped)
+//! - DeviceTaintRule (cluster-scoped with status subresource)
 
-use rusternetes_common::resources::{
-    AllocationResult, CELDeviceSelector, Device, DeviceAllocationMode, DeviceAllocationResult,
-    DeviceClaim, DeviceClass, DeviceClassConfiguration, DeviceClassSpec, DeviceRequest,
-    DeviceSelector, ExactDeviceRequest, ResourceClaim, ResourceClaimSpec, ResourceClaimStatus,
-    ResourceClaimTemplate, ResourceClaimTemplateSpec, ResourcePool, ResourceSlice,
-    ResourceSliceSpec,
+use axum::{
+    body::Body,
+    http::{Method, Request, StatusCode},
+    Router,
 };
+use rusternetes_api_server::{router::build_router, state::ApiServerState};
+use rusternetes_common::{
+    auth::TokenManager,
+    authz::AlwaysAllowAuthorizer,
+    observability::MetricsRegistry,
+    resources::{
+        AllocationResult, CELDeviceSelector, Device, DeviceAllocationMode, DeviceAllocationResult,
+        DeviceClaim, DeviceClass, DeviceClassConfiguration, DeviceClassSpec, DeviceRequest,
+        DeviceSelector, ExactDeviceRequest, ResourceClaim, ResourceClaimSpec, ResourceClaimStatus,
+        ResourceClaimTemplate, ResourceClaimTemplateSpec, ResourcePool, ResourceSlice,
+        ResourceSliceSpec,
+    },
+};
+use rusternetes_storage::{memory::MemoryStorage, StorageBackend};
+use serde_json::{json, Value};
+use std::sync::Arc;
+use tower::ServiceExt;
 
 #[test]
 fn test_resourceclaim_serialization() {
@@ -273,6 +289,7 @@ fn test_deviceclass_serialization() {
             ],
             config: vec![],
             suitable_nodes: None,
+            extended_resource_name: None,
         },
     };
 
@@ -335,6 +352,7 @@ fn test_deviceclass_with_suitable_nodes() {
                     match_fields: None,
                 }],
             }),
+            extended_resource_name: None,
         },
     };
 
@@ -414,6 +432,8 @@ fn test_resourceslice_serialization() {
                 binding_conditions: vec![],
                 binding_failure_conditions: vec![],
                 allow_multiple_allocations: None,
+                numa_node: None,
+                basic: None,
             }],
             per_device_node_selection: None,
             shared_counters: vec![],
@@ -508,6 +528,7 @@ fn test_deviceclass_empty_selectors() {
             selectors: vec![],
             config: vec![],
             suitable_nodes: None,
+            extended_resource_name: None,
         },
     };
 
@@ -539,6 +560,7 @@ fn test_deviceclass_with_config() {
                 ),
             }],
             suitable_nodes: None,
+            extended_resource_name: None,
         },
     };
 
@@ -633,4 +655,311 @@ fn test_resourceslice_with_all_nodes() {
     let deserialized: ResourceSlice = serde_json::from_str(&json).expect("Failed to deserialize");
     assert!(deserialized.spec.all_nodes.unwrap());
     assert!(deserialized.spec.node_name.is_none());
+}
+
+fn setup_router() -> Router {
+    let storage = Arc::new(StorageBackend::Memory(Arc::new(MemoryStorage::new())));
+    let state = ApiServerState::new(
+        storage,
+        Arc::new(TokenManager::new(b"test-secret")),
+        Arc::new(AlwaysAllowAuthorizer),
+        Arc::new(MetricsRegistry::new()),
+        true,
+    );
+
+    build_router(Arc::new(state), None)
+}
+
+async fn send(
+    router: &Router,
+    method: Method,
+    path: &str,
+    accept: &str,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
+    let req = Request::builder()
+        .method(method)
+        .uri(path)
+        .header("accept", accept)
+        .header("content-type", "application/json")
+        .body(body.map_or_else(Body::empty, |v| Body::from(v.to_string())))
+        .unwrap();
+
+    let resp = router.clone().oneshot(req).await.unwrap();
+    let status = resp.status();
+    let bytes = axum::body::to_bytes(resp.into_body(), 2 * 1024 * 1024)
+        .await
+        .unwrap();
+    let json = if bytes.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&bytes)
+            .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into()))
+    };
+
+    (status, json)
+}
+
+async fn get_json(router: &Router, path: &str) -> (StatusCode, Value) {
+    send(router, Method::GET, path, "application/json", None).await
+}
+
+async fn post_json(router: &Router, path: &str, body: Value) -> (StatusCode, Value) {
+    send(router, Method::POST, path, "application/json", Some(body)).await
+}
+
+async fn put_json(router: &Router, path: &str, body: Value) -> (StatusCode, Value) {
+    send(router, Method::PUT, path, "application/json", Some(body)).await
+}
+
+async fn delete_json(router: &Router, path: &str) -> (StatusCode, Value) {
+    send(router, Method::DELETE, path, "application/json", None).await
+}
+
+#[tokio::test]
+async fn test_dra_137_discovery() {
+    let router = setup_router();
+
+    // Legacy /apis discovery
+    let (status, apis) = get_json(&router, "/apis").await;
+    assert_eq!(status, StatusCode::OK);
+    let resource_group = apis["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|g| g["name"] == "resource.k8s.io")
+        .expect("resource.k8s.io must be advertised in /apis");
+    assert_eq!(
+        resource_group["preferredVersion"]["groupVersion"],
+        "resource.k8s.io/v1"
+    );
+    let versions: Vec<&str> = resource_group["versions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v["version"].as_str())
+        .collect();
+    assert!(versions.contains(&"v1"));
+    assert!(versions.contains(&"v1alpha3"));
+
+    // Group endpoint /apis/resource.k8s.io
+    let (status, group) = get_json(&router, "/apis/resource.k8s.io").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        group["preferredVersion"]["groupVersion"],
+        "resource.k8s.io/v1"
+    );
+    let group_versions: Vec<&str> = group["versions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v["version"].as_str())
+        .collect();
+    assert!(group_versions.contains(&"v1"));
+    assert!(group_versions.contains(&"v1alpha3"));
+
+    // resource.k8s.io/v1 discovery includes devicetaintrules + status
+    let (status, dra_v1) = get_json(&router, "/apis/resource.k8s.io/v1").await;
+    assert_eq!(status, StatusCode::OK);
+    let v1_names: Vec<&str> = dra_v1["resources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|r| r["name"].as_str())
+        .collect();
+    assert!(v1_names.contains(&"devicetaintrules"));
+    assert!(v1_names.contains(&"devicetaintrules/status"));
+
+    // resource.k8s.io/v1alpha3 discovery includes devicetaintrules + status
+    let (status, dra_v1alpha3) = get_json(&router, "/apis/resource.k8s.io/v1alpha3").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(dra_v1alpha3["groupVersion"], "resource.k8s.io/v1alpha3");
+    let alpha_names: Vec<&str> = dra_v1alpha3["resources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|r| r["name"].as_str())
+        .collect();
+    assert!(alpha_names.contains(&"devicetaintrules"));
+    assert!(alpha_names.contains(&"devicetaintrules/status"));
+
+    // Aggregated discovery v2
+    let (status, agg) = send(
+        &router,
+        Method::GET,
+        "/apis",
+        "application/json;g=apidiscovery.k8s.io;v=v2;as=APIGroupDiscoveryList",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let agg_resource = agg["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["metadata"]["name"] == "resource.k8s.io")
+        .expect("resource.k8s.io must appear in aggregated discovery");
+    let agg_versions: Vec<&str> = agg_resource["versions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v["version"].as_str())
+        .collect();
+    assert_eq!(agg_versions, vec!["v1", "v1alpha3"]);
+}
+
+#[tokio::test]
+async fn test_dra_137_devicetaintrule_and_new_fields() {
+    let router = setup_router();
+
+    // DeviceTaintRule via v1alpha3 and readable via v1
+    let rule = json!({
+        "apiVersion": "resource.k8s.io/v1alpha3",
+        "kind": "DeviceTaintRule",
+        "metadata": { "name": "taint-gpu-0" },
+        "spec": {
+            "deviceSelector": {
+                "driver": "gpu.example.com",
+                "pool": "node-1",
+                "device": "gpu-0"
+            },
+            "taint": {
+                "key": "gpu.example.com/maintenance",
+                "value": "true",
+                "effect": "NoSchedule"
+            }
+        }
+    });
+    let (s, created_alpha) = post_json(
+        &router,
+        "/apis/resource.k8s.io/v1alpha3/devicetaintrules",
+        rule,
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "resp: {}", created_alpha);
+    assert_eq!(created_alpha["apiVersion"], "resource.k8s.io/v1alpha3");
+
+    let (s, got_v1) = get_json(
+        &router,
+        "/apis/resource.k8s.io/v1/devicetaintrules/taint-gpu-0",
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(got_v1["apiVersion"], "resource.k8s.io/v1");
+    assert_eq!(got_v1["spec"]["taint"]["effect"], "NoSchedule");
+
+    // List and update /status on DeviceTaintRule
+    let (s, list_v1) = get_json(&router, "/apis/resource.k8s.io/v1/devicetaintrules").await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(list_v1["items"].as_array().unwrap().len(), 1);
+
+    let mut rule_status = got_v1.clone();
+    rule_status["status"] = json!({
+        "conditions": [{
+            "type": "EvictionInProgress",
+            "status": "False",
+            "reason": "Completed"
+        }]
+    });
+    let (s, updated_status) = put_json(
+        &router,
+        "/apis/resource.k8s.io/v1/devicetaintrules/taint-gpu-0/status",
+        rule_status,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "resp: {}", updated_status);
+    assert_eq!(
+        updated_status["status"]["conditions"][0]["type"],
+        "EvictionInProgress"
+    );
+
+    let (s, _) = delete_json(
+        &router,
+        "/apis/resource.k8s.io/v1/devicetaintrules/taint-gpu-0",
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+
+    // DeviceClass with extendedResourceName
+    let dc = json!({
+        "apiVersion": "resource.k8s.io/v1",
+        "kind": "DeviceClass",
+        "metadata": { "name": "gpu-extended" },
+        "spec": {
+            "extendedResourceName": "example.com/gpu"
+        }
+    });
+    let (s, created_dc) = post_json(&router, "/apis/resource.k8s.io/v1/deviceclasses", dc).await;
+    assert_eq!(s, StatusCode::CREATED, "resp: {}", created_dc);
+    assert_eq!(
+        created_dc["spec"]["extendedResourceName"],
+        "example.com/gpu"
+    );
+
+    // ResourceSlice with device numaNode
+    let slice = json!({
+        "apiVersion": "resource.k8s.io/v1",
+        "kind": "ResourceSlice",
+        "metadata": { "name": "slice-numa-1" },
+        "spec": {
+            "driver": "gpu.example.com",
+            "pool": { "name": "node-1", "generation": 1, "resourceSliceCount": 1 },
+            "nodeName": "node-1",
+            "devices": [{ "name": "gpu-0", "numaNode": 1 }]
+        }
+    });
+    let (s, created_slice) =
+        post_json(&router, "/apis/resource.k8s.io/v1/resourceslices", slice).await;
+    assert_eq!(s, StatusCode::CREATED, "resp: {}", created_slice);
+    assert_eq!(created_slice["spec"]["devices"][0]["numaNode"], 1);
+
+    // ResourceClaim status.devices (AllocatedDeviceStatus with shareID + data + networkData)
+    let claim = json!({
+        "apiVersion": "resource.k8s.io/v1",
+        "kind": "ResourceClaim",
+        "metadata": { "name": "claim-1", "namespace": "default" },
+        "spec": { "devices": {} }
+    });
+    let (s, created_claim) = post_json(
+        &router,
+        "/apis/resource.k8s.io/v1/namespaces/default/resourceclaims",
+        claim,
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "resp: {}", created_claim);
+
+    let mut claim_status = created_claim.clone();
+    claim_status["status"] = json!({
+        "devices": [{
+            "driver": "gpu.example.com",
+            "pool": "node-1",
+            "device": "gpu-0",
+            "shareID": "share-abc",
+            "data": { "bus": "0000:01:00.0" },
+            "networkData": {
+                "interfaceName": "eth1",
+                "ips": ["10.0.0.5/24"],
+                "hardwareAddress": "00:11:22:33:44:55"
+            }
+        }]
+    });
+    let (s, updated_claim) = put_json(
+        &router,
+        "/apis/resource.k8s.io/v1/namespaces/default/resourceclaims/claim-1/status",
+        claim_status,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "resp: {}", updated_claim);
+    assert_eq!(
+        updated_claim["status"]["devices"][0]["shareID"],
+        "share-abc"
+    );
+    assert_eq!(
+        updated_claim["status"]["devices"][0]["data"]["bus"],
+        "0000:01:00.0"
+    );
+    assert_eq!(
+        updated_claim["status"]["devices"][0]["networkData"]["interfaceName"],
+        "eth1"
+    );
 }

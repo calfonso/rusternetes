@@ -1,8 +1,8 @@
-mod controllers;
-
 use anyhow::Result;
 use clap::Parser;
-use controllers::{
+use rusternetes_common::cloud_provider::CloudProvider;
+use rusternetes_common::leader_election::{LeaderElectionConfig, LeaderElector};
+use rusternetes_controller_manager::controllers::{
     apiservice::APIServiceAvailabilityController,
     certificate_signing_request::CertificateSigningRequestController, crd::CRDController,
     cronjob::CronJobController, daemonset::DaemonSetController, deployment::DeploymentController,
@@ -15,11 +15,11 @@ use controllers::{
     replicaset::ReplicaSetController, replicationcontroller::ReplicationControllerController,
     resource_quota::ResourceQuotaController, service::ServiceController,
     serviceaccount::ServiceAccountController, statefulset::StatefulSetController,
-    ttl_controller::TTLController, volume_expansion::VolumeExpansionController,
-    volume_snapshot::VolumeSnapshotController, vpa::VerticalPodAutoscalerController,
+    storage_version_migration::StorageVersionMigrationController,
+    taint_eviction::TaintEvictionController, ttl_controller::TTLController,
+    volume_expansion::VolumeExpansionController, volume_snapshot::VolumeSnapshotController,
+    vpa::VerticalPodAutoscalerController,
 };
-use rusternetes_common::cloud_provider::CloudProvider;
-use rusternetes_common::leader_election::{LeaderElectionConfig, LeaderElector};
 use rusternetes_storage::{StorageBackend, StorageConfig};
 use std::sync::Arc;
 use tracing::{error, info, warn, Level};
@@ -520,6 +520,17 @@ async fn main() -> Result<()> {
         }
     });
 
+    // Start StorageVersionMigration controller
+    let svm_controller = Arc::new(StorageVersionMigrationController::new(storage.clone()));
+    spawn_controller!("StorageVersionMigration controller", leader_elector, {
+        let controller = svm_controller.clone();
+        async move {
+            if let Err(e) = controller.run().await {
+                tracing::error!("StorageVersionMigration controller error: {}", e);
+            }
+        }
+    });
+
     // Start CRD controller
     let crd_controller = Arc::new(CRDController::new(storage.clone()));
     spawn_controller!("CRD controller", leader_elector, {
@@ -543,8 +554,7 @@ async fn main() -> Result<()> {
     });
 
     // Start TaintEviction controller (watch-based)
-    let taint_eviction_controller =
-        Arc::new(crate::controllers::taint_eviction::TaintEvictionController::new(storage.clone()));
+    let taint_eviction_controller = Arc::new(TaintEvictionController::new(storage.clone()));
     spawn_controller!("TaintEviction controller", leader_elector, {
         let controller = taint_eviction_controller.clone();
         async move {

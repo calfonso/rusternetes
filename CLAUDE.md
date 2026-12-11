@@ -45,7 +45,16 @@ KUBECONFIG: `~/.kube/rusternetes-config`
 
 ## Architecture
 
-Rust reimplementation of Kubernetes. Workspace with 10 crates:
+Rust reimplementation of Kubernetes, targeting **Kubernetes v1.37.2**. Passes 462/462
+(100.0%) of the official v1.37.2 `[Conformance]` specs — see `docs/CONFORMANCE.md`.
+
+The Kubernetes compatibility version is centralized: set once under
+`[workspace.metadata.kubernetes]` in the root `Cargo.toml` and exposed via
+`crates/common/src/kubernetes_version.rs` (`GIT_VERSION`, `NODE_VERSION`, `MAJOR`, `MINOR`),
+which `crates/common/build.rs` populates. Never hardcode a version string — reference these
+constants so `/version`, OpenAPI, kubelet `nodeInfo`, and `kubectl version` stay consistent.
+
+Workspace with 10 crates:
 
 - **`common`** - Shared resource types (Pod, Deployment, Service, etc.), error types, utilities. All resource structs live in `src/resources/`. Error type in `src/error.rs` maps to Kubernetes StatusReason and implements Axum's `IntoResponse`.
 - **`api-server`** - Axum-based REST API. Routes in `src/router.rs` (~9400 lines). One handler file per resource type in `src/handlers/`. State in `src/state.rs` holds storage, auth, IP allocator, webhook manager, watch cache.

@@ -1,8 +1,8 @@
 use crate::backend::{
-    ContainerBackend, ContainerConfig, ContainerStateStatus, CreateExecOptions, DockerBackend,
-    HostConfig, ListContainersOptions, LogsOptions, Mount, NetworkSettings, PortBinding,
-    RemoveContainerOptions, StartExecResults, StatsOptions, StopContainerOptions,
-    UpdateContainerOptions,
+    ContainerBackend, ContainerConfig, ContainerStateStatus, CreateExecOptions, HostConfig,
+    ListContainersOptions, LogsOptions, Mount, NetworkSettings, PortBinding,
+    RemoveContainerOptions, SandboxConfig, SeccompConfig, SelinuxConfig, StartExecResults,
+    StatsOptions, StopContainerOptions, UpdateContainerOptions,
 };
 use anyhow::{Context, Result};
 use chrono::Utc;
@@ -13,13 +13,16 @@ use rusternetes_common::resources::{
 };
 use rusternetes_storage::{build_key, Storage};
 use std::collections::HashMap;
-use std::path::PathBuf;
-use std::process::Command;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tracing::{debug, error, info, warn};
 
 use crate::cni::CniRuntime;
+use crate::pod_dns::DnsConfig;
+
+mod pod_certificate;
+mod trust_bundle;
 
 /// Wrapper for pre-encoded protobuf bytes (gRPC health check request).
 #[derive(Clone, Debug, Default)]
@@ -81,9 +84,154 @@ struct ProbeState {
     consecutive_successes: i32,
 }
 
-/// ContainerRuntime manages containers using Docker/Podman with CNI networking
+/// HTTP/mTLS client for requesting bound ServiceAccount tokens via the API server's
+/// `POST /api/v1/namespaces/{namespace}/serviceaccounts/{name}/token` `TokenRequest` subresource.
+#[derive(Clone, Debug)]
+pub struct TokenRequester {
+    api_server_url: String,
+    client: reqwest::Client,
+}
+
+impl TokenRequester {
+    pub fn new(
+        api_server_url: String,
+        ca_cert_file: Option<&str>,
+        client_cert_file: Option<&str>,
+        client_key_file: Option<&str>,
+    ) -> Result<Self> {
+        let mut builder = reqwest::Client::builder()
+            .use_rustls_tls()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(10));
+
+        if api_server_url.starts_with("https://") {
+            if let Some(ca_path) = ca_cert_file {
+                builder = builder.tls_built_in_root_certs(false);
+                let ca_bytes = std::fs::read(ca_path)
+                    .with_context(|| format!("Failed to read CA certificate file {ca_path}"))?;
+                let certs = reqwest::Certificate::from_pem_bundle(&ca_bytes)
+                    .with_context(|| format!("Failed to parse CA certificate bundle {ca_path}"))?;
+                for cert in certs {
+                    builder = builder.add_root_certificate(cert);
+                }
+            } else {
+                builder = builder.danger_accept_invalid_certs(true);
+            }
+
+            if let (Some(cert_path), Some(key_path)) = (client_cert_file, client_key_file) {
+                let mut pem = std::fs::read(cert_path).with_context(|| {
+                    format!("Failed to read client certificate file {cert_path}")
+                })?;
+                pem.push(b'\n');
+                pem.extend(
+                    std::fs::read(key_path)
+                        .with_context(|| format!("Failed to read client key file {key_path}"))?,
+                );
+                let identity = reqwest::Identity::from_pem(&pem).with_context(|| {
+                    format!("Failed to parse mTLS client identity from {cert_path}")
+                })?;
+                builder = builder.identity(identity);
+            }
+        }
+
+        let client = builder
+            .build()
+            .context("Failed to build TokenRequester HTTP client")?;
+
+        Ok(Self {
+            api_server_url: api_server_url.trim_end_matches('/').to_string(),
+            client,
+        })
+    }
+
+    pub async fn request_token(
+        &self,
+        namespace: &str,
+        sa_name: &str,
+        pod_name: &str,
+        pod_uid: &str,
+        audiences: Vec<String>,
+        expiration_seconds: i64,
+    ) -> Result<String> {
+        use rusternetes_common::{
+            resources::{BoundObjectReference, TokenRequest, TokenRequestSpec},
+            types::ObjectMeta,
+        };
+
+        let url = format!(
+            "{}/api/v1/namespaces/{}/serviceaccounts/{}/token",
+            self.api_server_url, namespace, sa_name
+        );
+
+        let token_req = TokenRequest {
+            api_version: "authentication.k8s.io/v1".to_string(),
+            kind: "TokenRequest".to_string(),
+            metadata: ObjectMeta::new(sa_name).with_namespace(namespace),
+            spec: TokenRequestSpec {
+                audiences,
+                expiration_seconds: Some(expiration_seconds),
+                bound_object_ref: Some(BoundObjectReference {
+                    api_version: Some("v1".to_string()),
+                    kind: Some("Pod".to_string()),
+                    name: Some(pod_name.to_string()),
+                    uid: if pod_uid.is_empty() {
+                        None
+                    } else {
+                        Some(pod_uid.to_string())
+                    },
+                }),
+            },
+            status: None,
+        };
+
+        let mut last_err = None;
+        for attempt in 0..3 {
+            if attempt > 0 {
+                tokio::time::sleep(Duration::from_millis(200 * attempt)).await;
+            }
+            match self.client.post(&url).json(&token_req).send().await {
+                Ok(resp) => match resp.error_for_status() {
+                    Ok(ok_resp) => {
+                        let tr: TokenRequest = ok_resp
+                            .json()
+                            .await
+                            .context("Failed to decode TokenRequest response")?;
+                        let token = tr
+                            .status
+                            .map(|s| s.token)
+                            .filter(|t| !t.is_empty())
+                            .context("TokenRequest response missing status.token")?;
+                        return Ok(token);
+                    }
+                    Err(e) => {
+                        last_err = Some(anyhow::Error::from(e));
+                    }
+                },
+                Err(e) => {
+                    last_err = Some(anyhow::Error::from(e));
+                }
+            }
+        }
+
+        Err(last_err.unwrap_or_else(|| anyhow::anyhow!("TokenRequest failed"))).with_context(|| {
+            format!("TokenRequest failed for serviceaccount {namespace}/{sa_name} (pod {pod_name})")
+        })
+    }
+}
+
+/// Outcome of trying to create a network namespace.
+#[derive(Debug)]
+enum NetnsProbe {
+    Works,
+    Fails(String),
+}
+
+/// The kubelet's pod logic. The selected backend talks to the runtime daemon.
 pub struct ContainerRuntime {
     backend: Arc<dyn ContainerBackend>,
+    cri_identity: Option<String>,
     storage: Option<Arc<rusternetes_storage::StorageBackend>>,
     volumes_base_path: String,
     cluster_dns: String,
@@ -92,12 +240,14 @@ pub struct ContainerRuntime {
     cni: Option<CniRuntime>,
     use_cni: bool,
     /// Whether the daemon accepts `UtsMode: "container:<id>"`. Podman does;
-    /// Docker rejects it outright. See [`Self::detect_uts_container_mode`].
+    /// Docker rejects it outright.
     supports_uts_container_mode: bool,
+    relabel_pod_volumes: bool,
     kubernetes_service_host: String,
-    pod_prefer_cluster_dns: bool,
-    /// Token manager for generating projected service account tokens
-    token_manager: rusternetes_common::auth::TokenManager,
+    /// Optional TokenRequest HTTP/mTLS client for minting tokens via the API server
+    token_requester: Option<TokenRequester>,
+    /// Fallback local token manager when `token_requester` is `None` (standalone unit tests)
+    token_manager: Option<rusternetes_common::auth::TokenManager>,
     /// Probe state tracker: key is "{pod_name}/{container_name}/{probe_type}"
     probe_states: Mutex<HashMap<String, ProbeState>>,
     /// Cache of images known to exist locally (avoid repeated Docker API calls)
@@ -106,6 +256,243 @@ pub struct ContainerRuntime {
     shell_cache: Mutex<HashMap<String, bool>>,
     /// Names of containers this process is currently creating and starting
     starting_containers: Arc<Mutex<std::collections::HashSet<String>>>,
+    /// CSI drivers registered on this node and the node-side volume calls.
+    csi: Arc<crate::csi::CsiManager>,
+    /// Pods with `spec.hostNetwork: true` this process started: they share
+    /// the node's network namespace, get no CNI attachment, and their pod IP
+    /// is the node's address.
+    host_network_pods: Mutex<std::collections::HashSet<String>>,
+    pod_certificates: pod_certificate::Manager,
+}
+
+fn is_data_volume(volume: &rusternetes_common::resources::Volume) -> bool {
+    volume.host_path.is_none()
+        && volume.persistent_volume_claim.is_none()
+        && volume.empty_dir.is_none()
+        && (volume.secret.is_some()
+            || volume.config_map.is_some()
+            || volume.projected.is_some()
+            || volume.downward_api.is_some())
+}
+
+// /dev/shm is shared with other host users. Only trust a real directory owned
+// by the kubelet, with no group/other access, as the parent of writable volumes.
+#[cfg(target_os = "linux")]
+fn memory_volume_root() -> Result<PathBuf> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+    let uid = std::fs::metadata("/proc/self")?.uid();
+    let root = PathBuf::from(format!("/dev/shm/rusternetes-pods-{uid}"));
+    match std::fs::DirBuilder::new().mode(0o700).create(&root) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e.into()),
+    }
+    let meta = root.symlink_metadata()?;
+    anyhow::ensure!(
+        meta.is_dir() && meta.uid() == uid && meta.mode() & 0o077 == 0,
+        "Unsafe memory volume root"
+    );
+    Ok(root)
+}
+
+fn volume_component(value: &str) -> Result<&str> {
+    anyhow::ensure!(
+        Path::new(value).file_name().and_then(|s| s.to_str()) == Some(value)
+            && !value.contains(':'),
+        "Invalid volume path component"
+    );
+    Ok(value)
+}
+
+fn projection_path(dir: &str, path: &str) -> Result<String> {
+    anyhow::ensure!(
+        rusternetes_common::resources::pod::valid_projection_path(path),
+        "Invalid projection path {path:?}"
+    );
+    Ok(format!("{dir}/{path}"))
+}
+
+/// Replace the inode, not its contents: directory mounts see the update,
+/// existing single-file binds continue to refer to the prior inode.
+fn publish_data_file(
+    path: &str,
+    contents: impl AsRef<[u8]>,
+    mode: i32,
+    group: Option<u32>,
+) -> Result<()> {
+    use std::io::Write;
+    let contents = contents.as_ref();
+    if std::fs::read(path).is_ok_and(|old| old == contents) {
+        return Ok(());
+    }
+    let parent = Path::new(path)
+        .parent()
+        .context("Missing volume directory")?;
+    std::fs::create_dir_all(parent)?;
+    let mut file = tempfile::NamedTempFile::new_in(parent)?;
+    file.write_all(contents)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = mode as u32;
+        let mode = if let Some(group) = group {
+            std::os::unix::fs::chown(file.path(), None, Some(group))?;
+            mode | ((mode & 0o500) >> 3)
+        } else {
+            mode
+        };
+        file.as_file()
+            .set_permissions(std::fs::Permissions::from_mode(mode))?;
+    }
+    file.persist(path)?;
+    Ok(())
+}
+
+fn static_pod(pod: &Pod) -> bool {
+    pod.metadata
+        .annotations
+        .as_ref()
+        .and_then(|a| a.get("kubernetes.io/config.source"))
+        .is_some_and(|source| source != "api")
+}
+
+fn validate_static_pod(pod: &Pod) -> Result<()> {
+    if !static_pod(pod) {
+        return Ok(());
+    }
+    let spec = pod.spec.as_ref().context("Missing static pod spec")?;
+    let env_ref = |v: &rusternetes_common::resources::EnvVar| {
+        v.value_from
+            .as_ref()
+            .is_some_and(|s| s.config_map_key_ref.is_some() || s.secret_key_ref.is_some())
+    };
+    let containers = spec
+        .containers
+        .iter()
+        .chain(spec.init_containers.iter().flatten());
+    let has_ref = containers.into_iter().any(|c| {
+        c.env.iter().flatten().any(env_ref)
+            || c.env_from
+                .iter()
+                .flatten()
+                .any(|s| s.config_map_ref.is_some() || s.secret_ref.is_some())
+    }) || spec
+        .ephemeral_containers
+        .iter()
+        .flatten()
+        .any(|c| c.env.iter().flatten().any(env_ref))
+        || spec
+            .image_pull_secrets
+            .as_ref()
+            .is_some_and(|s| !s.is_empty())
+        || spec.volumes.iter().flatten().any(|v| {
+            v.secret.is_some()
+                || v.config_map.is_some()
+                || v.projected
+                    .as_ref()
+                    .and_then(|p| p.sources.as_ref())
+                    .is_some_and(|sources| {
+                        sources.iter().any(|s| {
+                            s.config_map.is_some()
+                                || s.secret.is_some()
+                                || s.service_account_token.is_some()
+                                || s.cluster_trust_bundle.is_some()
+                                || s.pod_certificate.is_some()
+                        })
+                    })
+        });
+    anyhow::ensure!(
+        !has_ref,
+        "CreateContainerConfigError: static pods cannot reference API credentials or ConfigMaps"
+    );
+    Ok(())
+}
+
+// All currently mounted data volumes are bind mounts. Like the upstream
+// emptyDir, configMap, secret, downwardAPI and projected plugins, they do
+// not implement context= mounts. MountOption therefore falls back to CRI
+// relabel, just like Recursive; it must never relabel an arbitrary hostPath.
+fn validate_volume_label_policy(pod: &Pod) -> Result<()> {
+    let policy = pod
+        .spec
+        .as_ref()
+        .and_then(|s| s.security_context.as_ref())
+        .and_then(|sc| sc.se_linux_change_policy.as_deref());
+    anyhow::ensure!(
+        matches!(policy, None | Some("MountOption" | "Recursive")),
+        "invalid seLinuxChangePolicy: {policy:?}"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+fn set_data_volume_permissions(path: &Path, fs_group: Option<u32>) -> std::io::Result<()> {
+    use std::fs;
+    use std::os::unix::fs::{chown, PermissionsExt};
+
+    let metadata = fs::symlink_metadata(path)?;
+    if metadata.is_symlink() {
+        return Ok(());
+    }
+    if let Some(group) = fs_group {
+        chown(path, None, Some(group))?;
+    }
+    if metadata.is_dir() {
+        // defaultMode applies to files only. Directories must be traversable.
+        let mode = if fs_group.is_some() { 0o2755 } else { 0o755 };
+        fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
+        for child in fs::read_dir(path)? {
+            set_data_volume_permissions(&child?.path(), fs_group)?;
+        }
+    } else if fs_group.is_some() && metadata.is_file() {
+        // Give the pod group the owner's read/execute access, not write access.
+        let mode = metadata.permissions().mode();
+        let mode = (mode & 0o777) | ((mode & 0o500) >> 3);
+        fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
+    }
+    Ok(())
+}
+
+/// Check whether a projected ServiceAccount token file is missing, invalid, or
+/// within the last 20% of its lifetime (minimum 60s), matching Kubernetes
+/// kubelet `token.Manager.requiresRefresh`.
+fn projected_token_needs_refresh(path: &str, expiration_seconds: i64) -> bool {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return true;
+    };
+    let token = raw.trim();
+    let mut parts = token.split('.');
+    let _header = parts.next();
+    let Some(payload_b64) = parts.next() else {
+        return true;
+    };
+    if parts.next().is_none() {
+        return true;
+    }
+
+    use base64::Engine;
+    let Ok(payload_bytes) = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(payload_b64)
+        .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(payload_b64))
+        .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(payload_b64))
+        .or_else(|_| base64::engine::general_purpose::STANDARD.decode(payload_b64))
+    else {
+        return true;
+    };
+    let Ok(claims) = serde_json::from_slice::<serde_json::Value>(&payload_bytes) else {
+        return true;
+    };
+    let Some(exp) = claims.get("exp").and_then(|v| v.as_i64()) else {
+        return true;
+    };
+    let iat = claims.get("iat").and_then(|v| v.as_i64()).unwrap_or(0);
+    let ttl = if iat > 0 && exp > iat {
+        exp - iat
+    } else {
+        expiration_seconds.max(60)
+    };
+    let refresh_margin = (ttl / 5).max(60);
+    chrono::Utc::now().timestamp() >= exp - refresh_margin
 }
 
 #[derive(Debug)]
@@ -332,29 +719,7 @@ pub(crate) fn setup_emptydir_dir(path: &str) -> std::io::Result<()> {
 }
 
 impl ContainerRuntime {
-    pub async fn new(
-        volumes_base_path: String,
-        cluster_dns: String,
-        cluster_domain: String,
-        network: String,
-        kubernetes_service_host: String,
-        pod_prefer_cluster_dns: bool,
-    ) -> Result<Self> {
-        let backend: Arc<dyn ContainerBackend> =
-            Arc::new(DockerBackend::connect_with_local_defaults()?);
-        Self::with_backend(
-            backend,
-            volumes_base_path,
-            cluster_dns,
-            cluster_domain,
-            network,
-            kubernetes_service_host,
-            pod_prefer_cluster_dns,
-        )
-        .await
-    }
-
-    /// Like [`Self::new`], with an explicit container backend.
+    /// Set up kubelet pod logic for the selected backend.
     pub async fn with_backend(
         backend: Arc<dyn ContainerBackend>,
         volumes_base_path: String,
@@ -364,6 +729,32 @@ impl ContainerRuntime {
         kubernetes_service_host: String,
         pod_prefer_cluster_dns: bool,
     ) -> Result<Self> {
+        Self::with_backend_and_token_requester(
+            backend,
+            volumes_base_path,
+            cluster_dns,
+            cluster_domain,
+            network,
+            kubernetes_service_host,
+            pod_prefer_cluster_dns,
+            None,
+        )
+        .await
+    }
+
+    /// Set up kubelet pod logic for the selected backend with an optional `TokenRequester`.
+    /// When `token_requester` is `Some`, no local ServiceAccount signing key is loaded or generated.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn with_backend_and_token_requester(
+        backend: Arc<dyn ContainerBackend>,
+        volumes_base_path: String,
+        cluster_dns: String,
+        cluster_domain: String,
+        network: String,
+        kubernetes_service_host: String,
+        _pod_prefer_cluster_dns: bool,
+        token_requester: Option<TokenRequester>,
+    ) -> Result<Self> {
         info!("Using volumes base path: {}", volumes_base_path);
         info!(
             "Cluster DNS: {}, domain: {}, network: {}",
@@ -371,30 +762,54 @@ impl ContainerRuntime {
         );
         info!("Kubernetes service host: {}", kubernetes_service_host);
 
-        // Initialize CNI if plugins are available
-        let (cni, use_cni) = match Self::initialize_cni() {
-            Ok(cni_runtime) => {
-                info!("CNI networking enabled");
-                (Some(cni_runtime), true)
-            }
-            Err(e) => {
-                warn!(
-                    "CNI not available, falling back to Podman networking: {}",
-                    e
-                );
-                (None, false)
-            }
+        let cri_identity = if backend.manages_pod_network() {
+            Some(backend.version_identity().await?)
+        } else {
+            None
         };
 
-        // Use the same JWT secret as the API server for token generation
-        let jwt_secret = std::env::var("JWT_SECRET")
-            .unwrap_or_else(|_| "rusternetes-secret-change-in-production".to_string());
-        let token_manager = rusternetes_common::auth::TokenManager::new_auto(jwt_secret.as_bytes());
+        // CRI-O sets up CNI when it runs the sandbox. Only use the kubelet's
+        // local CNI path for backends that join kubelet-created netns.
+        let cni = if cri_identity.is_some() {
+            info!("Pod networking managed by the CRI runtime");
+            None
+        } else {
+            match Self::initialize_cni(backend.joins_kubelet_netns()) {
+                Ok(cni_runtime) => {
+                    info!("CNI networking enabled");
+                    Some(cni_runtime)
+                }
+                Err(e) => {
+                    warn!(
+                        "CNI not available, falling back to Podman networking: {}",
+                        e
+                    );
+                    None
+                }
+            }
+        };
+        let use_cni = cni.is_some();
 
-        let supports_uts_container_mode = Self::detect_uts_container_mode(backend.as_ref()).await;
+        // Only initialize a local TokenManager fallback when no API server TokenRequester is configured
+        let token_manager = if token_requester.is_some() {
+            None
+        } else {
+            let jwt_secret = std::env::var("JWT_SECRET")
+                .unwrap_or_else(|_| "rusternetes-secret-change-in-production".to_string());
+            Some(rusternetes_common::auth::TokenManager::new_auto(
+                jwt_secret.as_bytes(),
+            ))
+        };
+
+        let (supports_uts_container_mode, relabel_pod_volumes) = if cri_identity.is_some() {
+            (false, true)
+        } else {
+            Self::detect_docker_compat_capabilities(backend.as_ref()).await
+        };
 
         Ok(Self {
             backend,
+            cri_identity,
             storage: None,
             volumes_base_path,
             cluster_dns,
@@ -403,19 +818,34 @@ impl ContainerRuntime {
             cni,
             use_cni,
             supports_uts_container_mode,
+            relabel_pod_volumes,
             kubernetes_service_host,
-            pod_prefer_cluster_dns,
+            token_requester,
             token_manager,
             probe_states: Mutex::new(HashMap::new()),
             image_cache: Mutex::new(std::collections::HashSet::new()),
             shell_cache: Mutex::new(HashMap::new()),
             starting_containers: Arc::new(Mutex::new(std::collections::HashSet::new())),
+            csi: Arc::new(crate::csi::CsiManager::from_env()),
+            host_network_pods: Mutex::new(std::collections::HashSet::new()),
+            pod_certificates: pod_certificate::Manager::default(),
         })
+    }
+
+    /// Use this CSI manager instead of the default one.
+    #[allow(dead_code)] // used by the library and tests, not by the binary
+    pub fn with_csi(mut self, csi: Arc<crate::csi::CsiManager>) -> Self {
+        self.csi = csi;
+        self
+    }
+
+    pub fn csi(&self) -> &Arc<crate::csi::CsiManager> {
+        &self.csi
     }
 
     /// Classify a daemon identity string as Podman, Docker, or unknown.
     ///
-    /// Split out from [`Self::detect_uts_container_mode`] so the matching
+    /// Split out from [`Self::detect_docker_compat_capabilities`] so the matching
     /// rules can be unit-tested without a live daemon.
     fn uts_container_mode_from_identity(identity: &str) -> bool {
         let identity = identity.to_lowercase();
@@ -429,7 +859,8 @@ impl ContainerRuntime {
         }
     }
 
-    /// Determine whether the daemon accepts `UtsMode: "container:<id>"`.
+    /// Determine whether the daemon accepts `UtsMode: "container:<id>"` and
+    /// SELinux mount relabeling (`:z`).
     ///
     /// Joining another container's UTS namespace is a Podman extension.
     /// Docker only accepts `""` or `"host"` and fails container creation with
@@ -440,14 +871,14 @@ impl ContainerRuntime {
     /// "Podman Engine" in `Components[].Name`; Docker reports "Engine" plus a
     /// `Platform.Name` of "Docker Engine - <edition>". Anything we cannot
     /// positively identify as Docker keeps the previous behaviour.
-    async fn detect_uts_container_mode(backend: &dyn ContainerBackend) -> bool {
+    async fn detect_docker_compat_capabilities(backend: &dyn ContainerBackend) -> (bool, bool) {
         let identity = match backend.version_identity().await {
             Ok(identity) => identity,
             Err(e) => {
                 // The daemon is unreachable; nothing else will work either.
                 // Don't change pod-creation behaviour off a failed probe.
                 warn!("Could not probe container runtime version: {}", e);
-                return true;
+                return (true, false);
             }
         };
 
@@ -461,45 +892,22 @@ impl ContainerRuntime {
                  hostname through the shared network namespace instead"
             );
         }
-        supported
+        (supported, identity.to_ascii_lowercase().contains("podman"))
     }
 
     /// Initialize CNI runtime
-    fn initialize_cni() -> Result<CniRuntime> {
+    fn initialize_cni(backend_joins_kubelet_netns: bool) -> Result<CniRuntime> {
         let cni_plugin_paths = vec![PathBuf::from("/opt/cni/bin")];
         let cni_config_dir = PathBuf::from("/etc/cni/net.d");
 
-        // Check if CNI plugins exist
-        if !cni_plugin_paths.iter().any(|p| p.exists()) {
-            return Err(anyhow::anyhow!("CNI plugin directory not found"));
-        }
-
-        // Pre-flight check: verify we can create and access network namespaces
-        // This will fail in Podman Machine where netns created in container aren't
-        // accessible to other containers
-        let test_netns = "rusternetes-cni-test";
-        let create_result = Command::new("ip")
-            .args(["netns", "add", test_netns])
-            .output();
-
-        if let Ok(output) = create_result {
-            if output.status.success()
-                || String::from_utf8_lossy(&output.stderr).contains("File exists")
-            {
-                // Clean up test namespace
-                let _ = Command::new("ip")
-                    .args(["netns", "del", test_netns])
-                    .output();
-
-                // Network namespaces work, but we're likely in a container where
-                // they won't be accessible to sibling containers (Podman Machine case)
-                warn!("CNI plugins found but network namespaces may not work across containers.");
-                warn!("This is normal in Podman Machine - will fall back to Podman networking.");
-                return Err(anyhow::anyhow!(
-                    "Network namespace isolation prevents CNI usage"
-                ));
-            }
-        }
+        let plugins_found = cni_plugin_paths.iter().any(|p| p.exists());
+        // Only probe when plugins exist, so hosts without CNI never create a netns.
+        let netns = if plugins_found {
+            Self::probe_netns()
+        } else {
+            NetnsProbe::Fails(String::new())
+        };
+        Self::cni_usable(plugins_found, netns, backend_joins_kubelet_netns)?;
 
         let cni = CniRuntime::new(cni_plugin_paths, cni_config_dir)?
             .with_default_network("rusternetes".to_string());
@@ -507,9 +915,69 @@ impl ContainerRuntime {
         Ok(cni)
     }
 
+    /// Pre-flight check: can this process create network namespaces?
+    fn probe_netns() -> NetnsProbe {
+        let test_netns = "rusternetes-cni-test";
+        match crate::netns::add(test_netns) {
+            Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => {
+                NetnsProbe::Fails(e.to_string())
+            }
+            _ => {
+                // Clean up test namespace
+                let _ = crate::netns::del(test_netns);
+                NetnsProbe::Works
+            }
+        }
+    }
+
+    /// Decide whether pods get CNI networking.
+    ///
+    /// CNI needs both: the kubelet must be able to create network namespaces
+    /// (pods are wired into `/var/run/netns/cni-<pod>`), and the backend must
+    /// be able to put containers into them. Without the first, every pod's
+    /// netns setup fails and its containers point at a pause container that
+    /// CNI mode never starts.
+    fn cni_usable(
+        plugins_found: bool,
+        netns: NetnsProbe,
+        backend_joins_kubelet_netns: bool,
+    ) -> Result<()> {
+        if !plugins_found {
+            return Err(anyhow::anyhow!("CNI plugin directory not found"));
+        }
+        match netns {
+            NetnsProbe::Fails(reason) => Err(anyhow::anyhow!(
+                "cannot create network namespaces for CNI: {}",
+                reason
+            )),
+            NetnsProbe::Works if !backend_joins_kubelet_netns => {
+                // Network namespaces work, but we're likely in a container where
+                // they won't be accessible to sibling containers (Podman Machine case)
+                warn!("CNI plugins found but network namespaces may not work across containers.");
+                warn!("This is normal in Podman Machine - will fall back to Podman networking.");
+                Err(anyhow::anyhow!(
+                    "Network namespace isolation prevents CNI usage"
+                ))
+            }
+            NetnsProbe::Works => Ok(()),
+        }
+    }
+
     /// The container backend this runtime drives.
     pub fn backend(&self) -> &Arc<dyn ContainerBackend> {
         &self.backend
+    }
+
+    pub fn cri_identity(&self) -> Option<&str> {
+        self.cri_identity.as_deref()
+    }
+
+    fn runtime_container_id(&self, id: String) -> String {
+        let scheme = self
+            .cri_identity()
+            .and_then(|s| s.split_once("://"))
+            .map_or("docker", |(scheme, _)| scheme);
+        format!("{scheme}://{id}")
     }
 
     pub fn volumes_base_path(&self) -> &str {
@@ -521,38 +989,179 @@ impl ContainerRuntime {
         self
     }
 
+    pub fn with_token_requester(mut self, token_requester: TokenRequester) -> Self {
+        self.token_requester = Some(token_requester);
+        self.token_manager = None;
+        self
+    }
+
+    /// Mint a bound ServiceAccount token via the API server's `TokenRequest` endpoint when
+    /// configured, or fall back to `self.token_manager` in standalone unit tests.
+    async fn mint_service_account_token(
+        &self,
+        pod: &Pod,
+        namespace: &str,
+        sa_name: &str,
+        audiences: Vec<String>,
+        expiration_seconds: i64,
+    ) -> Result<String> {
+        let pod_name = &pod.metadata.name;
+        if let Some(ref requester) = self.token_requester {
+            return requester
+                .request_token(
+                    namespace,
+                    sa_name,
+                    pod_name,
+                    &pod.metadata.uid,
+                    audiences,
+                    expiration_seconds,
+                )
+                .await;
+        }
+
+        let token_manager = self
+            .token_manager
+            .as_ref()
+            .context("Neither TokenRequester nor local TokenManager is configured")?;
+
+        let sa_uid = if let Some(ref storage) = self.storage {
+            let sa_key = build_key("serviceaccounts", Some(namespace), sa_name);
+            storage
+                .get::<serde_json::Value>(&sa_key)
+                .await
+                .ok()
+                .and_then(|v| {
+                    v.pointer("/metadata/uid")
+                        .and_then(|u| u.as_str())
+                        .map(|s| s.to_string())
+                })
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+
+        let node_name = pod.spec.as_ref().and_then(|s| s.node_name.clone());
+        let node_uid = if let (Some(ref nn), Some(ref st)) = (&node_name, &self.storage) {
+            let node_key = build_key("nodes", None::<&str>, nn);
+            st.get::<serde_json::Value>(&node_key)
+                .await
+                .ok()
+                .and_then(|v| {
+                    v.pointer("/metadata/uid")
+                        .and_then(|u| u.as_str())
+                        .map(|s| s.to_string())
+                })
+        } else {
+            None
+        };
+
+        let now = chrono::Utc::now();
+        let exp = now.timestamp() + expiration_seconds;
+        let aud = if audiences.is_empty() {
+            vec!["rusternetes".to_string()]
+        } else {
+            audiences
+        };
+
+        let claims = rusternetes_common::auth::ServiceAccountClaims {
+            sub: format!("system:serviceaccount:{}:{}", namespace, sa_name),
+            namespace: namespace.to_string(),
+            uid: sa_uid.clone(),
+            iat: now.timestamp(),
+            exp,
+            iss: "https://kubernetes.default.svc.cluster.local".to_string(),
+            aud,
+            kubernetes: Some(rusternetes_common::auth::KubernetesClaims {
+                namespace: namespace.to_string(),
+                svcacct: rusternetes_common::auth::KubeRef {
+                    name: sa_name.to_string(),
+                    uid: sa_uid,
+                },
+                pod: Some(rusternetes_common::auth::KubeRef {
+                    name: pod_name.clone(),
+                    uid: pod.metadata.uid.clone(),
+                }),
+                node: node_name
+                    .as_ref()
+                    .map(|nn| rusternetes_common::auth::KubeRef {
+                        name: nn.clone(),
+                        uid: node_uid.clone().unwrap_or_default(),
+                    }),
+            }),
+            pod_name: Some(pod_name.clone()),
+            pod_uid: Some(pod.metadata.uid.clone()),
+            node_name,
+            node_uid,
+        };
+
+        token_manager
+            .generate_token(claims)
+            .map_err(|e| anyhow::anyhow!("Failed to generate local SA token: {}", e))
+    }
+
+    /// Resolve cluster CA certificate PEM bytes from local filesystem paths or the namespace's
+    /// `kube-root-ca.crt` ConfigMap in storage.
+    async fn read_cluster_ca_cert(&self, namespace: &str) -> Option<Vec<u8>> {
+        let ca_cert_source = std::env::var("CA_CERT_PATH").unwrap_or_else(|_| {
+            let volumes_cert_path = format!("{}/_certs/ca.crt", self.volumes_base_path);
+            if std::path::Path::new(&volumes_cert_path).exists() {
+                volumes_cert_path
+            } else if std::path::Path::new("/etc/rusternetes/pki/ca.crt").exists() {
+                "/etc/rusternetes/pki/ca.crt".to_string()
+            } else {
+                format!(
+                    "{}/.rusternetes/certs/ca.crt",
+                    std::env::var("HOME").unwrap_or_else(|_| "/root".to_string())
+                )
+            }
+        });
+
+        if let Ok(ca_content) = std::fs::read(&ca_cert_source) {
+            if !ca_content.is_empty() {
+                return Some(ca_content);
+            }
+        }
+
+        if let Some(ref storage) = self.storage {
+            for ns in [namespace, "default", "kube-system"] {
+                let cm_key = build_key("configmaps", Some(ns), "kube-root-ca.crt");
+                if let Ok(cm) = storage.get::<ConfigMap>(&cm_key).await {
+                    if let Some(pem) = cm
+                        .data
+                        .as_ref()
+                        .and_then(|d| d.get("ca.crt"))
+                        .filter(|s| !s.is_empty())
+                    {
+                        return Some(pem.as_bytes().to_vec());
+                    }
+                }
+            }
+        }
+
+        None
+    }
+
     /// Setup CNI networking for a pod
     /// Creates a network namespace and configures CNI networking
     /// Returns None if CNI setup fails (will fall back to Podman networking)
-    async fn setup_pod_network(&self, pod_name: &str) -> Option<String> {
+    async fn setup_pod_network(&self, pod: &Pod) -> Option<String> {
+        let pod_name = pod.metadata.name.as_str();
         info!("Setting up CNI network for pod: {}", pod_name);
 
         // Create network namespace
         let netns_name = format!("cni-{}", pod_name);
-        let output = match Command::new("ip")
-            .args(["netns", "add", &netns_name])
-            .output()
-        {
-            Ok(out) => out,
+        match crate::netns::add(&netns_name) {
+            Ok(()) => info!("Created network namespace: {}", netns_name),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                info!(
+                    "Network namespace {} already exists, reusing it",
+                    netns_name
+                );
+            }
             Err(e) => {
                 warn!("Failed to create network namespace for pod {}: {}. Falling back to Podman networking.", pod_name, e);
                 return None;
             }
-        };
-
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            // Ignore error if namespace already exists
-            if !stderr.contains("File exists") {
-                warn!("Failed to create network namespace for pod {}: {}. Falling back to Podman networking.", pod_name, stderr);
-                return None;
-            }
-            info!(
-                "Network namespace {} already exists, reusing it",
-                netns_name
-            );
-        } else {
-            info!("Created network namespace: {}", netns_name);
         }
 
         // Get the network namespace path
@@ -560,7 +1169,8 @@ impl ContainerRuntime {
 
         // Setup CNI networking in the namespace
         if let Some(cni) = &self.cni {
-            match cni.setup_network(pod_name, &netns_path, "eth0", None) {
+            let args = cni_args(pod, pod_name);
+            match cni.setup_network_with_args(pod_name, &netns_path, "eth0", None, Some(&args)) {
                 Ok(result) => {
                     info!(
                         "CNI network setup successful for pod {}: IP={:?}",
@@ -570,9 +1180,7 @@ impl ContainerRuntime {
                 Err(e) => {
                     warn!("Failed to setup CNI network for pod {}: {}. Falling back to Podman networking.", pod_name, e);
                     // Clean up the network namespace on failure
-                    let _ = Command::new("ip")
-                        .args(["netns", "del", &netns_name])
-                        .output();
+                    let _ = crate::netns::del(&netns_name);
                     return None;
                 }
             }
@@ -584,6 +1192,10 @@ impl ContainerRuntime {
     /// Teardown CNI networking for a pod
     /// Removes CNI configuration and deletes the network namespace
     async fn teardown_pod_network(&self, pod_name: &str) -> Result<()> {
+        // A host-network pod has no CNI attachment and no netns of its own.
+        if self.host_network_pods.lock().unwrap().contains(pod_name) {
+            return Ok(());
+        }
         info!("Tearing down CNI network for pod: {}", pod_name);
 
         let netns_name = format!("cni-{}", pod_name);
@@ -600,19 +1212,9 @@ impl ContainerRuntime {
         }
 
         // Delete network namespace
-        let output = Command::new("ip")
-            .args(["netns", "del", &netns_name])
-            .output()
-            .context("Failed to execute ip netns del command")?;
-
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            warn!(
-                "Failed to delete network namespace {}: {}",
-                netns_name, stderr
-            );
-        } else {
-            info!("Deleted network namespace: {}", netns_name);
+        match crate::netns::del(&netns_name) {
+            Err(e) => warn!("Failed to delete network namespace {}: {}", netns_name, e),
+            Ok(()) => info!("Deleted network namespace: {}", netns_name),
         }
 
         Ok(())
@@ -755,6 +1357,7 @@ impl ContainerRuntime {
 
     /// Start all containers for a pod
     pub async fn start_pod(&self, pod: &Pod) -> Result<()> {
+        validate_static_pod(pod)?;
         let pod_name = &pod.metadata.name;
         let namespace = pod.metadata.namespace.as_deref().unwrap_or("default");
 
@@ -771,51 +1374,6 @@ impl ContainerRuntime {
 
         info!("Starting pod: {}/{}", namespace, pod_name);
 
-        // Proactively remove any old exited containers for this pod.
-        // K8s does this in SyncPod before creating new containers.
-        // Without this, Docker returns 409 Conflict for container name reuse.
-        // K8s ref: pkg/kubelet/kuberuntime/kuberuntime_manager.go — SyncPod
-        if let Ok(containers) = self
-            .backend
-            .list_containers(ListContainersOptions {
-                all: true,
-                filters: {
-                    let mut f = std::collections::HashMap::new();
-                    f.insert("name".to_string(), vec![format!("^/{}", pod_name)]);
-                    f.insert(
-                        "status".to_string(),
-                        vec![
-                            "exited".to_string(),
-                            "dead".to_string(),
-                            "created".to_string(),
-                        ],
-                    );
-                    f
-                },
-            })
-            .await
-        {
-            // Remove old containers in parallel for faster cleanup
-            let remove_futures: Vec<_> = containers
-                .iter()
-                .filter_map(|c| c.id.as_ref())
-                .map(|id| {
-                    debug!("Removing old container {} for pod {}", id, pod_name);
-                    self.backend
-                        .remove_container(id, RemoveContainerOptions { force: true })
-                })
-                .collect();
-            let _ = futures_util::future::join_all(remove_futures).await;
-        }
-
-        // Create network namespace and setup CNI networking if enabled
-        // If CNI setup fails, netns_path will be None and we fall back to Podman networking
-        let netns_path = if self.use_cni {
-            self.setup_pod_network(pod_name).await
-        } else {
-            None
-        };
-
         // Ensure the pod has a kube-api-access volume for SA tokens.
         // Controllers that create pods directly in etcd bypass the API server's
         // admission controller, so the SA token volume may not be injected.
@@ -826,7 +1384,7 @@ impl ContainerRuntime {
                 .as_ref()
                 .map(|vols| vols.iter().any(|v| v.name.contains("kube-api-access")))
                 .unwrap_or(false);
-            if !has_sa_volume {
+            if !has_sa_volume && !static_pod(pod) {
                 // Add projected SA token volume
                 let sa_vol = rusternetes_common::resources::Volume {
                     name: "kube-api-access".to_string(),
@@ -847,6 +1405,7 @@ impl ContainerRuntime {
                             secret: None,
                             downward_api: None,
                             cluster_trust_bundle: None,
+                            pod_certificate: None,
                         }]),
                         default_mode: Some(0o644),
                     }),
@@ -878,8 +1437,66 @@ impl ContainerRuntime {
         }
         let pod = &pod_with_sa;
 
-        // Create volumes first (includes service account token volumes)
-        let volume_binds = self.create_pod_volumes(pod).await?;
+        // Create volumes first (includes service account token and projected volumes)
+        // before starting sandboxes or setting up pod networking so missing required
+        // projections (e.g. optional=false ClusterTrustBundle) fail fast with FailedMount.
+        let volume_binds = Box::pin(self.create_pod_volumes(pod)).await?;
+
+        // Proactively remove any old exited containers for this pod.
+        // K8s does this in SyncPod before creating new containers.
+        // Without this, Docker returns 409 Conflict for container name reuse.
+        // K8s ref: pkg/kubelet/kuberuntime/kuberuntime_manager.go — SyncPod
+        if let Ok(containers) = self
+            .backend
+            .list_containers(ListContainersOptions {
+                all: true,
+                filters: {
+                    let mut f = std::collections::HashMap::new();
+                    f.insert("name".to_string(), vec![format!("^/{}_", pod_name)]);
+                    f.insert(
+                        "status".to_string(),
+                        vec![
+                            "exited".to_string(),
+                            "dead".to_string(),
+                            "created".to_string(),
+                        ],
+                    );
+                    f
+                },
+            })
+            .await
+        {
+            // Remove old containers in parallel for faster cleanup
+            let remove_futures: Vec<_> = containers
+                .iter()
+                .filter_map(|c| c.id.as_ref())
+                .map(|id| {
+                    debug!("Removing old container {} for pod {}", id, pod_name);
+                    self.backend
+                        .remove_container(id, RemoveContainerOptions { force: true })
+                })
+                .collect();
+            let _ = futures_util::future::join_all(remove_futures).await;
+        }
+
+        // Create network namespace and setup CNI networking if enabled.
+        // A host-network pod uses the node's network and gets no CNI attachment.
+        let host_network = is_host_network(pod);
+        if host_network {
+            self.host_network_pods
+                .lock()
+                .unwrap()
+                .insert(pod_name.to_string());
+        }
+        let netns_path = if self.use_cni && !host_network {
+            Some(pod_network_ready(
+                self.setup_pod_network(pod).await,
+                namespace,
+                pod_name,
+            )?)
+        } else {
+            None
+        };
 
         // Flush volume directory to ensure files are visible to Docker containers.
         // Docker Desktop uses virtiofs which may cache writes. Instead of a global
@@ -895,7 +1512,9 @@ impl ContainerRuntime {
         // For non-CNI (Docker bridge) mode, we start a pause container first so we
         // can learn the pod's IP before creating real containers (which need the IP
         // in their environment for Downward API env vars like SONOBUOY_ADVERTISE_IP).
-        let mut pod_ip: Option<String> = if self.use_cni {
+        let mut pod_ip: Option<String> = if host_network && !self.backend.manages_pod_network() {
+            Some(node_internal_ip())
+        } else if self.use_cni {
             if let Some(cni) = &self.cni {
                 cni.get_container_ip(pod_name)
             } else {
@@ -910,6 +1529,9 @@ impl ContainerRuntime {
                     Some(ip)
                 }
                 Err(e) => {
+                    if self.backend.manages_pod_network() {
+                        return Err(e).context("Failed to start CRI pod sandbox");
+                    }
                     warn!(
                         "Failed to start pause container for pod {}: {}",
                         pod_name, e
@@ -1557,7 +2179,7 @@ impl ContainerRuntime {
                         let proto = port.protocol.as_deref().unwrap_or("TCP").to_lowercase();
                         let port_key = format!("{}/{}", port.container_port, proto);
                         exposed_ports.insert(port_key.clone(), HashMap::new());
-                        if let Some(host_port) = port.host_port {
+                        if let Some(host_port) = port.host_port.filter(|&hp| hp > 0) {
                             // Use the pod spec's hostIP if specified, otherwise 0.0.0.0.
                             // Different pods can bind the same port on different hostIPs.
                             // K8s ref: pkg/kubelet/cm/container_manager_linux.go
@@ -1568,19 +2190,22 @@ impl ContainerRuntime {
                             // for binding. This allows two pods with the same hostPort
                             // but different hostIPs (e.g., 127.0.0.1 vs 172.18.0.6) to
                             // coexist without conflict.
-                            let bind_ip = port.host_ip.as_deref().unwrap_or("0.0.0.0");
-                            let bind_ip = if bind_ip.is_empty() || bind_ip == "::" {
-                                "0.0.0.0"
+                            let bind_ip = if self.backend.manages_pod_network() {
+                                port.host_ip.as_deref().unwrap_or_default()
                             } else {
-                                bind_ip
+                                match port.host_ip.as_deref() {
+                                    Some(ip) if !ip.is_empty() && ip != "::" => ip,
+                                    _ => "0.0.0.0",
+                                }
                             };
-                            port_bindings.insert(
-                                port_key,
-                                Some(vec![PortBinding {
+                            port_bindings
+                                .entry(port_key)
+                                .or_default()
+                                .get_or_insert_with(Vec::new)
+                                .push(PortBinding {
                                     host_ip: Some(bind_ip.to_string()),
                                     host_port: Some(host_port.to_string()),
-                                }]),
-                            );
+                                });
                         }
                     }
                 }
@@ -1620,15 +2245,84 @@ impl ContainerRuntime {
             raw_hostname.to_string()
         };
 
-        // Ensure busybox image is available (critical for podman which may not auto-pull)
-        // Use IfNotPresent policy to avoid unnecessary pulls on every pod start
-        self.ensure_image("busybox:latest", Some("IfNotPresent"))
-            .await
-            .context("Failed to ensure busybox image for pause container")?;
+        let (sandbox, security) = if self.backend.manages_pod_network() {
+            let spec = pod
+                .spec
+                .as_ref()
+                .context("A CRI sandbox requires a pod spec")?;
+            let host_network = spec.host_network.unwrap_or(false);
+            let sandbox = SandboxConfig {
+                pod_name: pod_name.to_owned(),
+                namespace: pod
+                    .metadata
+                    .namespace
+                    .as_deref()
+                    .unwrap_or("default")
+                    .to_owned(),
+                uid: pod.metadata.uid.clone(),
+                annotations: pod.metadata.annotations.clone().unwrap_or_default(),
+                host_network,
+                host_ip: host_network.then(crate::kubelet::Kubelet::detect_internal_ip),
+                host_ipc: spec.host_ipc.unwrap_or(false),
+                host_pid: spec.host_pid.unwrap_or(false),
+                share_process_namespace: spec.share_process_namespace.unwrap_or(false),
+                privileged: spec
+                    .containers
+                    .iter()
+                    .chain(spec.init_containers.iter().flatten())
+                    .any(|c| {
+                        c.security_context
+                            .as_ref()
+                            .and_then(|sc| sc.privileged)
+                            .unwrap_or(false)
+                    }),
+            };
+            (Some(sandbox), spec.security_context.as_ref())
+        } else {
+            // A Docker-compatible runtime can refuse to create a container
+            // without the image. CRI-O pulls its own configured pause image.
+            self.ensure_image("busybox:latest", Some("IfNotPresent"))
+                .await
+                .context("Failed to ensure busybox image for pause container")?;
+            (None, None)
+        };
 
+        let dns = if is_coredns {
+            None
+        } else {
+            Some(DnsConfig::for_pod(
+                pod,
+                &self.cluster_dns,
+                &self.cluster_domain,
+            ))
+        };
+        let (dns, dns_search, dns_options) = match dns {
+            Some(dns) if sandbox.is_some() => {
+                (Some(dns.servers), Some(dns.searches), Some(dns.options))
+            }
+            // Docker-compatible runtimes may reject overrides in container
+            // network mode. Their app containers get a resolv.conf mount.
+            Some(dns) if !dns.servers.is_empty() => (Some(dns.servers), None, None),
+            _ => (None, None, None),
+        };
         let config = ContainerConfig {
-            image: Some("busybox:latest".to_string()),
-            cmd: Some(vec!["sleep".to_string(), "infinity".to_string()]),
+            image: sandbox.is_none().then(|| "busybox:latest".into()),
+            cmd: sandbox
+                .is_none()
+                .then(|| vec!["sleep".into(), "infinity".into()]),
+            sandbox,
+            user: security
+                .and_then(|sc| sc.run_as_user)
+                .map(|uid| uid.to_string()),
+            run_as_group: security.and_then(|sc| sc.run_as_group),
+            supplemental_groups: supplemental_groups(security),
+            selinux: security
+                .and_then(|sc| sc.se_linux_options.as_ref())
+                .map(selinux_config),
+            seccomp: security
+                .and_then(|sc| sc.seccomp_profile.as_ref())
+                .map(seccomp_config)
+                .transpose()?,
             hostname: Some(pause_hostname),
             exposed_ports: if exposed_ports.is_empty() {
                 None
@@ -1639,16 +2333,9 @@ impl ContainerRuntime {
                 network_mode: Some(self.network.clone()),
                 // Shareable IPC so app containers can join via ipc_mode=container:pause
                 ipc_mode: Some("shareable".to_string()),
-                dns: if is_coredns {
-                    None
-                } else {
-                    Some(vec![self.cluster_dns.clone()])
-                },
-                dns_options: if is_coredns {
-                    None
-                } else {
-                    Some(vec!["ndots:5".to_string()])
-                },
+                dns,
+                dns_search,
+                dns_options,
                 port_bindings: if port_bindings.is_empty() {
                     None
                 } else {
@@ -1839,6 +2526,19 @@ impl ContainerRuntime {
         };
         let init_statuses = self.get_init_container_statuses(&status_pod).await;
         if let Some(ref mut s) = status_pod.status {
+            if let Some(statuses) = &init_statuses {
+                let incomplete: Vec<_> = statuses
+                    .iter()
+                    .filter(|cs| !cs.ready)
+                    .map(|cs| cs.name.clone())
+                    .collect();
+                if !incomplete.is_empty() {
+                    s.conditions = Some(crate::kubelet::Kubelet::init_failed_pod_conditions(
+                        &incomplete,
+                        true,
+                    ));
+                }
+            }
             s.init_container_statuses = init_statuses;
             if let Some(r) = reason {
                 s.reason = Some(r.to_string());
@@ -1907,13 +2607,92 @@ impl ContainerRuntime {
         }
     }
 
+    /// A container restart reuses the pod's mounts. Do not rewrite a projected
+    /// file (or recursively chmod a writable volume) while another container
+    /// is still using it.
+    pub async fn existing_volume_paths(&self, pod: &Pod) -> Result<HashMap<String, String>> {
+        validate_static_pod(pod)?;
+        let mut paths = HashMap::new();
+        for volume in pod
+            .spec
+            .as_ref()
+            .and_then(|s| s.volumes.as_ref())
+            .into_iter()
+            .flatten()
+        {
+            let path = if let Some(image) = &volume.image {
+                self.resolve_image_volume(image, false).await?
+            } else if is_data_volume(volume) {
+                let path = self.data_volume_path(pod, volume)?;
+                anyhow::ensure!(path.is_dir(), "Missing pod data volume: {}", volume.name);
+                path.to_string_lossy().into_owned()
+            } else {
+                self.create_volume(pod, volume).await?
+            };
+            paths.insert(volume.name.clone(), path);
+        }
+        Ok(paths)
+    }
+
+    fn pod_certificates_dir(&self, pod_name: &str, uid: Option<&str>) -> Result<PathBuf> {
+        let mut path = Path::new(&self.volumes_base_path)
+            .join(".pod-certificates")
+            .join(volume_component(pod_name)?);
+        if let Some(uid) = uid {
+            path.push(volume_component(uid)?);
+        }
+        Ok(path)
+    }
+
+    fn data_volume_path(
+        &self,
+        pod: &Pod,
+        volume: &rusternetes_common::resources::Volume,
+    ) -> Result<PathBuf> {
+        let name = volume_component(&volume.name)?;
+        if volume
+            .projected
+            .iter()
+            .flat_map(|p| p.sources.iter().flatten())
+            .any(|source| source.pod_certificate.is_some())
+        {
+            return Ok(self
+                .pod_certificates_dir(&pod.metadata.name, Some(&pod.metadata.uid))?
+                .join(name));
+        }
+        Ok(Path::new(&self.volumes_base_path)
+            .join(volume_component(&pod.metadata.name)?)
+            .join(name))
+    }
+
     /// Create volumes for a pod and return volume bindings for containers
     pub async fn create_pod_volumes(&self, pod: &Pod) -> Result<HashMap<String, String>> {
+        validate_static_pod(pod)?;
+        validate_volume_label_policy(pod)?;
+        let spec = pod.spec.as_ref().unwrap();
         let mut volume_paths = HashMap::new();
 
-        if let Some(volumes) = &pod.spec.as_ref().unwrap().volumes {
+        if let Some(volumes) = &spec.volumes {
             for volume in volumes {
-                let volume_path = self.create_volume(pod, volume).await?;
+                let volume_path = match self.create_volume(pod, volume).await {
+                    Ok(path) => path,
+                    Err(error) => {
+                        self.record_failed_mount(pod, &volume.name, &error).await;
+                        return Err(error.context(format!("FailedMount: volume {:?}", volume.name)));
+                    }
+                };
+                #[cfg(unix)]
+                if is_data_volume(volume) {
+                    let fs_group = spec
+                        .security_context
+                        .as_ref()
+                        .and_then(|sc| sc.fs_group)
+                        .map(u32::try_from)
+                        .transpose()
+                        .context("Invalid fsGroup")?;
+                    set_data_volume_permissions(Path::new(&volume_path), fs_group)
+                        .with_context(|| format!("Set permissions for volume {}", volume.name))?;
+                }
                 volume_paths.insert(volume.name.clone(), volume_path);
             }
         }
@@ -1931,7 +2710,13 @@ impl ContainerRuntime {
             .and_then(|s| s.security_context.as_ref())
             .and_then(|sc| sc.fs_group)
         {
-            for path in volume_paths.values() {
+            for volume in spec
+                .volumes
+                .iter()
+                .flatten()
+                .filter(|v| !is_data_volume(v) && v.image.is_none())
+            {
+                let path = &volume_paths[&volume.name];
                 #[cfg(target_os = "linux")]
                 apply_fsgroup_permissions(std::path::Path::new(path), {
                     let gid = u32::try_from(fs_group).context("fsGroup must be a valid GID")?;
@@ -1965,6 +2750,85 @@ impl ContainerRuntime {
         Ok(volume_paths)
     }
 
+    async fn record_failed_mount(&self, pod: &Pod, volume: &str, error: &anyhow::Error) {
+        use rusternetes_common::resources::{Event, EventType, ObjectReference};
+        let Some(storage) = &self.storage else {
+            return;
+        };
+
+        let namespace = pod.metadata.namespace.as_deref().unwrap_or("default");
+        let reference = ObjectReference {
+            kind: Some("Pod".into()),
+            namespace: Some(namespace.into()),
+            name: Some(pod.metadata.name.clone()),
+            uid: Some(pod.metadata.uid.clone()),
+            api_version: Some("v1".into()),
+            ..Default::default()
+        };
+        let name = format!("failedmount.{}", pod.metadata.uid);
+        let mut event = Event::new(
+            name.clone(),
+            namespace.into(),
+            reference,
+            "FailedMount".into(),
+            format!("MountVolume.SetUp failed for volume {volume:?}: {error:#}"),
+            EventType::Warning,
+        );
+        event.source.component = "kubelet".into();
+        event.source.host = pod.spec.as_ref().and_then(|spec| spec.node_name.clone());
+        let key = build_key("events", Some(namespace), &name);
+
+        match storage.get::<Event>(&key).await {
+            Ok(previous) => {
+                event.metadata = previous.metadata;
+                event.first_timestamp = previous.first_timestamp;
+                event.count = previous.count.saturating_add(1);
+                let _ = storage.update(&key, &event).await;
+            }
+            Err(rusternetes_common::Error::NotFound(_)) => {
+                let _ = storage.create(&key, &event).await;
+            }
+            Err(error) => warn!(%error, "Unable to read FailedMount event"),
+        }
+    }
+
+    async fn resolve_image_volume(
+        &self,
+        source: &rusternetes_common::resources::ImageVolumeSource,
+        prepare: bool,
+    ) -> Result<String> {
+        anyhow::ensure!(
+            self.backend.manages_pod_network(),
+            "Image volumes require a CRI runtime with image mount support"
+        );
+        let image = source
+            .reference
+            .as_deref()
+            .context("Missing image volume reference")?;
+        let image = self.normalize_image_name(image);
+
+        if prepare {
+            let policy = source.pull_policy.as_deref().unwrap_or_else(|| {
+                let last = image.rsplit('/').next().unwrap_or(&image);
+                if !last.contains('@') && (!last.contains(':') || last.ends_with(":latest")) {
+                    "Always"
+                } else {
+                    "IfNotPresent"
+                }
+            });
+            if policy != "Never" {
+                self.ensure_image(&image, Some(policy)).await?;
+            }
+        }
+
+        self.backend
+            .inspect_image(&image)
+            .await?
+            .id
+            .filter(|id| !id.is_empty())
+            .context("Image volume has no local image ID")
+    }
+
     /// Resync projected/secret/configmap volumes for a running pod.
     /// Re-reads source data from storage and updates volume files if changed.
     pub async fn resync_volumes<S: rusternetes_storage::Storage>(
@@ -1972,6 +2836,14 @@ impl ContainerRuntime {
         pod: &Pod,
         storage: &S,
     ) -> Result<()> {
+        validate_static_pod(pod)?;
+        let group = pod
+            .spec
+            .as_ref()
+            .and_then(|s| s.security_context.as_ref())
+            .and_then(|s| s.fs_group)
+            .map(u32::try_from)
+            .transpose()?;
         let pod_name = &pod.metadata.name;
         let namespace = pod.metadata.namespace.as_deref().unwrap_or("default");
 
@@ -2010,7 +2882,14 @@ impl ContainerRuntime {
                                         {
                                             let _ = std::fs::create_dir_all(parent);
                                         }
-                                        let _ = std::fs::write(&file_path, v);
+                                        publish_data_file(
+                                            &file_path,
+                                            v,
+                                            item.mode
+                                                .or(secret_source.default_mode)
+                                                .unwrap_or(0o644),
+                                            group,
+                                        )?;
                                     }
                                 }
                             } else {
@@ -2024,7 +2903,12 @@ impl ContainerRuntime {
                                             continue;
                                         }
                                     }
-                                    let _ = std::fs::write(&file_path, v);
+                                    publish_data_file(
+                                        &file_path,
+                                        v,
+                                        secret_source.default_mode.unwrap_or(0o644),
+                                        group,
+                                    )?;
                                 }
                             }
                         }
@@ -2075,7 +2959,12 @@ impl ContainerRuntime {
                                         {
                                             let _ = std::fs::create_dir_all(parent);
                                         }
-                                        let _ = std::fs::write(&file_path, value);
+                                        publish_data_file(
+                                            &file_path,
+                                            value,
+                                            item.mode.or(cm_source.default_mode).unwrap_or(0o644),
+                                            group,
+                                        )?;
                                     } else if let Some(value) =
                                         cm.binary_data.as_ref().and_then(|d| d.get(&item.key))
                                     {
@@ -2090,7 +2979,12 @@ impl ContainerRuntime {
                                         {
                                             let _ = std::fs::create_dir_all(parent);
                                         }
-                                        let _ = std::fs::write(&file_path, value);
+                                        publish_data_file(
+                                            &file_path,
+                                            value,
+                                            item.mode.or(cm_source.default_mode).unwrap_or(0o644),
+                                            group,
+                                        )?;
                                     }
                                 }
                             } else {
@@ -2103,7 +2997,12 @@ impl ContainerRuntime {
                                                 continue;
                                             }
                                         }
-                                        let _ = std::fs::write(&file_path, v);
+                                        publish_data_file(
+                                            &file_path,
+                                            v,
+                                            cm_source.default_mode.unwrap_or(0o644),
+                                            group,
+                                        )?;
                                     }
                                 }
                                 // Mount all keys from binaryData
@@ -2115,7 +3014,12 @@ impl ContainerRuntime {
                                                 continue;
                                             }
                                         }
-                                        let _ = std::fs::write(&file_path, v);
+                                        publish_data_file(
+                                            &file_path,
+                                            v,
+                                            cm_source.default_mode.unwrap_or(0o644),
+                                            group,
+                                        )?;
                                     }
                                 }
                             }
@@ -2125,13 +3029,53 @@ impl ContainerRuntime {
                 // Resync projected volumes (may contain configmap/secret projections)
                 if let Some(projected) = &volume.projected {
                     if let Some(sources) = &projected.sources {
-                        let volume_dir =
-                            format!("{}/{}/{}", self.volumes_base_path, pod_name, volume.name);
+                        let volume_dir = self
+                            .data_volume_path(pod, volume)?
+                            .to_string_lossy()
+                            .into_owned();
                         // Track expected files so we can delete stale ones
                         let mut expected_files: std::collections::HashSet<String> =
                             std::collections::HashSet::new();
 
-                        for source in sources {
+                        for (index, source) in sources.iter().enumerate() {
+                            if let Some(bundle) = &source.cluster_trust_bundle {
+                                let path = projection_path(&volume_dir, &bundle.path)?;
+                                expected_files.insert(path.clone());
+                                match trust_bundle::contents(storage, bundle).await {
+                                    Ok(data) => publish_data_file(
+                                        &path,
+                                        data,
+                                        projected.default_mode.unwrap_or(0o644),
+                                        group,
+                                    )?,
+                                    Err(error) => {
+                                        warn!(%error, "Unable to refresh ClusterTrustBundle at {path}");
+                                    }
+                                }
+                            }
+
+                            if let Some(cert) = &source.pod_certificate {
+                                for path in cert.paths().into_iter().flatten() {
+                                    expected_files.insert(projection_path(&volume_dir, path)?);
+                                }
+                                if let Err(error) = self
+                                    .pod_certificates
+                                    .project(
+                                        storage,
+                                        pod,
+                                        volume,
+                                        index,
+                                        cert,
+                                        &volume_dir,
+                                        projected.default_mode,
+                                        group,
+                                    )
+                                    .await
+                                {
+                                    debug!(%error, "Unable to refresh pod certificate for {pod_name}");
+                                }
+                            }
+
                             if let Some(cm_proj) = &source.config_map {
                                 if let Some(cm_name) = &cm_proj.name {
                                     let key = rusternetes_storage::build_key(
@@ -2164,7 +3108,14 @@ impl ContainerRuntime {
                                                     {
                                                         let _ = std::fs::create_dir_all(parent);
                                                     }
-                                                    let _ = std::fs::write(&file_path, value);
+                                                    publish_data_file(
+                                                        &file_path,
+                                                        value,
+                                                        item.mode
+                                                            .or(projected.default_mode)
+                                                            .unwrap_or(0o644),
+                                                        group,
+                                                    )?;
                                                 }
                                             }
                                         } else if let Some(data) = &cm.data {
@@ -2179,7 +3130,12 @@ impl ContainerRuntime {
                                                         continue;
                                                     }
                                                 }
-                                                let _ = std::fs::write(&file_path, v);
+                                                publish_data_file(
+                                                    &file_path,
+                                                    v,
+                                                    projected.default_mode.unwrap_or(0o644),
+                                                    group,
+                                                )?;
                                             }
                                         }
                                     }
@@ -2197,24 +3153,90 @@ impl ContainerRuntime {
                                         .await
                                     {
                                         if let Some(data) = &secret.data {
-                                            for (k, v) in data {
-                                                let file_path = format!("{}/{}", volume_dir, k);
-                                                expected_files.insert(file_path.clone());
-                                                if let Ok(existing) = std::fs::read(&file_path) {
-                                                    if existing == *v {
-                                                        continue;
+                                            if let Some(items) = &sec_proj.items {
+                                                for item in items {
+                                                    if let Some(value) = data.get(&item.key) {
+                                                        let path =
+                                                            format!("{volume_dir}/{}", item.path);
+                                                        publish_data_file(
+                                                            &path,
+                                                            value,
+                                                            item.mode
+                                                                .or(projected.default_mode)
+                                                                .unwrap_or(0o644),
+                                                            group,
+                                                        )?;
+                                                        expected_files.insert(path);
                                                     }
                                                 }
-                                                let _ = std::fs::write(&file_path, v);
+                                            } else {
+                                                for (k, v) in data {
+                                                    let file_path = format!("{}/{}", volume_dir, k);
+                                                    expected_files.insert(file_path.clone());
+                                                    if let Ok(existing) = std::fs::read(&file_path)
+                                                    {
+                                                        if existing == *v {
+                                                            continue;
+                                                        }
+                                                    }
+                                                    publish_data_file(
+                                                        &file_path,
+                                                        v,
+                                                        projected.default_mode.unwrap_or(0o644),
+                                                        group,
+                                                    )?;
+                                                }
                                             }
                                         }
                                     }
                                 }
                             }
-                            // ServiceAccountToken projection resync — preserve the token file
+                            // ServiceAccountToken projection resync — rotate before expiration
                             if let Some(sa_token) = &source.service_account_token {
                                 let file_path = format!("{}/{}", volume_dir, sa_token.path);
-                                expected_files.insert(file_path);
+                                expected_files.insert(file_path.clone());
+                                let expiration_seconds =
+                                    sa_token.expiration_seconds.unwrap_or(3600);
+                                if projected_token_needs_refresh(&file_path, expiration_seconds) {
+                                    let sa_name = pod
+                                        .spec
+                                        .as_ref()
+                                        .and_then(|s| s.service_account_name.as_deref())
+                                        .unwrap_or("default");
+                                    let audiences = match &sa_token.audience {
+                                        Some(aud) => vec![aud.clone()],
+                                        None => vec!["rusternetes".to_string()],
+                                    };
+                                    match self
+                                        .mint_service_account_token(
+                                            pod,
+                                            namespace,
+                                            sa_name,
+                                            audiences,
+                                            expiration_seconds,
+                                        )
+                                        .await
+                                    {
+                                        Ok(token) => {
+                                            publish_data_file(
+                                                &file_path,
+                                                &token,
+                                                projected.default_mode.unwrap_or(0o644),
+                                                group,
+                                            )?;
+                                            info!(
+                                                "Refreshed projected service account token for pod {}/{}",
+                                                namespace, pod_name
+                                            );
+                                        }
+                                        Err(error) => {
+                                            warn!(
+                                                %error,
+                                                "Unable to refresh projected service account token for {namespace}/{pod_name}"
+                                            );
+                                        }
+                                    }
+                                }
                             }
                             // DownwardAPI projection resync
                             if let Some(downward_api) = &source.downward_api {
@@ -2238,7 +3260,12 @@ impl ContainerRuntime {
                                                 continue;
                                             }
                                         }
-                                        let _ = std::fs::write(&file_path, &value);
+                                        publish_data_file(
+                                            &file_path,
+                                            &value,
+                                            item.mode.or(projected.default_mode).unwrap_or(0o644),
+                                            group,
+                                        )?;
                                     }
                                 }
                             }
@@ -2279,7 +3306,12 @@ impl ContainerRuntime {
                                     continue;
                                 }
                             }
-                            let _ = std::fs::write(&file_path, &value);
+                            publish_data_file(
+                                &file_path,
+                                &value,
+                                item.mode.or(downward_api.default_mode).unwrap_or(0o644),
+                                group,
+                            )?;
                         }
                     }
                 }
@@ -2387,6 +3419,10 @@ impl ContainerRuntime {
         let pod_name = &pod.metadata.name;
         let namespace = pod.metadata.namespace.as_deref().unwrap_or("default");
 
+        if let Some(image) = &volume.image {
+            return self.resolve_image_volume(image, true).await;
+        }
+
         // EmptyDir: create a directory on the shared volumes path.
         // K8s ref: pkg/volume/emptydir/empty_dir.go — setupDir() sets mode 0777.
         // Note: host bind mounts through virtiofs (Podman Machine / Docker Desktop)
@@ -2396,7 +3432,24 @@ impl ContainerRuntime {
         // ensures the directory exists with mode 0o777 and idempotently re-chmods even
         // when the directory pre-exists from a prior run.
         if volume.empty_dir.is_some() {
-            let volume_dir = format!("{}/{}/{}", self.volumes_base_path, pod_name, volume.name);
+            let mut base = PathBuf::from(&self.volumes_base_path).join(volume_component(pod_name)?);
+            #[cfg(target_os = "linux")]
+            if self.backend.manages_pod_network()
+                && volume
+                    .empty_dir
+                    .as_ref()
+                    .and_then(|ed| ed.medium.as_deref())
+                    == Some("Memory")
+            {
+                base = memory_volume_root()?
+                    .join(pod_name)
+                    .join(volume_component(namespace)?)
+                    .join(volume_component(&pod.metadata.uid)?);
+            }
+            let volume_dir = base
+                .join(volume_component(&volume.name)?)
+                .to_string_lossy()
+                .into_owned();
             setup_emptydir_dir(&volume_dir).context("Failed to create emptyDir volume")?;
             info!("Created emptyDir volume {} at {}", volume.name, volume_dir);
             return Ok(volume_dir);
@@ -2440,10 +3493,6 @@ impl ContainerRuntime {
 
             // Determine the default file mode: spec defaultMode, or 0644 (Kubernetes default)
             let cm_default_mode = configmap_source.default_mode.unwrap_or(0o644);
-
-            // Compute final directory permissions (will be applied after files are written)
-            #[cfg(unix)]
-            let cm_dir_mode = cm_default_mode as u32 | 0o111;
 
             match configmap_result {
                 Ok(configmap) => {
@@ -2552,17 +3601,6 @@ impl ContainerRuntime {
                 }
             }
 
-            // Set directory permissions after files are written so that restrictive
-            // defaultMode values don't prevent file creation.
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(
-                    &volume_dir,
-                    std::fs::Permissions::from_mode(cm_dir_mode),
-                )?;
-            }
-
             info!("Created ConfigMap volume {} at {}", volume.name, volume_dir);
             return Ok(volume_dir);
         }
@@ -2591,64 +3629,15 @@ impl ContainerRuntime {
                     .as_ref()
                     .and_then(|s| s.service_account_name.as_deref())
                     .unwrap_or("default");
-                let sa_key = build_key("serviceaccounts", Some(namespace), sa_name);
-                let sa_uid = storage
-                    .get::<serde_json::Value>(&sa_key)
-                    .await
-                    .ok()
-                    .and_then(|v| {
-                        v.pointer("/metadata/uid")
-                            .and_then(|u| u.as_str())
-                            .map(|s| s.to_string())
-                    })
-                    .unwrap_or_default();
-                let node_name = pod.spec.as_ref().and_then(|s| s.node_name.clone());
-                let node_uid = if let Some(ref nn) = node_name {
-                    let node_key = build_key("nodes", None::<&str>, nn);
-                    storage
-                        .get::<serde_json::Value>(&node_key)
-                        .await
-                        .ok()
-                        .and_then(|v| {
-                            v.pointer("/metadata/uid")
-                                .and_then(|u| u.as_str())
-                                .map(|s| s.to_string())
-                        })
-                } else {
-                    None
-                };
-                let now = chrono::Utc::now();
-                let claims = rusternetes_common::auth::ServiceAccountClaims {
-                    sub: format!("system:serviceaccount:{}:{}", namespace, sa_name),
-                    namespace: namespace.to_string(),
-                    uid: sa_uid.clone(),
-                    iat: now.timestamp(),
-                    exp: (now + chrono::Duration::hours(1)).timestamp(),
-                    iss: "https://kubernetes.default.svc.cluster.local".to_string(),
-                    aud: vec!["rusternetes".to_string()],
-                    kubernetes: Some(rusternetes_common::auth::KubernetesClaims {
-                        namespace: namespace.to_string(),
-                        svcacct: rusternetes_common::auth::KubeRef {
-                            name: sa_name.to_string(),
-                            uid: sa_uid,
-                        },
-                        pod: Some(rusternetes_common::auth::KubeRef {
-                            name: pod_name.to_string(),
-                            uid: pod.metadata.uid.clone(),
-                        }),
-                        node: node_name
-                            .as_ref()
-                            .map(|nn| rusternetes_common::auth::KubeRef {
-                                name: nn.clone(),
-                                uid: node_uid.clone().unwrap_or_default(),
-                            }),
-                    }),
-                    pod_name: Some(pod_name.to_string()),
-                    pod_uid: Some(pod.metadata.uid.clone()),
-                    node_name,
-                    node_uid,
-                };
-                self.token_manager.generate_token(claims).ok()
+                self.mint_service_account_token(
+                    pod,
+                    namespace,
+                    sa_name,
+                    vec!["rusternetes".to_string()],
+                    3600,
+                )
+                .await
+                .ok()
             } else {
                 None
             };
@@ -2660,10 +3649,6 @@ impl ContainerRuntime {
             let volume_dir = format!("{}/{}/{}", self.volumes_base_path, pod_name, volume.name);
             std::fs::create_dir_all(&volume_dir)
                 .context("Failed to create Secret volume directory")?;
-
-            // Compute final directory permissions (will be applied after files are written)
-            #[cfg(unix)]
-            let secret_dir_mode = secret_source.default_mode.unwrap_or(0o644) as u32 | 0o111;
 
             let secret = match secret_result {
                 Ok(s) => Some(s),
@@ -2785,42 +3770,20 @@ impl ContainerRuntime {
                     .unwrap_or(false);
 
                 if !has_ca_cert {
-                    // Inject ca.crt from the cluster CA certificate
-                    // Try multiple locations: environment variable, volumes/_certs, then fallback to .rusternetes/certs
-                    let ca_cert_source = std::env::var("CA_CERT_PATH").unwrap_or_else(|_| {
-                        // First try volumes/_certs (accessible from kubelet container)
-                        let volumes_cert_path = format!("{}/_certs/ca.crt", self.volumes_base_path);
-                        if std::path::Path::new(&volumes_cert_path).exists() {
-                            volumes_cert_path
-                        } else {
-                            // Fallback to .rusternetes/certs (for host-based kubelet)
-                            format!(
-                                "{}/.rusternetes/certs/ca.crt",
-                                std::env::var("HOME").unwrap_or_else(|_| "/root".to_string())
-                            )
-                        }
-                    });
-
                     let ca_path = format!("{}/ca.crt", volume_dir);
-                    if let Ok(ca_content) = std::fs::read(&ca_cert_source) {
+                    if let Some(ca_content) = self.read_cluster_ca_cert(namespace).await {
                         std::fs::write(&ca_path, ca_content)
                             .context("Failed to write CA certificate")?;
-                        info!("Injected CA certificate into service account secret volume at {} (from {})", ca_path, ca_cert_source);
+                        info!(
+                            "Injected CA certificate into service account secret volume at {}",
+                            ca_path
+                        );
                     } else {
-                        warn!("CA certificate not found at {}, pods may not be able to verify API server", ca_cert_source);
+                        warn!(
+                            "CA certificate not found, pods may not be able to verify API server"
+                        );
                     }
                 }
-            }
-
-            // Set directory permissions after files are written so that restrictive
-            // defaultMode values (e.g., 0o400) don't prevent file creation.
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(
-                    &volume_dir,
-                    std::fs::Permissions::from_mode(secret_dir_mode),
-                )?;
             }
 
             info!("Created Secret volume {} at {}", volume.name, volume_dir);
@@ -2862,6 +3825,11 @@ impl ContainerRuntime {
                 .get(&pv_key)
                 .await
                 .with_context(|| format!("PersistentVolume {} not found", pv_name))?;
+
+            if pv.spec.csi.is_some() && pv.spec.host_path.is_none() {
+                let read_only = pvc_source.read_only.unwrap_or(false);
+                return self.mount_pv_csi(pod, &volume.name, &pv, read_only).await;
+            }
 
             // Get the host path from the PV
             let path = if let Some(hp) = &pv.spec.host_path {
@@ -2955,19 +3923,9 @@ impl ContainerRuntime {
             return Ok(volume_dir);
         }
 
-        // CSI: ephemeral inline volume (handled by external CSI driver)
-        if let Some(_csi) = &volume.csi {
-            // CSI ephemeral inline volumes are managed by the CSI driver via the kubelet CSI plugin
-            // For conformance, we create a placeholder directory and rely on the CSI driver to populate it
-            let volume_dir = format!("{}/{}/{}", self.volumes_base_path, pod_name, volume.name);
-            std::fs::create_dir_all(&volume_dir)
-                .context("Failed to create CSI volume directory")?;
-
-            info!(
-                "Created CSI ephemeral volume {} at {} (managed by CSI driver)",
-                volume.name, volume_dir
-            );
-            return Ok(volume_dir);
+        // CSI: ephemeral inline volume, published by the node's CSI driver
+        if let Some(csi) = &volume.csi {
+            return self.mount_inline_csi(pod, &volume.name, csi).await;
         }
 
         // Ephemeral: generic ephemeral volume with PVC template
@@ -3038,6 +3996,10 @@ impl ContainerRuntime {
                         )
                     })?;
 
+                    if pv.spec.csi.is_some() && pv.spec.host_path.is_none() {
+                        return self.mount_pv_csi(pod, &volume.name, &pv, false).await;
+                    }
+
                     let path = if let Some(hp) = &pv.spec.host_path {
                         hp.path.clone()
                     } else {
@@ -3062,21 +4024,65 @@ impl ContainerRuntime {
 
         // Projected: combine multiple volume sources (configMap, secret, downwardAPI, serviceAccountToken) into one directory
         if let Some(projected) = &volume.projected {
-            let volume_dir = format!("{}/{}/{}", self.volumes_base_path, pod_name, volume.name);
+            if projected
+                .sources
+                .iter()
+                .flatten()
+                .any(|source| source.pod_certificate.is_some())
+            {
+                let root = Path::new(&self.volumes_base_path).join(".pod-certificates");
+                std::fs::create_dir_all(&root)?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700))?;
+                }
+            }
+
+            let volume_dir = self
+                .data_volume_path(pod, volume)?
+                .to_string_lossy()
+                .into_owned();
             std::fs::create_dir_all(&volume_dir)
                 .context("Failed to create projected volume directory")?;
 
             // Determine the default file mode: spec defaultMode, or 0644 (Kubernetes default)
             let proj_default_mode = projected.default_mode.unwrap_or(0o644);
 
-            // Compute final directory permissions (will be applied after files are written)
-            #[cfg(unix)]
-            let proj_dir_mode = proj_default_mode as u32 | 0o111;
-
             if let Some(sources) = &projected.sources {
                 let storage = self.storage.as_ref();
 
-                for source in sources {
+                for (index, source) in sources.iter().enumerate() {
+                    if let Some(bundle) = &source.cluster_trust_bundle {
+                        let storage = storage.context("ClusterTrustBundle requires storage")?;
+                        let data = trust_bundle::contents(storage.as_ref(), bundle).await?;
+                        let path = projection_path(&volume_dir, &bundle.path)?;
+                        publish_data_file(&path, data, proj_default_mode, None)?;
+                    }
+
+                    if let Some(cert) = &source.pod_certificate {
+                        let storage = storage.context("PodCertificate requires storage")?;
+                        let group = pod
+                            .spec
+                            .as_ref()
+                            .and_then(|spec| spec.security_context.as_ref())
+                            .and_then(|security| security.fs_group)
+                            .map(u32::try_from)
+                            .transpose()?;
+                        self.pod_certificates
+                            .project(
+                                storage.as_ref(),
+                                pod,
+                                volume,
+                                index,
+                                cert,
+                                &volume_dir,
+                                projected.default_mode,
+                                group,
+                            )
+                            .await?;
+                    }
+
                     // ConfigMap projection
                     if let Some(cm_proj) = &source.config_map {
                         if let Some(cm_name) = &cm_proj.name {
@@ -3272,70 +4278,21 @@ impl ContainerRuntime {
                             .as_ref()
                             .and_then(|s| s.service_account_name.as_deref())
                             .unwrap_or("default");
-                        let sa_uid = if let Some(storage) = storage {
-                            let sa_key = build_key("serviceaccounts", Some(namespace), sa_name);
-                            match storage
-                                .get::<rusternetes_common::resources::ServiceAccount>(&sa_key)
-                                .await
-                            {
-                                Ok(sa) => sa.metadata.uid.clone(),
-                                Err(_) => String::new(),
-                            }
-                        } else {
-                            String::new()
-                        };
                         let expiration_seconds = sa_token.expiration_seconds.unwrap_or(3600);
-                        let now = chrono::Utc::now();
-                        let exp = now.timestamp() + expiration_seconds;
                         let mut audiences = vec!["rusternetes".to_string()];
                         if let Some(ref aud) = sa_token.audience {
                             audiences = vec![aud.clone()];
                         }
-                        let node_name = pod.spec.as_ref().and_then(|s| s.node_name.clone());
-                        let node_uid = if let (Some(ref nn), Some(st)) = (&node_name, storage) {
-                            let node_key = build_key("nodes", None::<&str>, nn);
-                            st.get::<serde_json::Value>(&node_key)
-                                .await
-                                .ok()
-                                .and_then(|v| {
-                                    v.pointer("/metadata/uid")
-                                        .and_then(|u| u.as_str())
-                                        .map(|s| s.to_string())
-                                })
-                        } else {
-                            None
-                        };
-                        let claims = rusternetes_common::auth::ServiceAccountClaims {
-                            sub: format!("system:serviceaccount:{}:{}", namespace, sa_name),
-                            namespace: namespace.to_string(),
-                            uid: sa_uid.clone(),
-                            iat: now.timestamp(),
-                            exp,
-                            iss: "https://kubernetes.default.svc.cluster.local".to_string(),
-                            aud: audiences,
-                            kubernetes: Some(rusternetes_common::auth::KubernetesClaims {
-                                namespace: namespace.to_string(),
-                                svcacct: rusternetes_common::auth::KubeRef {
-                                    name: sa_name.to_string(),
-                                    uid: sa_uid,
-                                },
-                                pod: Some(rusternetes_common::auth::KubeRef {
-                                    name: pod_name.clone(),
-                                    uid: pod.metadata.uid.clone(),
-                                }),
-                                node: node_name.as_ref().map(|nn| {
-                                    rusternetes_common::auth::KubeRef {
-                                        name: nn.clone(),
-                                        uid: node_uid.clone().unwrap_or_default(),
-                                    }
-                                }),
-                            }),
-                            pod_name: Some(pod_name.clone()),
-                            pod_uid: Some(pod.metadata.uid.clone()),
-                            node_name,
-                            node_uid,
-                        };
-                        let token = match self.token_manager.generate_token(claims) {
+                        let token = match self
+                            .mint_service_account_token(
+                                pod,
+                                namespace,
+                                sa_name,
+                                audiences,
+                                expiration_seconds,
+                            )
+                            .await
+                        {
                             Ok(t) => t,
                             Err(e) => {
                                 warn!(
@@ -3356,17 +4313,6 @@ impl ContainerRuntime {
                         }
                     }
                 }
-            }
-
-            // Set directory permissions after files are written so that restrictive
-            // defaultMode values don't prevent file creation.
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(
-                    &volume_dir,
-                    std::fs::Permissions::from_mode(proj_dir_mode),
-                )?;
             }
 
             info!("Created projected volume {} at {}", volume.name, volume_dir);
@@ -3393,6 +4339,236 @@ impl ContainerRuntime {
         std::fs::create_dir_all(&volume_dir)
             .context("Failed to create fallback volume directory")?;
         Ok(volume_dir)
+    }
+
+    /// Publish an inline (ephemeral) CSI volume into the pod volume directory.
+    async fn mount_inline_csi(
+        &self,
+        pod: &Pod,
+        volume_name: &str,
+        csi: &rusternetes_common::resources::csi::CSIVolumeSource,
+    ) -> Result<String> {
+        use crate::csi::proto::csi::v1::volume_capability::access_mode::Mode;
+        let namespace = pod.metadata.namespace.as_deref().unwrap_or("default");
+        let mut volume_context = csi.volume_attributes.clone().unwrap_or_default();
+        if self.csi_pod_info_on_mount(&csi.driver).await {
+            volume_context.extend(Self::csi_pod_info(pod));
+            volume_context.insert(crate::csi::CTX_EPHEMERAL.to_string(), "true".to_string());
+        }
+        let publish_secrets = match csi
+            .node_publish_secret_ref
+            .as_ref()
+            .and_then(|r| r.name.as_deref())
+        {
+            Some(name) => self.csi_secret(namespace, name).await?,
+            None => HashMap::new(),
+        };
+        let req = crate::csi::MountRequest {
+            driver: csi.driver.clone(),
+            volume_handle: crate::csi::ephemeral_volume_handle(&pod.metadata.uid, volume_name),
+            volume_dir: PathBuf::from(format!(
+                "{}/{}/{}",
+                self.volumes_base_path, pod.metadata.name, volume_name
+            )),
+            read_only: csi.read_only.unwrap_or(false),
+            access_type: crate::csi::AccessType::Mount {
+                fs_type: csi.fs_type.clone().unwrap_or_default(),
+                mount_flags: Vec::new(),
+            },
+            access_mode: Mode::SingleNodeWriter,
+            volume_context,
+            publish_context: HashMap::new(),
+            stage_secrets: HashMap::new(),
+            publish_secrets,
+            ephemeral: true,
+        };
+        let path = self.csi.mount_volume(&req).await?;
+        Ok(path.to_string_lossy().into_owned())
+    }
+
+    /// Stage and publish a CSI-backed PersistentVolume for a pod.
+    async fn mount_pv_csi(
+        &self,
+        pod: &Pod,
+        volume_name: &str,
+        pv: &PersistentVolume,
+        claim_read_only: bool,
+    ) -> Result<String> {
+        use crate::csi::proto::csi::v1::volume_capability::access_mode::Mode;
+        use rusternetes_common::resources::volume::{
+            PersistentVolumeAccessMode, PersistentVolumeMode,
+        };
+        let csi = pv
+            .spec
+            .csi
+            .as_ref()
+            .context("PersistentVolume has no CSI source")?;
+        let pv_name = &pv.metadata.name;
+        let volume_handle = csi
+            .volume_handle
+            .clone()
+            .filter(|h| !h.is_empty())
+            .with_context(|| format!("CSI PersistentVolume {} has no volumeHandle", pv_name))?;
+
+        let mut volume_context = csi.volume_attributes.clone().unwrap_or_default();
+        if self.csi_pod_info_on_mount(&csi.driver).await {
+            volume_context.extend(Self::csi_pod_info(pod));
+            volume_context.insert(crate::csi::CTX_EPHEMERAL.to_string(), "false".to_string());
+        }
+        let secret_ref = |r: &Option<rusternetes_common::resources::volume::SecretReference>| {
+            r.as_ref().and_then(|r| {
+                Some((
+                    r.namespace.clone().unwrap_or_else(|| "default".to_string()),
+                    r.name.clone()?,
+                ))
+            })
+        };
+        let stage_ref = secret_ref(&csi.node_stage_secret_ref);
+        let publish_ref = secret_ref(&csi.node_publish_secret_ref);
+        let stage_secrets = match stage_ref {
+            Some((ns, name)) => self.csi_secret(&ns, &name).await?,
+            None => HashMap::new(),
+        };
+        let publish_secrets = match publish_ref {
+            Some((ns, name)) => self.csi_secret(&ns, &name).await?,
+            None => HashMap::new(),
+        };
+
+        // Same as upstream: the first access mode decides.
+        let access_mode = match pv.spec.access_modes.first() {
+            Some(PersistentVolumeAccessMode::ReadOnlyMany) => Mode::MultiNodeReaderOnly,
+            Some(PersistentVolumeAccessMode::ReadWriteMany) => Mode::MultiNodeMultiWriter,
+            _ => Mode::SingleNodeWriter,
+        };
+        let access_type = if pv.spec.volume_mode == Some(PersistentVolumeMode::Block) {
+            crate::csi::AccessType::Block
+        } else {
+            crate::csi::AccessType::Mount {
+                fs_type: csi.fs_type.clone().unwrap_or_default(),
+                mount_flags: pv.spec.mount_options.clone().unwrap_or_default(),
+            }
+        };
+        let node_name = pod.spec.as_ref().and_then(|s| s.node_name.clone());
+        let req = crate::csi::MountRequest {
+            driver: csi.driver.clone(),
+            volume_handle,
+            volume_dir: PathBuf::from(format!(
+                "{}/{}/{}",
+                self.volumes_base_path, pod.metadata.name, volume_name
+            )),
+            read_only: claim_read_only || csi.read_only.unwrap_or(false),
+            access_type,
+            access_mode,
+            volume_context,
+            publish_context: self
+                .csi_publish_context(pv_name, node_name.as_deref())
+                .await,
+            stage_secrets,
+            publish_secrets,
+            ephemeral: false,
+        };
+        let path = self.csi.mount_volume(&req).await?;
+        info!(
+            "Using CSI PersistentVolume {} for volume {} at {}",
+            pv_name,
+            volume_name,
+            path.display()
+        );
+        Ok(path.to_string_lossy().into_owned())
+    }
+
+    /// `podInfoOnMount` from the driver's CSIDriver object (false if absent).
+    async fn csi_pod_info_on_mount(&self, driver: &str) -> bool {
+        let Some(storage) = self.storage.as_ref() else {
+            return false;
+        };
+        storage
+            .get::<rusternetes_common::resources::csi::CSIDriver>(&build_key(
+                "csidrivers",
+                None,
+                driver,
+            ))
+            .await
+            .ok()
+            .and_then(|d| d.spec.pod_info_on_mount)
+            .unwrap_or(false)
+    }
+
+    /// Pod info keys the upstream kubelet adds for `podInfoOnMount` drivers.
+    fn csi_pod_info(pod: &Pod) -> HashMap<String, String> {
+        let mut info = HashMap::new();
+        info.insert(
+            "csi.storage.k8s.io/pod.name".to_string(),
+            pod.metadata.name.clone(),
+        );
+        info.insert(
+            "csi.storage.k8s.io/pod.namespace".to_string(),
+            pod.metadata
+                .namespace
+                .clone()
+                .unwrap_or_else(|| "default".to_string()),
+        );
+        info.insert(
+            "csi.storage.k8s.io/pod.uid".to_string(),
+            pod.metadata.uid.clone(),
+        );
+        info.insert(
+            "csi.storage.k8s.io/serviceAccount.name".to_string(),
+            pod.spec
+                .as_ref()
+                .and_then(|s| s.service_account_name.clone())
+                .unwrap_or_else(|| "default".to_string()),
+        );
+        info
+    }
+
+    /// A Secret's data as CSI secrets.
+    async fn csi_secret(&self, namespace: &str, name: &str) -> Result<HashMap<String, String>> {
+        let storage = self
+            .storage
+            .as_ref()
+            .context("Storage not available for CSI secrets")?;
+        let secret: Secret = storage
+            .get(&build_key("secrets", Some(namespace), name))
+            .await
+            .with_context(|| format!("CSI secret {}/{} not found", namespace, name))?;
+        let mut out: HashMap<String, String> = secret
+            .data
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(k, v)| (k, String::from_utf8_lossy(&v).into_owned()))
+            .collect();
+        out.extend(secret.string_data.unwrap_or_default());
+        Ok(out)
+    }
+
+    /// Attachment metadata of an attached VolumeAttachment for this PV and
+    /// node, passed to the driver as the publish context. Rusternetes has no
+    /// attach/detach controller yet, so this is usually empty.
+    async fn csi_publish_context(
+        &self,
+        pv_name: &str,
+        node_name: Option<&str>,
+    ) -> HashMap<String, String> {
+        let (Some(storage), Some(node_name)) = (self.storage.as_ref(), node_name) else {
+            return HashMap::new();
+        };
+        let attachments: Vec<rusternetes_common::resources::csi::VolumeAttachment> = storage
+            .list(&rusternetes_storage::build_prefix(
+                "volumeattachments",
+                None,
+            ))
+            .await
+            .unwrap_or_default();
+        attachments
+            .into_iter()
+            .find(|va| {
+                va.spec.node_name == node_name
+                    && va.spec.source.persistent_volume_name.as_deref() == Some(pv_name)
+                    && va.status.as_ref().map(|s| s.attached).unwrap_or(false)
+            })
+            .and_then(|va| va.status.and_then(|s| s.attachment_metadata))
+            .unwrap_or_default()
     }
 
     /// Create ServiceAccount token volume for in-cluster authentication
@@ -3445,68 +4621,16 @@ impl ContainerRuntime {
         // Generate a bound projected token with pod reference.
         // This creates a JWT with pod_name, pod_uid, and node_name claims so that
         // TokenReview returns these in the extra info, matching real K8s behavior.
-        let sa_key = build_key("serviceaccounts", Some(namespace), sa_name);
-        let sa_uid = storage
-            .get::<serde_json::Value>(&sa_key)
+        let token = match self
+            .mint_service_account_token(
+                pod,
+                namespace,
+                sa_name,
+                vec!["rusternetes".to_string()],
+                3600,
+            )
             .await
-            .ok()
-            .and_then(|v| {
-                v.get("metadata")
-                    .and_then(|m| m.get("uid"))
-                    .and_then(|u| u.as_str())
-                    .map(|s| s.to_string())
-            })
-            .unwrap_or_default();
-
-        let node_name = pod.spec.as_ref().and_then(|s| s.node_name.clone());
-        let node_uid = if let Some(ref nn) = node_name {
-            let node_key = build_key("nodes", None::<&str>, nn);
-            storage
-                .get::<serde_json::Value>(&node_key)
-                .await
-                .ok()
-                .and_then(|v| {
-                    v.pointer("/metadata/uid")
-                        .and_then(|u| u.as_str())
-                        .map(|s| s.to_string())
-                })
-        } else {
-            None
-        };
-
-        let now = chrono::Utc::now();
-        let claims = rusternetes_common::auth::ServiceAccountClaims {
-            sub: format!("system:serviceaccount:{}:{}", namespace, sa_name),
-            namespace: namespace.to_string(),
-            uid: sa_uid.clone(),
-            iat: now.timestamp(),
-            exp: (now + chrono::Duration::hours(1)).timestamp(),
-            iss: "https://kubernetes.default.svc.cluster.local".to_string(),
-            aud: vec!["rusternetes".to_string()],
-            kubernetes: Some(rusternetes_common::auth::KubernetesClaims {
-                namespace: namespace.to_string(),
-                svcacct: rusternetes_common::auth::KubeRef {
-                    name: sa_name.to_string(),
-                    uid: sa_uid,
-                },
-                pod: Some(rusternetes_common::auth::KubeRef {
-                    name: pod_name.clone(),
-                    uid: pod.metadata.uid.clone(),
-                }),
-                node: node_name
-                    .as_ref()
-                    .map(|nn| rusternetes_common::auth::KubeRef {
-                        name: nn.clone(),
-                        uid: node_uid.clone().unwrap_or_default(),
-                    }),
-            }),
-            pod_name: Some(pod_name.clone()),
-            pod_uid: Some(pod.metadata.uid.clone()),
-            node_name,
-            node_uid,
-        };
-
-        let token = match self.token_manager.generate_token(claims) {
+        {
             Ok(t) => t,
             Err(e) => {
                 warn!(
@@ -3551,22 +4675,12 @@ impl ContainerRuntime {
         }
 
         // Write ca.crt (cluster CA certificate) so pods can verify API server
-        let ca_cert_source = std::env::var("CA_CERT_PATH").unwrap_or_else(|_| {
-            format!(
-                "{}/.rusternetes/certs/ca.crt",
-                std::env::var("HOME").unwrap_or_else(|_| "/root".to_string())
-            )
-        });
-
         let ca_path = format!("{}/ca.crt", volume_dir);
-        if let Ok(ca_content) = std::fs::read(&ca_cert_source) {
+        if let Some(ca_content) = self.read_cluster_ca_cert(namespace).await {
             std::fs::write(&ca_path, ca_content).context("Failed to write CA certificate")?;
             info!("Wrote CA certificate to {}", ca_path);
         } else {
-            warn!(
-                "CA certificate not found at {}, pods may not be able to verify API server",
-                ca_cert_source
-            );
+            warn!("CA certificate not found, pods may not be able to verify API server");
         }
 
         info!("Created ServiceAccount token volume at {}", volume_dir);
@@ -3595,6 +4709,7 @@ impl ContainerRuntime {
             );
             return Ok(());
         };
+        validate_static_pod(pod)?;
 
         info!(
             "Starting container: {} (netns: {:?})",
@@ -4027,7 +5142,7 @@ impl ContainerRuntime {
                     let port_key = format!("{}/{}", port.container_port, proto);
                     exposed_ports.insert(port_key.clone(), HashMap::new());
 
-                    if let Some(host_port) = port.host_port {
+                    if let Some(host_port) = port.host_port.filter(|&hp| hp > 0) {
                         // Use the pod spec's hostIP if specified, otherwise 0.0.0.0.
                         // K8s allows different pods to bind the same hostPort on
                         // different hostIPs (e.g., 127.0.0.1 vs 172.18.0.6).
@@ -4047,7 +5162,7 @@ impl ContainerRuntime {
         // Build volume bindings
         let mut binds = Vec::new();
         let mut tmpfs_mounts: HashMap<String, String> = HashMap::new();
-        let docker_vol_mounts: Vec<Mount> = Vec::new();
+        let mut runtime_mounts: Vec<Mount> = Vec::new();
 
         // Identify which volumes are emptyDir (should use tmpfs)
         let empty_dir_volumes: std::collections::HashSet<String> = pod
@@ -4069,7 +5184,8 @@ impl ContainerRuntime {
                 // Validate subPathExpr / subPath BEFORE looking up the volume.
                 // Kubernetes rejects containers whose expanded subpath contains
                 // ".." or is absolute, regardless of whether the volume exists.
-                let expanded_sub_path: Option<String> = if let Some(ref expr) = mount.sub_path_expr
+                let expanded_sub_path: Option<String> = if let Some(expr) =
+                    mount.sub_path_expr.as_deref().filter(|s| !s.is_empty())
                 {
                     debug!(
                         "subPathExpr='{}' for container {} mount {}, env_pairs={:?}",
@@ -4092,57 +5208,83 @@ impl ContainerRuntime {
                                 ));
                         }
                     }
-                } else if let Some(ref sub_path) = mount.sub_path {
-                    if !sub_path.is_empty() {
-                        // Validate plain subPath for path traversal / absolute path
-                        if sub_path.starts_with('/') {
-                            return Err(anyhow::anyhow!(
-                                    "CreateContainerConfigError: subPath must not be an absolute path in container {}",
-                                    container.name
-                                ));
-                        }
-                        if sub_path.contains('`') {
-                            return Err(anyhow::anyhow!(
-                                    "CreateContainerConfigError: subPath must not contain backticks in container {}",
-                                    container.name
-                                ));
-                        }
-                        if sub_path.split('/').any(|c| c == "..") {
-                            return Err(anyhow::anyhow!(
-                                    "CreateContainerConfigError: subPath must not contain '..' in container {}",
-                                    container.name
-                                ));
-                        }
-                        Some(sub_path.clone())
-                    } else {
-                        None
+                } else if let Some(sub_path) = mount.sub_path.as_deref().filter(|s| !s.is_empty()) {
+                    // Validate plain subPath for path traversal / absolute path
+                    if sub_path.starts_with('/') {
+                        return Err(anyhow::anyhow!(
+                                "CreateContainerConfigError: subPath must not be an absolute path in container {}",
+                                container.name
+                            ));
                     }
+                    if sub_path.contains('`') {
+                        return Err(anyhow::anyhow!(
+                                "CreateContainerConfigError: subPath must not contain backticks in container {}",
+                                container.name
+                            ));
+                    }
+                    if sub_path.split('/').any(|c| c == "..") {
+                        return Err(anyhow::anyhow!(
+                                "CreateContainerConfigError: subPath must not contain '..' in container {}",
+                                container.name
+                            ));
+                    }
+                    Some(sub_path.to_string())
                 } else {
                     None
                 };
 
                 if let Some(host_path) = volume_paths.get(&mount.name) {
-                    let read_only = mount.read_only.unwrap_or(false);
+                    let volume = pod
+                        .spec
+                        .as_ref()
+                        .and_then(|s| s.volumes.as_ref())
+                        .and_then(|volumes| volumes.iter().find(|v| v.name == mount.name));
+                    if volume.is_some_and(|v| v.image.is_some()) {
+                        anyhow::ensure!(
+                            expanded_sub_path.is_none(),
+                            "CreateContainerConfigError: image volume subPath is not supported"
+                        );
+                        runtime_mounts.push(Mount {
+                            target: Some(mount.mount_path.clone()),
+                            read_only: Some(true),
+                            image: Some(host_path.clone()),
+                            ..Default::default()
+                        });
+                        continue;
+                    }
+
+                    let read_only =
+                        mount.read_only.unwrap_or(false) || volume.is_some_and(is_data_volume);
 
                     {
                         // Determine the effective host path, applying validated sub_path
                         let effective_host_path = if let Some(ref sub) = expanded_sub_path {
                             let full = format!("{}/{}", host_path, sub);
-                            match std::fs::metadata(&full) {
-                                Ok(_meta) => {
-                                    // subPath target exists — use it as-is (file or directory).
-                                    // For projected volumes (configmaps, secrets), the subPath
-                                    // points to a specific file within the volume, not a directory.
-                                    // Docker can bind-mount files directly.
-                                }
-                                Err(_) => {
-                                    // subPath target doesn't exist — create as directory
-                                    if let Err(e) = std::fs::create_dir_all(&full) {
-                                        warn!("Failed to create subPath dir {}: {}", full, e);
+                            if volume.is_some_and(is_data_volume) {
+                                let resolved = std::fs::canonicalize(&full)
+                                    .context("Missing projected subPath")?;
+                                anyhow::ensure!(
+                                    resolved.starts_with(std::fs::canonicalize(host_path)?),
+                                    "subPath escapes volume"
+                                );
+                                resolved.to_string_lossy().into_owned()
+                            } else {
+                                match std::fs::metadata(&full) {
+                                    Ok(_meta) => {
+                                        // subPath target exists — use it as-is (file or directory).
+                                        // For projected volumes (configmaps, secrets), the subPath
+                                        // points to a specific file within the volume, not a directory.
+                                        // Docker can bind-mount files directly.
+                                    }
+                                    Err(_) => {
+                                        // subPath target doesn't exist — create as directory
+                                        if let Err(e) = std::fs::create_dir_all(&full) {
+                                            warn!("Failed to create subPath dir {}: {}", full, e);
+                                        }
                                     }
                                 }
+                                full
                             }
-                            full
                         } else {
                             host_path.clone()
                         };
@@ -4171,8 +5313,10 @@ impl ContainerRuntime {
                         // which breaks data persistence. K8s keeps tmpfs alive via
                         // the pod sandbox mount namespace. We don't share mounts yet.
                         // Default medium uses bind mounts which persist across restarts.
-                        let use_tmpfs =
-                            is_emptydir && is_memory_medium && expanded_sub_path.is_none();
+                        let use_tmpfs = !self.backend.manages_pod_network()
+                            && is_emptydir
+                            && is_memory_medium
+                            && expanded_sub_path.is_none();
 
                         if use_tmpfs {
                             let opts = if read_only {
@@ -4182,11 +5326,39 @@ impl ContainerRuntime {
                             };
                             tmpfs_mounts.insert(mount.mount_path.clone(), opts);
                         } else {
-                            let ro_suffix = if read_only { ":ro" } else { "" };
-                            let bind = format!(
-                                "{}:{}{}",
-                                effective_host_path, mount.mount_path, ro_suffix
-                            );
+                            // Single-file projections are read-only kubelet data
+                            // too. Never request relabel for user-owned subPaths.
+                            let kubelet_owned = if let Some(data_volume) =
+                                volume.filter(|v| is_data_volume(v))
+                            {
+                                Path::new(host_path)
+                                    .starts_with(self.data_volume_path(pod, data_volume)?)
+                            } else {
+                                Path::new(host_path)
+                                    .starts_with(Path::new(&self.volumes_base_path).join(pod_name))
+                            };
+                            let relabel = self.relabel_pod_volumes
+                                && (expanded_sub_path.is_none()
+                                    || volume.is_some_and(is_data_volume))
+                                && ((is_emptydir
+                                    && is_memory_medium
+                                    && self.backend.manages_pod_network())
+                                    || kubelet_owned)
+                                && volume.is_some_and(|v| {
+                                    v.host_path.is_none()
+                                        && v.persistent_volume_claim.is_none()
+                                        && (is_data_volume(v)
+                                            || v.empty_dir.is_some()
+                                            || v.downward_api.is_some())
+                                });
+                            let options = match (read_only, relabel) {
+                                (true, true) => ":ro,z",
+                                (true, false) => ":ro",
+                                (false, true) => ":z",
+                                (false, false) => "",
+                            };
+                            let bind =
+                                format!("{}:{}{}", effective_host_path, mount.mount_path, options);
                             binds.push(bind);
                         }
                         info!(
@@ -4198,200 +5370,22 @@ impl ContainerRuntime {
             }
         }
 
-        // Create and mount custom resolv.conf based on DNS policy.
-        // CoreDNS pods always skip custom DNS to avoid circular dependency.
-        if pod_name != "coredns" {
-            let dns_policy = pod
-                .spec
-                .as_ref()
-                .and_then(|s| s.dns_policy.as_deref())
-                .unwrap_or("ClusterFirst");
+        // CRI applies DNS to the sandbox. Docker-compatible app containers
+        // need a mount so Podman does not substitute its bridge resolver.
+        if pod_name != "coredns"
+            && !self.backend.manages_pod_network()
+            && !binds.iter().any(|b| b.contains(":/etc/resolv.conf"))
+        {
+            let dir = PathBuf::from(&self.volumes_base_path).join(pod_name);
+            let path = dir.join("resolv.conf");
+            let dns = DnsConfig::for_pod(pod, &self.cluster_dns, &self.cluster_domain);
 
-            let is_host_network = pod
-                .spec
-                .as_ref()
-                .and_then(|s| s.host_network)
-                .unwrap_or(false);
+            std::fs::create_dir_all(dir).context("Failed to create pod DNS directory")?;
+            std::fs::write(&path, dns.resolv_conf())
+                .with_context(|| format!("Failed to write {}", path.display()))?;
 
-            // Build base resolv.conf content based on DNS policy
-            let resolv_conf_content = match dns_policy {
-                "None" => {
-                    // Policy "None": start with empty resolv.conf, only dnsConfig applies
-                    String::new()
-                }
-                "Default" => {
-                    // Policy "Default": use the node's (host) /etc/resolv.conf
-                    match std::fs::read_to_string("/etc/resolv.conf") {
-                        Ok(content) => content,
-                        Err(e) => {
-                            warn!(
-                                "Failed to read host /etc/resolv.conf for DNS policy Default: {}",
-                                e
-                            );
-                            // Fall back to cluster DNS
-                            format!(
-                                "nameserver {}\nsearch {}.svc.{} svc.{} {}\noptions ndots:5\n",
-                                self.cluster_dns,
-                                namespace,
-                                self.cluster_domain,
-                                self.cluster_domain,
-                                self.cluster_domain
-                            )
-                        }
-                    }
-                }
-                _ => {
-                    // ClusterFirst (default) and ClusterFirstWithHostNet: use cluster DNS.
-                    // For ClusterFirstWithHostNet, if on host network, still use cluster DNS.
-                    if dns_policy == "ClusterFirst" && is_host_network {
-                        // ClusterFirst + host network: Kubernetes falls back to host DNS
-                        match std::fs::read_to_string("/etc/resolv.conf") {
-                            Ok(content) => content,
-                            Err(_) => format!(
-                                "nameserver {}\nsearch {}.svc.{} svc.{} {}\noptions ndots:5\n",
-                                self.cluster_dns,
-                                namespace,
-                                self.cluster_domain,
-                                self.cluster_domain,
-                                self.cluster_domain
-                            ),
-                        }
-                    } else {
-                        // ClusterFirst: include both container DNS and cluster DNS.
-                        // Container DNS first so container hostnames (api-server) resolve.
-                        // Cluster DNS second for K8s service names.
-                        // K8s ref: pkg/kubelet/network/dns/dns.go — getClusterDNS()
-                        let host_dns =
-                            std::fs::read_to_string("/etc/resolv.conf")
-                                .ok()
-                                .and_then(|c| {
-                                    c.lines().find(|l| l.starts_with("nameserver")).map(|l| {
-                                        l.trim_start_matches("nameserver").trim().to_string()
-                                    })
-                                });
-                        let nameservers = match host_dns {
-                            Some(dns) if self.pod_prefer_cluster_dns => {
-                                format!("nameserver {}\nnameserver {}", self.cluster_dns, dns)
-                            }
-                            Some(dns) => {
-                                format!("nameserver {}\nnameserver {}", dns, self.cluster_dns)
-                            }
-                            None => format!("nameserver {}", self.cluster_dns),
-                        };
-                        format!(
-                            "{}\nsearch {}.svc.{} svc.{} {}\noptions ndots:5\n",
-                            nameservers,
-                            namespace,
-                            self.cluster_domain,
-                            self.cluster_domain,
-                            self.cluster_domain
-                        )
-                    }
-                }
-            };
-
-            // Apply dnsConfig overrides (nameservers, searches, options)
-            let final_content =
-                if let Some(dns_config) = pod.spec.as_ref().and_then(|s| s.dns_config.as_ref()) {
-                    let mut nameservers: Vec<String> = Vec::new();
-                    let mut searches: Vec<String> = Vec::new();
-                    let mut options: Vec<String> = Vec::new();
-
-                    // Parse existing content
-                    for line in resolv_conf_content.lines() {
-                        let line = line.trim();
-                        if let Some(rest) = line.strip_prefix("nameserver ") {
-                            nameservers.push(rest.to_string());
-                        } else if let Some(rest) = line.strip_prefix("search ") {
-                            for domain in rest.split_whitespace() {
-                                searches.push(domain.to_string());
-                            }
-                        } else if let Some(rest) = line.strip_prefix("options ") {
-                            for opt in rest.split_whitespace() {
-                                options.push(opt.to_string());
-                            }
-                        }
-                    }
-
-                    // Prepend custom nameservers
-                    if let Some(ref custom_ns) = dns_config.nameservers {
-                        let mut merged = custom_ns.clone();
-                        for ns in &nameservers {
-                            if !merged.contains(ns) {
-                                merged.push(ns.clone());
-                            }
-                        }
-                        nameservers = merged;
-                    }
-
-                    // Add/replace custom search domains
-                    if let Some(ref custom_searches) = dns_config.searches {
-                        let mut merged = custom_searches.clone();
-                        for s in &searches {
-                            if !merged.contains(s) {
-                                merged.push(s.clone());
-                            }
-                        }
-                        searches = merged;
-                    }
-
-                    // Add custom options
-                    if let Some(ref custom_opts) = dns_config.options {
-                        for opt in custom_opts {
-                            let opt_str = if let Some(ref val) = opt.value {
-                                format!("{}:{}", opt.name, val)
-                            } else {
-                                opt.name.clone()
-                            };
-                            // Replace existing option with same name
-                            let opt_name = opt.name.as_str();
-                            options.retain(|o| !o.starts_with(opt_name));
-                            options.push(opt_str);
-                        }
-                    }
-
-                    let mut result = String::new();
-                    for ns in &nameservers {
-                        result.push_str(&format!("nameserver {}\n", ns));
-                    }
-                    if !searches.is_empty() {
-                        result.push_str(&format!("search {}\n", searches.join(" ")));
-                    }
-                    if !options.is_empty() {
-                        result.push_str(&format!("options {}\n", options.join(" ")));
-                    }
-                    result
-                } else {
-                    resolv_conf_content
-                };
-
-            if !final_content.is_empty() {
-                let resolv_conf_path =
-                    format!("{}/{}/resolv.conf", self.volumes_base_path, pod_name);
-
-                // Create directory if it doesn't exist
-                std::fs::create_dir_all(format!("{}/{}", self.volumes_base_path, pod_name))
-                    .context("Failed to create pod directory for resolv.conf")?;
-
-                // Write custom resolv.conf
-                std::fs::write(&resolv_conf_path, &final_content).with_context(|| {
-                    format!("Failed to write custom resolv.conf for pod {}", pod_name)
-                })?;
-
-                // Mount custom resolv.conf into container (avoid duplicate mounts)
-                if !binds.iter().any(|b| b.contains(":/etc/resolv.conf")) {
-                    binds.push(format!("{}:/etc/resolv.conf:ro", resolv_conf_path));
-                }
-                info!(
-                    "Mounted custom resolv.conf for pod {} (dns_policy={})",
-                    pod_name, dns_policy
-                );
-            } else {
-                debug!(
-                    "DNS policy '{}' with no content — not mounting resolv.conf for pod {}",
-                    dns_policy, pod_name
-                );
-            }
+            let suffix = if self.relabel_pod_volumes { ",z" } else { "" };
+            binds.push(format!("{}:/etc/resolv.conf:ro{suffix}", path.display()));
         }
 
         // Mount /etc/hosts if a pod-specific hosts file was created,
@@ -4401,9 +5395,19 @@ impl ContainerRuntime {
             .as_ref()
             .map(|mounts| mounts.iter().any(|m| m.mount_path == "/etc/hosts"))
             .unwrap_or(false);
-        if let Some(hosts_path) = hosts_file_path {
-            if !has_hosts_mount && !binds.iter().any(|b| b.contains(":/etc/hosts")) {
-                binds.push(format!("{}:/etc/hosts", hosts_path));
+        let generated_hosts = if !has_hosts_mount && hosts_file_path.is_none() {
+            self.create_pod_hosts_file(pod, pod_ip)?
+        } else {
+            None
+        };
+        if let Some(hosts_path) = hosts_file_path.or(generated_hosts.as_deref()) {
+            if !has_hosts_mount {
+                let suffix = if self.backend.manages_pod_network() {
+                    ":z"
+                } else {
+                    ""
+                };
+                binds.push(format!("{hosts_path}:/etc/hosts{suffix}"));
                 info!("Mounted custom /etc/hosts for pod {}", pod_name);
             }
         }
@@ -4416,13 +5420,24 @@ impl ContainerRuntime {
             let term_msg_path = container
                 .termination_message_path
                 .as_deref()
+                .filter(|path| !path.is_empty())
                 .unwrap_or("/dev/termination-log");
             let term_host_dir = format!("{}/{}/termination", self.volumes_base_path, pod_name);
-            std::fs::create_dir_all(&term_host_dir).ok();
+            std::fs::create_dir_all(&term_host_dir)?;
             let term_host_file = format!("{}/{}", term_host_dir, container.name);
             // Create an empty file
-            std::fs::write(&term_host_file, "").ok();
-            binds.push(format!("{}:{}", term_host_file, term_msg_path));
+            std::fs::write(&term_host_file, "")?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&term_host_file, std::fs::Permissions::from_mode(0o666))?;
+            }
+            let suffix = if self.backend.manages_pod_network() {
+                ":z"
+            } else {
+                ""
+            };
+            binds.push(format!("{term_host_file}:{term_msg_path}{suffix}"));
         }
 
         // Create container configuration
@@ -4437,24 +5452,8 @@ impl ContainerRuntime {
             // DNS is inherited from the pause container's network namespace
             (None, None, None)
         } else {
-            info!(
-                "Configuring DNS for container {} in namespace {}",
-                container.name, namespace
-            );
-            let servers = vec![self.cluster_dns.clone()];
-            let search_domains = vec![
-                format!("{}.svc.{}", namespace, self.cluster_domain),
-                format!("svc.{}", self.cluster_domain),
-                self.cluster_domain.clone(),
-            ];
-            // Add ndots:5 to match Kubernetes default DNS behavior
-            // This tells the resolver to try search domains after 5 dots in the query
-            let options = vec!["ndots:5".to_string()];
-            info!(
-                "DNS servers: {:?}, search domains: {:?}, options: {:?}",
-                servers, search_domains, options
-            );
-            (Some(servers), Some(search_domains), Some(options))
+            let dns = DnsConfig::for_pod(pod, &self.cluster_dns, &self.cluster_domain);
+            (Some(dns.servers), Some(dns.searches), Some(dns.options))
         };
 
         // Parse resource limits for container cgroup enforcement
@@ -4539,6 +5538,8 @@ impl ContainerRuntime {
             });
         // Docker user format: "uid" or "uid:gid"
         let run_as_user: Option<String> = match (run_as_user_id, run_as_group_id) {
+            // CRI can set only the group and keep the image's user.
+            (None, Some(_)) if self.backend.manages_pod_network() => None,
             (Some(uid), Some(gid)) => Some(format!("{}:{}", uid, gid)),
             (Some(uid), None) => Some(uid.to_string()),
             (None, Some(gid)) => Some(format!("0:{}", gid)), // default uid 0 if only gid set
@@ -4547,8 +5548,11 @@ impl ContainerRuntime {
 
         // Set container hostname to pod hostname — but only when NOT using container:
         // network mode (Docker rejects hostname on containers sharing another's network NS)
-        let using_container_network = !self.use_cni && netns_path.is_none();
-        let pod_hostname = if !using_container_network {
+        let host_network = is_host_network(pod);
+        let using_container_network = !self.use_cni && netns_path.is_none() && !host_network;
+        let pod_hostname = if host_network {
+            None // the node's UTS namespace: the node's host name
+        } else if !using_container_network {
             let raw = pod
                 .spec
                 .as_ref()
@@ -4565,11 +5569,45 @@ impl ContainerRuntime {
             None // Hostname is set on the pause container instead
         };
 
+        let pod_security = pod.spec.as_ref().and_then(|s| s.security_context.as_ref());
+        let container_security = container.security_context.as_ref();
         let mut config = ContainerConfig {
+            attempt: pod
+                .status
+                .as_ref()
+                .and_then(|status| {
+                    status
+                        .container_statuses
+                        .iter()
+                        .flatten()
+                        .chain(status.init_container_statuses.iter().flatten())
+                        .find(|cs| cs.name == container.name)
+                        .map(|cs| cs.restart_count)
+                })
+                .unwrap_or_default(),
             image: Some(container.image.clone()),
             env,
             working_dir: container.working_dir.clone(),
             user: run_as_user,
+            run_as_group: run_as_group_id,
+            run_as_non_root: container_security
+                .and_then(|sc| sc.run_as_non_root)
+                .or_else(|| pod_security.and_then(|sc| sc.run_as_non_root))
+                .unwrap_or(false),
+            supplemental_groups: supplemental_groups(pod_security),
+            selinux: container_security
+                .and_then(|sc| sc.se_linux_options.as_ref())
+                .or_else(|| pod_security.and_then(|sc| sc.se_linux_options.as_ref()))
+                .map(selinux_config),
+            seccomp: if self.backend.manages_pod_network() {
+                container_security
+                    .and_then(|sc| sc.seccomp_profile.as_ref())
+                    .or_else(|| pod_security.and_then(|sc| sc.seccomp_profile.as_ref()))
+                    .map(seccomp_config)
+                    .transpose()?
+            } else {
+                None
+            },
             hostname: pod_hostname,
             exposed_ports: if exposed_ports.is_empty() {
                 None
@@ -4588,10 +5626,10 @@ impl ContainerRuntime {
                 } else {
                     Some(tmpfs_mounts)
                 },
-                mounts: if docker_vol_mounts.is_empty() {
+                mounts: if runtime_mounts.is_empty() {
                     None
                 } else {
-                    Some(docker_vol_mounts)
+                    Some(runtime_mounts)
                 },
                 // Configure DNS to use kube-dns service
                 // CoreDNS uses default/host DNS to avoid circular dependency
@@ -4609,7 +5647,9 @@ impl ContainerRuntime {
                 // we fell back to the Docker bridge which gave each container its
                 // OWN IP — breaking pod proxy, service routing, and inter-container
                 // communication. K8s ref: all containers share the pod sandbox network.
-                network_mode: if let Some(netns) = netns_path {
+                network_mode: if host_network {
+                    Some("host".to_string())
+                } else if let Some(netns) = netns_path {
                     Some(format!("ns:{}", netns))
                 } else {
                     // Always use pause container's network namespace
@@ -4645,7 +5685,9 @@ impl ContainerRuntime {
                 // Neither is needed there — Docker already propagates the
                 // target container's hostname when joining its network
                 // namespace, so the pod hostname is inherited regardless.
-                uts_mode: if using_container_network && self.supports_uts_container_mode {
+                uts_mode: if host_network {
+                    Some("host".to_string())
+                } else if using_container_network && self.supports_uts_container_mode {
                     Some(format!("container:{}_pause", pod_name))
                 } else {
                     None
@@ -5083,7 +6125,7 @@ impl ContainerRuntime {
         // Write Kubernetes-managed /etc/hosts into the container after start.
         // Docker may override bind-mounted /etc/hosts during container creation,
         // so we write it via `docker exec` after start to guarantee our content.
-        if let Some(hosts_path) = hosts_file_path {
+        if let Some(hosts_path) = hosts_file_path.filter(|_| !self.backend.manages_pod_network()) {
             if let Ok(hosts_content) = std::fs::read_to_string(hosts_path) {
                 // Use printf to write the exact content (handles newlines correctly)
                 let exec_config = CreateExecOptions {
@@ -5268,9 +6310,48 @@ impl ContainerRuntime {
     /// after all containers are stopped, and by the container GC for
     /// orphaned pods. K8s ref: pkg/kubelet/kubelet.go:2484
     pub async fn cleanup_pod_volumes(&self, pod_name: &str) -> Result<()> {
+        self.cleanup_pod_volumes_for(pod_name, None).await
+    }
+
+    async fn cleanup_pod_volumes_for(&self, pod_name: &str, pod: Option<&Pod>) -> Result<()> {
+        let uid = pod.map(|pod| pod.metadata.uid.as_str());
+        self.pod_certificates.forget(pod_name, uid);
+        match std::fs::remove_dir_all(self.pod_certificates_dir(pod_name, uid)?) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+
+        #[cfg(target_os = "linux")]
+        if self.backend.manages_pod_network() {
+            let mut path = memory_volume_root()?.join(volume_component(pod_name)?);
+            if let Some(pod) = pod {
+                path = path
+                    .join(volume_component(
+                        pod.metadata.namespace.as_deref().unwrap_or("default"),
+                    )?)
+                    .join(volume_component(&pod.metadata.uid)?);
+            }
+            match std::fs::remove_dir_all(path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+
         let volume_dir = format!("{}/{}", self.volumes_base_path, pod_name);
 
-        if std::path::Path::new(&volume_dir).exists() {
+        // CSI volumes first. If one cannot be unpublished, its mount may
+        // still be live, so keep the directory and retry on the next cleanup.
+        let csi_teardown = self
+            .csi
+            .unmount_pod_volumes(std::path::Path::new(&volume_dir))
+            .await;
+        if let Err(e) = &csi_teardown {
+            warn!("Keeping {} for now: {:#}", volume_dir, e);
+        }
+
+        if csi_teardown.is_ok() && std::path::Path::new(&volume_dir).exists() {
             if let Err(e) = std::fs::remove_dir_all(&volume_dir) {
                 warn!("Failed to remove volume directory {}: {}", volume_dir, e);
             } else {
@@ -5433,7 +6514,7 @@ impl ContainerRuntime {
                 match container_state_info {
                     Ok(inspect) => {
                         let ds = inspect.state.unwrap_or_default();
-                        let cid = inspect.id.clone().map(|id| format!("docker://{}", id));
+                        let cid = inspect.id.clone().map(|id| self.runtime_container_id(id));
                         let iid = inspect.image.clone().map(|img| {
                             if img.starts_with("sha256:") {
                                 format!("docker-pullable://{}", img)
@@ -5864,7 +6945,10 @@ impl ContainerRuntime {
                                 .finished_at
                                 .as_deref()
                                 .and_then(rusternetes_common::time::parse_external),
-                            container_id: inspect.id.clone().map(|id| format!("docker://{}", id)),
+                            container_id: inspect
+                                .id
+                                .clone()
+                                .map(|id| self.runtime_container_id(id)),
                         })
                     } else {
                         Some(ContainerState::Waiting {
@@ -5884,7 +6968,7 @@ impl ContainerRuntime {
                             .image
                             .clone()
                             .map(|id| format!("docker-pullable://{}", id)),
-                        container_id: inspect.id.map(|id| format!("docker://{}", id)),
+                        container_id: inspect.id.map(|id| self.runtime_container_id(id)),
                         started: Some(running),
                         allocated_resources: None,
                         allocated_resources_status: None,
@@ -6007,7 +7091,10 @@ impl ContainerRuntime {
                                 .finished_at
                                 .as_deref()
                                 .and_then(rusternetes_common::time::parse_external),
-                            container_id: inspect.id.clone().map(|id| format!("docker://{}", id)),
+                            container_id: inspect
+                                .id
+                                .clone()
+                                .map(|id| self.runtime_container_id(id)),
                         })
                     } else {
                         Some(ContainerState::Waiting {
@@ -6112,7 +7199,7 @@ impl ContainerRuntime {
                                 img
                             }
                         }),
-                        container_id: inspect.id.map(|id| format!("docker://{}", id)),
+                        container_id: inspect.id.map(|id| self.runtime_container_id(id)),
                         started: Some(startup_passed),
                         allocated_resources: container
                             .resources
@@ -6390,6 +7477,7 @@ impl ContainerRuntime {
         let msg_path = container
             .termination_message_path
             .as_deref()
+            .filter(|path| !path.is_empty())
             .unwrap_or("/dev/termination-log");
 
         debug!(
@@ -6695,7 +7783,7 @@ impl ContainerRuntime {
         &self,
         container_name: &str,
         exec: &ExecAction,
-        _timeout: Duration,
+        timeout: Duration,
     ) -> Result<bool> {
         debug!("Exec probe: {:?}", exec.command);
 
@@ -6703,6 +7791,7 @@ impl ContainerRuntime {
             cmd: Some(exec.command.clone()),
             attach_stdout: Some(true),
             attach_stderr: Some(true),
+            timeout_secs: Some(timeout.as_secs().max(1) as i64),
             ..Default::default()
         };
 
@@ -7332,12 +8421,11 @@ impl ContainerRuntime {
             }
         }
 
-        // Clean up volumes after all containers are stopped.
-        // K8s does this in SyncTerminatedPod, but our sync loop only iterates
-        // pods that exist in etcd. If a pod is deleted from etcd before
-        // TerminatedPod runs, volumes would never be cleaned. So we clean
-        // here to ensure volumes are always cleaned when containers stop.
-        self.cleanup_pod_volumes(pod_name).await?;
+        // Keep CRI emptyDirs across sandbox restarts and keep the termination
+        // files for completed pods. Orphan cleanup handles force deletion.
+        if !self.backend.manages_pod_network() || pod.metadata.deletion_timestamp.is_some() {
+            self.cleanup_pod_volumes_for(pod_name, Some(pod)).await?;
+        }
 
         Ok(())
     }
@@ -7368,6 +8456,14 @@ impl ContainerRuntime {
     /// Refresh Secret and ConfigMap volumes for a running pod.
     /// Re-reads the data from storage and overwrites files on disk.
     pub async fn refresh_volumes(&self, pod: &Pod) -> Result<()> {
+        validate_static_pod(pod)?;
+        let group = pod
+            .spec
+            .as_ref()
+            .and_then(|s| s.security_context.as_ref())
+            .and_then(|s| s.fs_group)
+            .map(u32::try_from)
+            .transpose()?;
         let storage = match &self.storage {
             Some(s) => s,
             None => return Ok(()),
@@ -7407,14 +8503,26 @@ impl ContainerRuntime {
                                 for item in items {
                                     if let Some(value) = data.get(&item.key) {
                                         let file_path = format!("{}/{}", volume_dir, item.path);
-                                        let _ = std::fs::write(&file_path, value);
+                                        publish_data_file(
+                                            &file_path,
+                                            value,
+                                            item.mode
+                                                .or(secret_source.default_mode)
+                                                .unwrap_or(0o644),
+                                            group,
+                                        )?;
                                     }
                                 }
                             } else {
                                 // Write all current keys
                                 for (key, value) in data {
                                     let file_path = format!("{}/{}", volume_dir, key);
-                                    let _ = std::fs::write(&file_path, value);
+                                    publish_data_file(
+                                        &file_path,
+                                        value,
+                                        secret_source.default_mode.unwrap_or(0o644),
+                                        group,
+                                    )?;
                                 }
                                 // Delete files for keys that no longer exist
                                 if let Ok(entries) = std::fs::read_dir(&volume_dir) {
@@ -7465,19 +8573,35 @@ impl ContainerRuntime {
                                 for item in items {
                                     if let Some(value) = data.get(&item.key) {
                                         let file_path = format!("{}/{}", volume_dir, item.path);
-                                        let _ = std::fs::write(&file_path, value);
+                                        publish_data_file(
+                                            &file_path,
+                                            value,
+                                            item.mode.or(cm_source.default_mode).unwrap_or(0o644),
+                                            group,
+                                        )?;
                                     }
                                 }
                             } else {
                                 for (key, value) in data {
                                     let file_path = format!("{}/{}", volume_dir, key);
-                                    let _ = std::fs::write(&file_path, value);
+                                    publish_data_file(
+                                        &file_path,
+                                        value,
+                                        cm_source.default_mode.unwrap_or(0o644),
+                                        group,
+                                    )?;
                                 }
                                 // Delete files for keys removed from ConfigMap
                                 if let Ok(entries) = std::fs::read_dir(&volume_dir) {
                                     for entry in entries.flatten() {
                                         if let Some(fname) = entry.file_name().to_str() {
-                                            if !data.contains_key(fname) && fname != "..data" {
+                                            if !data.contains_key(fname)
+                                                && !cm
+                                                    .binary_data
+                                                    .as_ref()
+                                                    .is_some_and(|d| d.contains_key(fname))
+                                                && fname != "..data"
+                                            {
                                                 let _ = std::fs::remove_file(entry.path());
                                             }
                                         }
@@ -7505,6 +8629,11 @@ impl ContainerRuntime {
 
     /// Get the pod IP address from the first running container
     pub async fn get_pod_ip(&self, pod_name: &str) -> Result<Option<String>> {
+        if !self.backend.manages_pod_network()
+            && self.host_network_pods.lock().unwrap().contains(pod_name)
+        {
+            return Ok(Some(node_internal_ip()));
+        }
         // If using CNI, get IP from CNI runtime
         if self.use_cni {
             if let Some(cni) = &self.cni {
@@ -7959,8 +9088,13 @@ impl ContainerRuntime {
         // K8s ref: evictContainers — for deleted pods (allSourcesReady), remove ALL.
         // For existing pods, keep at most MaxPerPodContainerCount (default 1).
         for (pod_name, mut exited) in exited_by_pod {
+            // Removing a CRI sandbox also removes its containers. Keep all
+            // attempts available for logs while the Pod still exists.
+            if self.backend.manages_pod_network() && existing_pods.contains(&pod_name) {
+                continue;
+            }
             // Sort by created time descending — keep the newest
-            exited.sort_by(|a, b| b.1.cmp(&a.1));
+            exited.sort_by_key(|container| std::cmp::Reverse(container.1));
 
             // For pods still in etcd, keep 1 dead container for log access.
             // For deleted pods, remove ALL dead containers.
@@ -8144,16 +9278,21 @@ impl ContainerRuntime {
                 let id_clone = id.clone();
                 let backend_ref = &self.backend;
                 stat_futures.push(async move {
-                    let stats_opts = StatsOptions {
-                        stream: true,
-                        one_shot: false,
-                    };
-                    let mut stream = backend_ref.stats(&id_clone, stats_opts);
-                    // Skip first sample (precpu_stats may be zeros), use second
-                    let _ = stream.next().await;
-                    let second = stream.next().await;
-                    drop(stream);
-                    second
+                    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                        let stats_opts = StatsOptions {
+                            stream: true,
+                            one_shot: false,
+                        };
+                        let mut stream = backend_ref.stats(&id_clone, stats_opts);
+                        // Skip first sample for streaming backends, fall back to first for one-shot CRI stats
+                        let first = stream.next().await;
+                        let second = stream.next().await;
+                        drop(stream);
+                        second.or(first)
+                    })
+                    .await
+                    .ok()
+                    .flatten()
                 });
             }
         }
@@ -8173,7 +9312,9 @@ impl ContainerRuntime {
 
                 // CPU: delta between current and previous sample
                 let total_usage = stats.cpu_total_usage;
-                if let Some(system_cpu) = stats.system_cpu_usage {
+                if let Some(nano_cores) = stats.cpu_nano_cores {
+                    total_cpu_pct += nano_cores as f64 / 10_000_000.0;
+                } else if let Some(system_cpu) = stats.system_cpu_usage {
                     let prev_total = stats.precpu_total_usage;
                     let prev_system = stats.precpu_system_cpu_usage.unwrap_or(0);
                     let cpu_delta = total_usage.saturating_sub(prev_total);
@@ -8199,6 +9340,56 @@ impl ContainerRuntime {
         );
 
         (cpu_millicores, total_memory_bytes)
+    }
+}
+
+fn supplemental_groups(
+    security: Option<&rusternetes_common::resources::pod::PodSecurityContext>,
+) -> Vec<i64> {
+    let mut groups = security
+        .and_then(|sc| sc.supplemental_groups.clone())
+        .unwrap_or_default();
+    if let Some(fs_group) = security.and_then(|sc| sc.fs_group) {
+        if !groups.contains(&fs_group) {
+            groups.push(fs_group);
+        }
+    }
+    groups
+}
+
+fn selinux_config(options: &rusternetes_common::resources::pod::SELinuxOptions) -> SelinuxConfig {
+    SelinuxConfig {
+        user: options.user.clone().unwrap_or_default(),
+        role: options.role.clone().unwrap_or_default(),
+        kind: options.type_.clone().unwrap_or_default(),
+        level: options.level.clone().unwrap_or_default(),
+    }
+}
+
+fn seccomp_config(
+    profile: &rusternetes_common::resources::SeccompProfile,
+) -> Result<SeccompConfig> {
+    match profile.r#type.as_str() {
+        "RuntimeDefault" => Ok(SeccompConfig::RuntimeDefault),
+        "Unconfined" => Ok(SeccompConfig::Unconfined),
+        "Localhost" => {
+            let path = profile
+                .localhost_profile
+                .as_deref()
+                .context("Missing localhost seccomp profile")?;
+            let relative = std::path::Path::new(path);
+            anyhow::ensure!(
+                !path.is_empty()
+                    && relative
+                        .components()
+                        .all(|c| matches!(c, std::path::Component::Normal(_))),
+                "Invalid localhost seccomp profile path"
+            );
+            Ok(SeccompConfig::Localhost(format!(
+                "/var/lib/kubelet/seccomp/{path}"
+            )))
+        }
+        ty => anyhow::bail!("Unsupported seccomp profile type: {ty}"),
     }
 }
 
@@ -8257,6 +9448,54 @@ impl Drop for StartInFlight {
             .unwrap_or_else(|e| e.into_inner())
             .remove(&self.name);
     }
+}
+
+/// `spec.hostNetwork: true`.
+fn is_host_network(pod: &Pod) -> bool {
+    pod.spec.as_ref().and_then(|s| s.host_network) == Some(true)
+}
+
+/// The node's own IPv4 address, the pod IP of a host-network pod: the
+/// address `$HOSTNAME` resolves to (the kubelet's InternalIP), else loopback.
+fn node_internal_ip() -> String {
+    if let Ok(hostname) = std::env::var("HOSTNAME") {
+        if let Ok(addrs) = std::net::ToSocketAddrs::to_socket_addrs(&(hostname.as_str(), 0u16)) {
+            for addr in addrs {
+                if let std::net::IpAddr::V4(ip) = addr.ip() {
+                    if !ip.is_loopback() {
+                        return ip.to_string();
+                    }
+                }
+            }
+        }
+    }
+    "127.0.0.1".to_string()
+}
+
+/// The pod's network namespace once CNI ADD succeeded. No network yet (the
+/// CNI plugin or its config is not there, e.g. a CNI agent still starting):
+/// a `CreateContainerError`, so the pod stays Pending and is tried again, as
+/// the upstream kubelet's NetworkNotReady does, instead of starting its
+/// containers without a network.
+fn pod_network_ready(netns: Option<String>, namespace: &str, pod_name: &str) -> Result<String> {
+    netns.with_context(|| {
+        format!(
+            "CreateContainerError: the pod network is not ready (CNI ADD failed for {}/{})",
+            namespace, pod_name
+        )
+    })
+}
+
+/// `CNI_ARGS` for a pod, as the CRI runtimes pass them: plugins such as
+/// Cilium's look the pod up by namespace and name.
+fn cni_args(pod: &Pod, container_id: &str) -> String {
+    format!(
+        "IgnoreUnknown=1;K8S_POD_NAMESPACE={};K8S_POD_NAME={};K8S_POD_INFRA_CONTAINER_ID={};K8S_POD_UID={}",
+        pod.metadata.namespace.as_deref().unwrap_or("default"),
+        pod.metadata.name,
+        crate::cni::runtime::cni_container_id(container_id),
+        pod.metadata.uid,
+    )
 }
 
 #[cfg(test)]
@@ -9483,170 +10722,6 @@ mod tests {
             .and_then(|s| s.enable_service_links)
             .unwrap_or(true);
         assert!(enable);
-    }
-
-    // --- DNS policy tests ---
-
-    #[test]
-    fn test_dns_policy_default_is_cluster_first() {
-        let pod = make_pod("test", "default", None, None);
-        let dns_policy = pod
-            .spec
-            .as_ref()
-            .and_then(|s| s.dns_policy.as_deref())
-            .unwrap_or("ClusterFirst");
-        assert_eq!(dns_policy, "ClusterFirst");
-    }
-
-    #[test]
-    fn test_dns_policy_none_produces_empty_content() {
-        let dns_policy = "None";
-        let content = match dns_policy {
-            "None" => String::new(),
-            _ => "nameserver 10.96.0.10\n".to_string(),
-        };
-        assert!(content.is_empty());
-    }
-
-    #[test]
-    fn test_dns_config_nameserver_prepend() {
-        use rusternetes_common::resources::pod::PodDNSConfig;
-
-        let dns_config = PodDNSConfig {
-            nameservers: Some(vec!["8.8.8.8".to_string()]),
-            searches: None,
-            options: None,
-        };
-
-        let existing = vec!["10.96.0.10".to_string()];
-        let mut merged = dns_config.nameservers.unwrap();
-        for ns in &existing {
-            if !merged.contains(ns) {
-                merged.push(ns.clone());
-            }
-        }
-
-        assert_eq!(merged, vec!["8.8.8.8", "10.96.0.10"]);
-    }
-
-    #[test]
-    fn test_dns_config_search_domains() {
-        use rusternetes_common::resources::pod::PodDNSConfig;
-
-        let dns_config = PodDNSConfig {
-            nameservers: None,
-            searches: Some(vec!["custom.local".to_string()]),
-            options: None,
-        };
-
-        let existing = vec!["default.svc.cluster.local".to_string()];
-        let mut merged = dns_config.searches.unwrap();
-        for s in &existing {
-            if !merged.contains(s) {
-                merged.push(s.clone());
-            }
-        }
-
-        assert_eq!(merged, vec!["custom.local", "default.svc.cluster.local"]);
-    }
-
-    #[test]
-    fn test_dns_config_options_with_value() {
-        use rusternetes_common::resources::pod::PodDNSConfigOption;
-
-        let opt = PodDNSConfigOption {
-            name: "ndots".to_string(),
-            value: Some("3".to_string()),
-        };
-
-        let opt_str = if let Some(ref val) = opt.value {
-            format!("{}:{}", opt.name, val)
-        } else {
-            opt.name.clone()
-        };
-
-        assert_eq!(opt_str, "ndots:3");
-    }
-
-    #[test]
-    fn test_dns_config_options_without_value() {
-        use rusternetes_common::resources::pod::PodDNSConfigOption;
-
-        let opt = PodDNSConfigOption {
-            name: "single-request-reopen".to_string(),
-            value: None,
-        };
-
-        let opt_str = if let Some(ref val) = opt.value {
-            format!("{}:{}", opt.name, val)
-        } else {
-            opt.name.clone()
-        };
-
-        assert_eq!(opt_str, "single-request-reopen");
-    }
-
-    #[test]
-    fn test_resolv_conf_parsing() {
-        let content = "nameserver 10.96.0.10\nsearch default.svc.cluster.local svc.cluster.local cluster.local\noptions ndots:5\n";
-
-        let mut nameservers = Vec::new();
-        let mut searches = Vec::new();
-        let mut options = Vec::new();
-
-        for line in content.lines() {
-            let line = line.trim();
-            if let Some(rest) = line.strip_prefix("nameserver ") {
-                nameservers.push(rest.to_string());
-            } else if let Some(rest) = line.strip_prefix("search ") {
-                for domain in rest.split_whitespace() {
-                    searches.push(domain.to_string());
-                }
-            } else if let Some(rest) = line.strip_prefix("options ") {
-                for opt in rest.split_whitespace() {
-                    options.push(opt.to_string());
-                }
-            }
-        }
-
-        assert_eq!(nameservers, vec!["10.96.0.10"]);
-        assert_eq!(
-            searches,
-            vec![
-                "default.svc.cluster.local",
-                "svc.cluster.local",
-                "cluster.local"
-            ]
-        );
-        assert_eq!(options, vec!["ndots:5"]);
-    }
-
-    #[test]
-    fn test_cluster_first_with_host_net_uses_cluster_dns() {
-        // ClusterFirstWithHostNet should use cluster DNS regardless of host network
-        let dns_policy = "ClusterFirstWithHostNet";
-        let is_host_network = true;
-        let cluster_dns = "10.96.0.10";
-
-        let uses_cluster_dns = match dns_policy {
-            "ClusterFirstWithHostNet" => true,          // always cluster DNS
-            "ClusterFirst" if is_host_network => false, // falls back to host DNS
-            "ClusterFirst" => true,
-            _ => false,
-        };
-
-        assert!(uses_cluster_dns);
-        assert_eq!(cluster_dns, "10.96.0.10");
-    }
-
-    #[test]
-    fn test_cluster_first_with_host_network_uses_host_dns() {
-        // ClusterFirst + hostNetwork=true should fall back to host DNS
-        let dns_policy = "ClusterFirst";
-        let is_host_network = true;
-
-        let uses_host_dns = dns_policy == "ClusterFirst" && is_host_network;
-        assert!(uses_host_dns);
     }
 
     #[test]
@@ -11894,7 +12969,9 @@ mod backend_tests {
     use std::collections::HashSet;
     use std::sync::Arc;
 
-    async fn runtime_with(backend: Arc<FakeBackend>) -> (ContainerRuntime, tempfile::TempDir) {
+    async fn runtime_with(
+        backend: Arc<dyn crate::backend::ContainerBackend>,
+    ) -> (ContainerRuntime, tempfile::TempDir) {
         let volumes = tempfile::tempdir().unwrap();
         let runtime = ContainerRuntime::with_backend(
             backend,
@@ -11910,15 +12987,573 @@ mod backend_tests {
         (runtime, volumes)
     }
 
+    /// Regression: the pre-flight used to enable CNI exactly when
+    /// `ip netns add` failed, which left pods pointing at a pause container
+    /// that CNI mode never starts.
+    #[test]
+    fn cni_needs_working_netns_and_a_backend_that_joins_it() {
+        use super::NetnsProbe;
+        let usable =
+            |plugins, netns, joins| ContainerRuntime::cni_usable(plugins, netns, joins).is_ok();
+        let fails = || NetnsProbe::Fails("Operation not permitted".to_string());
+
+        assert!(!usable(true, fails(), false));
+        assert!(!usable(true, fails(), true));
+        // Docker/Podman cannot join kubelet-made namespaces: unchanged, no CNI.
+        assert!(!usable(true, NetnsProbe::Works, false));
+        assert!(usable(true, NetnsProbe::Works, true));
+        assert!(!usable(false, NetnsProbe::Works, true));
+    }
+
     #[tokio::test]
     async fn uts_container_mode_comes_from_backend_identity() {
         let docker = Arc::new(FakeBackend::new("Docker Engine - Community Engine"));
         let (runtime, _v) = runtime_with(docker).await;
         assert!(!runtime.supports_uts_container_mode);
+        assert!(!runtime.relabel_pod_volumes);
 
         let podman = Arc::new(FakeBackend::new("Podman Engine"));
         let (runtime, _v) = runtime_with(podman).await;
         assert!(runtime.supports_uts_container_mode);
+        assert!(runtime.relabel_pod_volumes);
+    }
+
+    #[tokio::test]
+    async fn projected_trust_bundles_gate_start_and_refresh_in_place() {
+        use rusternetes_common::resources::{ClusterTrustBundle, Event};
+        use rusternetes_storage::{build_key, MemoryStorage, Storage, StorageBackend};
+
+        let backend = Arc::new(FakeBackend::new("cri-o://mock"));
+        let (runtime, dir) = runtime_with(backend.clone()).await;
+        let storage = Arc::new(StorageBackend::Memory(Arc::new(MemoryStorage::new())));
+        let runtime = runtime.with_storage(storage.clone());
+        let pod = serde_json::from_value(serde_json::json!({
+            "apiVersion": "v1", "kind": "Pod",
+            "metadata": {"name": "projected-test", "namespace": "demo", "uid": "test-uid"},
+            "spec": {
+                "automountServiceAccountToken": false,
+                "containers": [{"name": "app", "image": "example"}],
+                "volumes": [{"name": "ca", "projected": {"sources": [
+                    {"clusterTrustBundle": {"name": "missing", "path": "optional", "optional": true}},
+                    {"clusterTrustBundle": {"name": "bundle", "path": "nested/required"}}
+                ]}}]
+            }
+        }))
+        .unwrap();
+        let mounted = dir.path().join("projected-test/ca");
+
+        let error = runtime.start_pod(&pod).await.unwrap_err();
+
+        assert!(format!("{error:#}").contains("no ClusterTrustBundle"));
+        assert!(backend.calls().is_empty());
+        assert_eq!(std::fs::read(mounted.join("optional")).unwrap(), b"");
+        assert!(!mounted.join("nested/required").exists());
+        let event: Event = storage
+            .get(&build_key("events", Some("demo"), "failedmount.test-uid"))
+            .await
+            .unwrap();
+        assert_eq!(event.reason, "FailedMount");
+
+        let key = build_key("clustertrustbundles", None, "bundle");
+        let first = "-----BEGIN CERTIFICATE-----\nYQ==\n-----END CERTIFICATE-----\n";
+        let second = "-----BEGIN CERTIFICATE-----\nYg==\n-----END CERTIFICATE-----\n";
+        let mut bundle = storage
+            .create(&key, &ClusterTrustBundle::new("bundle", None, first.into()))
+            .await
+            .unwrap();
+        runtime.create_pod_volumes(&pod).await.unwrap();
+        assert_eq!(
+            std::fs::read_to_string(mounted.join("nested/required")).unwrap(),
+            first
+        );
+
+        bundle.spec.trust_bundle = second.into();
+        storage.update(&key, &bundle).await.unwrap();
+        runtime
+            .resync_volumes(&pod, storage.as_ref())
+            .await
+            .unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(mounted.join("nested/required")).unwrap(),
+            second
+        );
+        assert_eq!(std::fs::read(mounted.join("optional")).unwrap(), b"");
+    }
+
+    #[tokio::test]
+    async fn pod_certificate_publishes_only_after_signer_issues_matching_certificate() {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        use rusternetes_common::resources::{
+            Node, PodCertificateRequest, PodCertificateRequestStatus, ServiceAccount,
+        };
+        use rusternetes_storage::{
+            build_key, build_prefix, MemoryStorage, Storage, StorageBackend,
+        };
+
+        let backend = Arc::new(FakeBackend::new("cri-o://mock"));
+        let (runtime, dir) = runtime_with(backend.clone()).await;
+        let storage = Arc::new(StorageBackend::Memory(Arc::new(MemoryStorage::new())));
+        let runtime = runtime.with_storage(storage.clone());
+        let pod = serde_json::from_value(serde_json::json!({
+            "apiVersion": "v1", "kind": "Pod",
+            "metadata": {"name": "identity", "namespace": "demo", "uid": "pod-uid"},
+            "spec": {
+                "automountServiceAccountToken": false, "nodeName": "node-1", "serviceAccountName": "client",
+                "containers": [{"name": "app", "image": "example", "terminationMessagePath": "",
+                    "volumeMounts": [{"name": "tls", "mountPath": "/tls"}]}],
+                "volumes": [{"name": "tls", "projected": {"sources": [
+                    {"podCertificate": {
+                        "signerName": "example.test/signer", "keyType": "ECDSAP256",
+                        "credentialBundlePath": "bundle.pem", "keyPath": "private/key.pem",
+                        "certificateChainPath": "chain.pem",
+                        "userAnnotations": {"example.test/spiffe": "demo/client"}
+                    }}
+                ]}}]
+            }
+        }))
+        .unwrap();
+        let node: Node = serde_json::from_value(serde_json::json!({
+            "apiVersion": "v1", "kind": "Node", "metadata": {"name": "node-1", "uid": "node-uid"}
+        }))
+        .unwrap();
+        let account: ServiceAccount = serde_json::from_value(serde_json::json!({
+            "apiVersion": "v1", "kind": "ServiceAccount",
+            "metadata": {"name": "client", "namespace": "demo", "uid": "account-uid"}
+        }))
+        .unwrap();
+        storage
+            .create(&build_key("nodes", None, "node-1"), &node)
+            .await
+            .unwrap();
+        storage
+            .create(
+                &build_key("serviceaccounts", Some("demo"), "client"),
+                &account,
+            )
+            .await
+            .unwrap();
+        let mounted = dir.path().join(".pod-certificates/identity/pod-uid/tls");
+
+        for _ in 0..2 {
+            let error = runtime.start_pod(&pod).await.unwrap_err();
+            assert!(format!("{error:#}").contains("Waiting for PodCertificateRequest"));
+        }
+        assert!(backend.calls().is_empty());
+        assert!(!mounted.join("bundle.pem").exists());
+        let mut requests: Vec<PodCertificateRequest> = storage
+            .list(&build_prefix("podcertificaterequests", Some("demo")))
+            .await
+            .unwrap();
+        assert_eq!(requests.len(), 1);
+        let mut request = requests.remove(0);
+        assert_eq!(request.spec.pod_name, "identity");
+        assert_eq!(request.spec.pod_uid, "pod-uid");
+        assert_eq!(request.spec.service_account_name, "client");
+        assert_eq!(request.spec.service_account_uid, "account-uid");
+        assert_eq!(request.spec.node_uid, "node-uid");
+        assert_eq!(request.spec.max_expiration_seconds, Some(86_400));
+        assert_eq!(
+            request.spec.unverified_user_annotations.as_ref().unwrap()["example.test/spiffe"],
+            "demo/client"
+        );
+        let der = STANDARD
+            .decode(request.spec.stub_pkcs10_request.as_ref().unwrap())
+            .unwrap();
+        let signer = rcgen::generate_simple_self_signed(vec!["example.test".into()]).unwrap();
+        let chain = rcgen::CertificateSigningRequestParams::from_der(&der.into())
+            .unwrap()
+            .signed_by(&signer.cert, &signer.key_pair)
+            .unwrap()
+            .pem();
+        request.status = Some(PodCertificateRequestStatus {
+            certificate_chain: Some(chain.clone()),
+            ..Default::default()
+        });
+        storage
+            .update(
+                &build_key(
+                    "podcertificaterequests",
+                    Some("demo"),
+                    &request.metadata.name,
+                ),
+                &request,
+            )
+            .await
+            .unwrap();
+
+        let paths = runtime.create_pod_volumes(&pod).await.unwrap();
+        let container = &pod.spec.as_ref().unwrap().containers[0];
+        runtime
+            .start_container(&pod, container, &paths, None, None, None)
+            .await
+            .unwrap();
+
+        assert_eq!(std::path::Path::new(&paths["tls"]), mounted);
+        let key = std::fs::read_to_string(mounted.join("private/key.pem")).unwrap();
+        assert!(key.starts_with("-----BEGIN PRIVATE KEY-----"));
+        assert_eq!(
+            std::fs::read_to_string(mounted.join("chain.pem")).unwrap(),
+            chain
+        );
+        assert_eq!(
+            std::fs::read_to_string(mounted.join("bundle.pem")).unwrap(),
+            key + &chain
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(mounted.join("bundle.pem"))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o644);
+            let root = dir.path().join(".pod-certificates").metadata().unwrap();
+            assert_eq!(root.permissions().mode() & 0o777, 0o700);
+        }
+        let state = backend.state.lock().unwrap();
+        let config = &state.containers["identity_app"].config;
+        let binds = config.host_config.as_ref().unwrap().binds.as_ref().unwrap();
+        assert!(binds.contains(&format!("{}:/tls:ro,z", mounted.display())));
+        assert!(binds
+            .iter()
+            .any(|bind| bind.ends_with(":/dev/termination-log:z")));
+    }
+
+    #[tokio::test]
+    async fn cri_image_volume_pulls_always_and_mounts_by_id_read_only() {
+        let backend = Arc::new(FakeBackend::new("cri-o://mock"));
+        let (runtime, dir) = runtime_with(backend.clone()).await;
+        let image = "registry.example.org/project/artifact:1";
+        let id = "sha256:artifact";
+        backend
+            .state
+            .lock()
+            .unwrap()
+            .image_ids
+            .insert(image.into(), id.into());
+        let pod: rusternetes_common::resources::Pod = serde_json::from_value(serde_json::json!({
+            "apiVersion": "v1", "kind": "Pod",
+            "metadata": {"name": "image-test", "uid": "test-uid"},
+            "spec": {
+                "containers": [{"name": "app", "image": "example", "volumeMounts": [
+                    {"name": "artifact", "mountPath": "/artifact"}
+                ]}],
+                "volumes": [{"name": "artifact", "image": {"reference": image, "pullPolicy": "Always"}}]
+            }
+        }))
+        .unwrap();
+
+        let paths = runtime.create_pod_volumes(&pod).await.unwrap();
+        runtime
+            .start_container(
+                &pod,
+                &pod.spec.as_ref().unwrap().containers[0],
+                &paths,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(runtime.existing_volume_paths(&pod).await.unwrap(), paths);
+
+        assert!(!dir.path().join("image-test/artifact").exists());
+        let state = backend.state.lock().unwrap();
+        assert_eq!(state.pulls, [image]);
+        let mounts = state.containers["image-test_app"]
+            .config
+            .host_config
+            .as_ref()
+            .unwrap()
+            .mounts
+            .as_ref()
+            .unwrap();
+        assert_eq!(mounts.len(), 1);
+        assert_eq!(mounts[0].image.as_deref(), Some(id));
+        assert_eq!(mounts[0].target.as_deref(), Some("/artifact"));
+        assert_eq!(mounts[0].read_only, Some(true));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn cri_memory_emptydir_and_hosts_are_pod_binds() {
+        use std::os::unix::fs::PermissionsExt;
+        let backend = Arc::new(FakeBackend::new("cri-o://mock"));
+        let (runtime, dir) = runtime_with(backend.clone()).await;
+        let name = format!("tmpfs-{}", std::process::id());
+        let pod = serde_json::from_value(serde_json::json!({
+            "apiVersion":"v1","kind":"Pod","metadata":{"name":name,"uid":"test-uid"},
+            "spec":{"containers":[{"name":"app","image":"example","volumeMounts":[
+                {"name":"cache","mountPath":"/cache"},{"name":"original","mountPath":"/etc/hosts-original"}
+            ]}],"hostAliases":[{"ip":"10.1.2.3","hostnames":["extra"]}],
+            "volumes":[{"name":"cache","emptyDir":{"medium":"Memory"}},{"name":"original","hostPath":{"path":"/etc/hosts"}}]}
+        }))
+        .unwrap();
+        let paths = runtime.create_pod_volumes(&pod).await.unwrap();
+        let memory = std::path::Path::new(&paths["cache"]);
+        assert!(memory.starts_with("/dev/shm"));
+        assert_eq!(
+            memory.metadata().unwrap().permissions().mode() & 0o777,
+            0o777
+        );
+        std::fs::write(memory.join("shared"), "init").unwrap();
+        assert_eq!(runtime.create_pod_volumes(&pod).await.unwrap(), paths);
+        assert_eq!(std::fs::read(memory.join("shared")).unwrap(), b"init");
+
+        runtime
+            .start_container(
+                &pod,
+                &pod.spec.as_ref().unwrap().containers[0],
+                &paths,
+                None,
+                None,
+                Some("10.0.0.2"),
+            )
+            .await
+            .unwrap();
+        {
+            let state = backend.state.lock().unwrap();
+            let host = state.containers[&format!("{name}_app")]
+                .config
+                .host_config
+                .as_ref()
+                .unwrap();
+            assert!(host.tmpfs.is_none());
+            let binds = host.binds.as_ref().unwrap();
+            assert!(binds.contains(&format!("{}:/cache:z", memory.display())));
+            let hosts = dir.path().join(&name).join("hosts");
+            assert!(binds.contains(&format!("{}:/etc/hosts:z", hosts.display())));
+            let text = std::fs::read_to_string(hosts).unwrap();
+            assert!(text.starts_with("# Kubernetes-managed hosts file.\n"));
+            assert!(text.contains(&format!("10.0.0.2\t{name}\n")));
+            assert!(text.contains("10.1.2.3\textra\n"));
+        }
+        runtime.cleanup_pod_volumes(&name).await.unwrap();
+        assert!(!memory.exists());
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn podman_secret_mount_has_traversable_directories_and_selinux_relabel() {
+        use rusternetes_common::resources::{Pod, Secret};
+        use rusternetes_storage::{Storage, StorageBackend};
+        use serde_json::json;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let backend = Arc::new(FakeBackend::new("Podman Engine"));
+        let (runtime, volumes) = runtime_with(backend.clone()).await;
+        let storage = Arc::new(StorageBackend::new_memory());
+        let runtime = runtime.with_storage(storage.clone());
+        let secret: Secret = serde_json::from_value(json!({
+            "apiVersion": "v1", "kind": "Secret",
+            "metadata": {"name": "credentials", "namespace": "default"},
+            "data": {"key": "dGVzdA=="}
+        }))
+        .unwrap();
+        let group = volumes.path().metadata().unwrap().gid();
+        let pod: Pod = serde_json::from_value(json!({
+            "apiVersion": "v1", "kind": "Pod",
+            "metadata": {"name": "web", "namespace": "default"},
+            "spec": {
+                "dnsPolicy": "Default",
+                "securityContext": {"runAsUser": 1000650000u32, "fsGroup": group},
+                "containers": [{
+                    "name": "app", "image": "example",
+                    "env": [{"name":"KEY","value":"key"}],
+                    "volumeMounts": [{"name": "credentials", "mountPath": "/secret"},
+                        {"name":"credentials","subPathExpr":"nested/$(KEY)","mountPath":"/key"}]
+                }],
+                "volumes": [{"name": "credentials", "secret": {
+                    "secretName": "credentials", "defaultMode": 0o640,
+                    "items": [{"key": "key", "path": "nested/key"}]
+                }}]
+            }
+        }))
+        .unwrap();
+        storage
+            .create("/registry/secrets/default/credentials", &secret)
+            .await
+            .unwrap();
+
+        let paths = runtime.create_pod_volumes(&pod).await.unwrap();
+        let container = &pod.spec.as_ref().unwrap().containers[0];
+        runtime
+            .start_container(&pod, container, &paths, None, None, None)
+            .await
+            .unwrap();
+
+        let root = std::path::Path::new(&paths["credentials"]);
+        assert_eq!(
+            root.metadata().unwrap().permissions().mode() & 0o7777,
+            0o2755
+        );
+        assert_eq!(
+            root.join("nested").metadata().unwrap().permissions().mode() & 0o7777,
+            0o2755
+        );
+        let file = root.join("nested/key").metadata().unwrap();
+        assert_eq!(file.gid(), group);
+        assert_eq!(file.permissions().mode() & 0o777, 0o640);
+        let mut held_file = std::fs::File::open(root.join("nested/key")).unwrap();
+        let mut updated: Secret = storage
+            .get("/registry/secrets/default/credentials")
+            .await
+            .unwrap();
+        updated
+            .data
+            .as_mut()
+            .unwrap()
+            .insert("key".into(), b"rotated".to_vec());
+        storage
+            .update("/registry/secrets/default/credentials", &updated)
+            .await
+            .unwrap();
+        runtime.refresh_volumes(&pod).await.unwrap();
+
+        let mut prior_contents = String::new();
+        std::io::Read::read_to_string(&mut held_file, &mut prior_contents).unwrap();
+        assert_eq!(prior_contents, "test");
+        assert_eq!(std::fs::read(root.join("nested/key")).unwrap(), b"rotated");
+        let state = backend.state.lock().unwrap();
+        let config = &state.containers["web_app"].config;
+        assert_eq!(config.user.as_deref(), Some("1000650000"));
+        assert!(config.supplemental_groups.contains(&i64::from(group)));
+        let binds = config.host_config.as_ref().unwrap().binds.as_ref().unwrap();
+        assert!(binds.contains(&format!("{}/nested/key:/key:ro,z", root.display())));
+        assert!(
+            binds.contains(&format!("{}:/secret:ro,z", root.display())),
+            "{binds:?}"
+        );
+    }
+
+    #[test]
+    fn static_pods_cannot_read_api_sources() {
+        use serde_json::json;
+        let mut pod: rusternetes_common::resources::Pod = serde_json::from_value(json!({
+            "apiVersion":"v1","kind":"Pod","metadata":{"name":"static","annotations":{"kubernetes.io/config.source":"file"}},
+            "spec":{"containers":[{"name":"app","image":"example"}],"volumes":[{"name":"v","projected":{"sources":[{"configMap":{"name":"config"}}]}}]}
+        }))
+        .unwrap();
+        assert!(super::validate_static_pod(&pod).is_err());
+
+        pod.metadata
+            .annotations
+            .as_mut()
+            .unwrap()
+            .insert("kubernetes.io/config.source".into(), "api".into());
+        assert!(super::validate_static_pod(&pod).is_ok());
+    }
+
+    #[tokio::test]
+    async fn pod_dns_policy_populates_pause_dns_and_mounts_resolv_conf() {
+        use rusternetes_common::resources::Pod;
+        use serde_json::json;
+        use std::collections::HashMap;
+
+        let docker = Arc::new(FakeBackend::new("Docker Engine - Community Engine"));
+        let (docker_rt, docker_vols) = runtime_with(docker.clone()).await;
+        let pod: Pod = serde_json::from_value(json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": {"name": "web", "namespace": "demo"},
+            "spec": {
+                "containers": [{"name": "app", "image": "example"}]
+            }
+        }))
+        .unwrap();
+
+        let _ = docker_rt.start_pause_container("web", &pod).await;
+        let container = &pod.spec.as_ref().unwrap().containers[0];
+        docker_rt
+            .start_container(&pod, container, &HashMap::new(), None, None, None)
+            .await
+            .unwrap();
+
+        let expected_resolv = docker_vols.path().join("web/resolv.conf");
+        assert_eq!(
+            std::fs::read_to_string(&expected_resolv).unwrap(),
+            "nameserver 10.96.0.10\n\
+             search demo.svc.cluster.local svc.cluster.local cluster.local\n\
+             options ndots:5\n"
+        );
+        {
+            let st = docker.state.lock().unwrap();
+            let pause_hc = st.containers["web_pause"]
+                .config
+                .host_config
+                .as_ref()
+                .unwrap();
+            assert_eq!(
+                pause_hc.dns.as_deref(),
+                Some(&["10.96.0.10".to_string()][..])
+            );
+            assert!(pause_hc.dns_search.is_none());
+            assert!(pause_hc.dns_options.is_none());
+
+            let app_binds = st.containers["web_app"]
+                .config
+                .host_config
+                .as_ref()
+                .unwrap()
+                .binds
+                .as_ref()
+                .unwrap();
+            assert!(
+                app_binds.contains(&format!(
+                    "{}:/etc/resolv.conf:ro",
+                    expected_resolv.display()
+                )),
+                "{app_binds:?}"
+            );
+        }
+
+        let podman = Arc::new(FakeBackend::new("Podman Engine"));
+        let (podman_rt, podman_vols) = runtime_with(podman.clone()).await;
+        let custom_pod: Pod = serde_json::from_value(json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": {"name": "custom", "namespace": "demo"},
+            "spec": {
+                "dnsPolicy": "None",
+                "dnsConfig": {
+                    "nameservers": ["192.0.2.53"],
+                    "searches": ["edge.local"],
+                    "options": [{"name": "ndots", "value": "2"}]
+                },
+                "containers": [{"name": "app", "image": "example"}]
+            }
+        }))
+        .unwrap();
+
+        let _ = podman_rt.start_pause_container("custom", &custom_pod).await;
+        let container = &custom_pod.spec.as_ref().unwrap().containers[0];
+        podman_rt
+            .start_container(&custom_pod, container, &HashMap::new(), None, None, None)
+            .await
+            .unwrap();
+
+        let custom_resolv = podman_vols.path().join("custom/resolv.conf");
+        assert_eq!(
+            std::fs::read_to_string(&custom_resolv).unwrap(),
+            "nameserver 192.0.2.53\nsearch edge.local\noptions ndots:2\n"
+        );
+        let st = podman.state.lock().unwrap();
+        let app_binds = st.containers["custom_app"]
+            .config
+            .host_config
+            .as_ref()
+            .unwrap()
+            .binds
+            .as_ref()
+            .unwrap();
+        assert!(
+            app_binds.contains(&format!(
+                "{}:/etc/resolv.conf:ro,z",
+                custom_resolv.display()
+            )),
+            "{app_binds:?}"
+        );
     }
 
     #[tokio::test]
@@ -11970,5 +13605,679 @@ mod backend_tests {
 
         assert_eq!(removed, 3);
         assert_eq!(backend.names(), vec!["kept_app", "kept_newer"]);
+    }
+
+    #[tokio::test]
+    async fn cri_sandbox_receives_pod_annotations_for_multus() {
+        use crate::backend::*;
+
+        struct CriFakeBackend(Arc<FakeBackend>);
+
+        #[async_trait::async_trait]
+        impl ContainerBackend for CriFakeBackend {
+            fn manages_pod_network(&self) -> bool {
+                true
+            }
+            async fn version_identity(&self) -> anyhow::Result<String> {
+                self.0.version_identity().await
+            }
+            async fn inspect_image(&self, image: &str) -> anyhow::Result<ImageInspect> {
+                self.0.inspect_image(image).await
+            }
+            fn pull_image<'a>(&'a self, image: &'a str) -> BackendStream<'a, PullProgress> {
+                self.0.pull_image(image)
+            }
+            async fn create_container(
+                &self,
+                name: &str,
+                config: ContainerConfig,
+            ) -> anyhow::Result<String> {
+                self.0.create_container(name, config).await
+            }
+            async fn start_container(&self, name: &str) -> anyhow::Result<()> {
+                self.0.start_container(name).await
+            }
+            async fn stop_container(
+                &self,
+                name: &str,
+                options: StopContainerOptions,
+            ) -> anyhow::Result<()> {
+                self.0.stop_container(name, options).await
+            }
+            async fn remove_container(
+                &self,
+                name: &str,
+                options: RemoveContainerOptions,
+            ) -> anyhow::Result<()> {
+                self.0.remove_container(name, options).await
+            }
+            async fn list_containers(
+                &self,
+                options: ListContainersOptions,
+            ) -> anyhow::Result<Vec<ContainerSummary>> {
+                self.0.list_containers(options).await
+            }
+            async fn inspect_container(&self, name: &str) -> anyhow::Result<ContainerInspect> {
+                self.0.inspect_container(name).await
+            }
+            async fn update_container(
+                &self,
+                name: &str,
+                options: UpdateContainerOptions,
+            ) -> anyhow::Result<()> {
+                self.0.update_container(name, options).await
+            }
+            fn stats<'a>(
+                &'a self,
+                name: &'a str,
+                options: StatsOptions,
+            ) -> BackendStream<'a, ContainerStats> {
+                self.0.stats(name, options)
+            }
+            async fn create_exec(
+                &self,
+                name: &str,
+                options: CreateExecOptions,
+            ) -> anyhow::Result<String> {
+                self.0.create_exec(name, options).await
+            }
+            async fn start_exec(&self, exec_id: &str) -> anyhow::Result<StartExecResults> {
+                self.0.start_exec(exec_id).await
+            }
+            async fn inspect_exec(&self, exec_id: &str) -> anyhow::Result<ExecInspect> {
+                self.0.inspect_exec(exec_id).await
+            }
+            fn logs<'a>(
+                &'a self,
+                name: &'a str,
+                options: LogsOptions,
+            ) -> BackendStream<'a, LogOutput> {
+                self.0.logs(name, options)
+            }
+            fn download_from_container<'a>(
+                &'a self,
+                name: &'a str,
+                path: &'a str,
+            ) -> BackendStream<'a, Vec<u8>> {
+                self.0.download_from_container(name, path)
+            }
+            async fn list_volumes(&self) -> anyhow::Result<Vec<String>> {
+                self.0.list_volumes().await
+            }
+            async fn remove_volume(&self, name: &str) -> anyhow::Result<()> {
+                self.0.remove_volume(name).await
+            }
+        }
+
+        let backend = Arc::new(FakeBackend::new("cri-o://mock"));
+        let (runtime, _v) = runtime_with(Arc::new(CriFakeBackend(backend.clone()))).await;
+        let pod: rusternetes_common::resources::Pod = serde_json::from_value(serde_json::json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": {
+                "name": "multus-pod",
+                "namespace": "telco",
+                "uid": "multus-uid",
+                "annotations": {
+                    "k8s.v1.cni.cncf.io/networks": "telco/net1-bridge",
+                    "example.com/custom": "kept"
+                }
+            },
+            "spec": {
+                "automountServiceAccountToken": false,
+                "containers": [{"name": "app", "image": "example"}]
+            }
+        }))
+        .unwrap();
+
+        // FakeBackend returns no network IP on inspect, after creating the pause sandbox.
+        let _ = runtime.start_pause_container("multus-pod", &pod).await;
+
+        assert!(backend
+            .calls()
+            .iter()
+            .any(|call| call == "create multus-pod_pause"));
+        let state = backend.state.lock().unwrap();
+        let sandbox = state.containers["multus-pod_pause"]
+            .config
+            .sandbox
+            .as_ref()
+            .expect("CRI backend should populate SandboxConfig");
+        assert_eq!(sandbox.pod_name, "multus-pod");
+        assert_eq!(sandbox.namespace, "telco");
+        assert_eq!(sandbox.uid, "multus-uid");
+        assert_eq!(
+            sandbox
+                .annotations
+                .get("k8s.v1.cni.cncf.io/networks")
+                .map(String::as_str),
+            Some("telco/net1-bridge")
+        );
+        assert_eq!(
+            sandbox
+                .annotations
+                .get("example.com/custom")
+                .map(String::as_str),
+            Some("kept")
+        );
+    }
+
+    #[tokio::test]
+    async fn token_requester_mints_tokens_via_api_server_and_falls_back_to_kube_root_ca() {
+        use axum::{extract::Path, routing::post, Json, Router};
+        use rusternetes_common::{
+            auth::{KubeRef, KubernetesClaims, ServiceAccountClaims, TokenManager},
+            resources::{ConfigMap, Pod, Secret, ServiceAccount, TokenRequest, TokenRequestStatus},
+        };
+        use rusternetes_storage::{build_key, MemoryStorage, Storage, StorageBackend};
+
+        let api_key = rcgen::KeyPair::generate().unwrap().serialize_pem();
+        let api_tm = Arc::new(TokenManager::new_es256(api_key.as_bytes()).unwrap());
+        let api_tm_handler = api_tm.clone();
+
+        let app = Router::new().route(
+            "/api/v1/namespaces/:namespace/serviceaccounts/:name/token",
+            post(
+                move |Path((ns, sa)): Path<(String, String)>, Json(mut req): Json<TokenRequest>| {
+                    let tm = api_tm_handler.clone();
+                    async move {
+                        let now = chrono::Utc::now().timestamp();
+                        let exp = now + req.spec.expiration_seconds.unwrap_or(3600);
+                        let aud = if req.spec.audiences.is_empty() {
+                            vec!["rusternetes".to_string()]
+                        } else {
+                            req.spec.audiences.clone()
+                        };
+                        let bound = req.spec.bound_object_ref.clone();
+                        let pod_name = bound.as_ref().and_then(|b| b.name.clone());
+                        let pod_uid = bound.as_ref().and_then(|b| b.uid.clone());
+
+                        let claims = ServiceAccountClaims {
+                            sub: format!("system:serviceaccount:{ns}:{sa}"),
+                            namespace: ns.clone(),
+                            uid: "sa-uid-123".to_string(),
+                            iat: now,
+                            exp,
+                            iss: rusternetes_common::auth::SERVICE_ACCOUNT_ISSUER.to_string(),
+                            aud,
+                            kubernetes: Some(KubernetesClaims {
+                                namespace: ns,
+                                svcacct: KubeRef {
+                                    name: sa,
+                                    uid: "sa-uid-123".to_string(),
+                                },
+                                pod: pod_name.as_ref().map(|n| KubeRef {
+                                    name: n.clone(),
+                                    uid: pod_uid.clone().unwrap_or_default(),
+                                }),
+                                node: None,
+                            }),
+                            pod_name,
+                            pod_uid,
+                            node_name: None,
+                            node_uid: None,
+                        };
+                        let token = tm.generate_token(claims).unwrap();
+                        req.status = Some(TokenRequestStatus {
+                            token,
+                            expiration_timestamp: "2030-01-01T00:00:00Z".to_string(),
+                        });
+                        Json(req)
+                    }
+                },
+            ),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let backend = Arc::new(FakeBackend::new("cri-o://mock"));
+        let volumes = tempfile::tempdir().unwrap();
+        let storage = Arc::new(StorageBackend::Memory(Arc::new(MemoryStorage::new())));
+
+        let mut sa = ServiceAccount::new("default", "demo");
+        sa.metadata.uid = "sa-uid-123".to_string();
+        storage
+            .create(&build_key("serviceaccounts", Some("demo"), "default"), &sa)
+            .await
+            .unwrap();
+
+        let expected_ca =
+            "-----BEGIN CERTIFICATE-----\nCLUSTER_ROOT_CA\n-----END CERTIFICATE-----\n";
+        let cm: ConfigMap = serde_json::from_value(serde_json::json!({
+            "apiVersion": "v1",
+            "kind": "ConfigMap",
+            "metadata": {"name": "kube-root-ca.crt", "namespace": "demo"},
+            "data": {"ca.crt": expected_ca}
+        }))
+        .unwrap();
+        storage
+            .create(
+                &build_key("configmaps", Some("demo"), "kube-root-ca.crt"),
+                &cm,
+            )
+            .await
+            .unwrap();
+
+        let secret: Secret = serde_json::from_value(serde_json::json!({
+            "apiVersion": "v1",
+            "kind": "Secret",
+            "metadata": {"name": "default-token", "namespace": "demo"},
+            "data": {"token": "c3RhdGlj"}
+        }))
+        .unwrap();
+        storage
+            .create(
+                &build_key("secrets", Some("demo"), "default-token"),
+                &secret,
+            )
+            .await
+            .unwrap();
+
+        let requester =
+            super::TokenRequester::new(format!("http://{addr}"), None, None, None).unwrap();
+        let runtime = ContainerRuntime::with_backend_and_token_requester(
+            backend,
+            volumes.path().to_string_lossy().into_owned(),
+            "10.96.0.10".to_string(),
+            "cluster.local".to_string(),
+            "rusternetes".to_string(),
+            "10.96.0.1".to_string(),
+            false,
+            Some(requester),
+        )
+        .await
+        .unwrap()
+        .with_storage(storage);
+
+        assert!(runtime.token_manager.is_none());
+
+        let pod: Pod = serde_json::from_value(serde_json::json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": {"name": "worker-pod", "namespace": "demo", "uid": "pod-uid-999"},
+            "spec": {
+                "serviceAccountName": "default",
+                "containers": [{"name": "app", "image": "example"}],
+                "volumes": [
+                    {
+                        "name": "projected-sa",
+                        "projected": {
+                            "sources": [{
+                                "serviceAccountToken": {
+                                    "path": "token",
+                                    "expirationSeconds": 720,
+                                    "audience": "custom-aud"
+                                }
+                            }]
+                        }
+                    },
+                    {
+                        "name": "kube-api-access-secret",
+                        "secret": {"secretName": "default-token"}
+                    }
+                ]
+            }
+        }))
+        .unwrap();
+
+        let paths = runtime.create_pod_volumes(&pod).await.unwrap();
+        let projected_token =
+            std::fs::read_to_string(std::path::Path::new(&paths["projected-sa"]).join("token"))
+                .unwrap();
+        let claims = api_tm
+            .validate_token_with_audiences(&projected_token, &["custom-aud".to_string()])
+            .unwrap();
+        assert_eq!(claims.sub, "system:serviceaccount:demo:default");
+        assert_eq!(claims.pod_name.as_deref(), Some("worker-pod"));
+        assert_eq!(claims.pod_uid.as_deref(), Some("pod-uid-999"));
+        assert_eq!(claims.exp - claims.iat, 720);
+
+        let secret_vol = std::path::Path::new(&paths["kube-api-access-secret"]);
+        let secret_token = std::fs::read_to_string(secret_vol.join("token")).unwrap();
+        let secret_claims = api_tm.validate_token(&secret_token).unwrap();
+        assert_eq!(secret_claims.pod_name.as_deref(), Some("worker-pod"));
+
+        // Verify ca.crt fallback from kube-root-ca.crt when CA_CERT_PATH points to a non-existent file
+        std::env::set_var("CA_CERT_PATH", volumes.path().join("missing-ca.crt"));
+        let default_sa_dir = runtime
+            .create_serviceaccount_token_volume(&pod)
+            .await
+            .unwrap();
+        std::env::remove_var("CA_CERT_PATH");
+        let ca_written =
+            std::fs::read_to_string(std::path::Path::new(&default_sa_dir).join("ca.crt")).unwrap();
+        assert_eq!(ca_written, expected_ca);
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn empty_sub_path_and_sub_path_expr_mount_whole_volume_without_error() {
+        let backend = Arc::new(FakeBackend::new("cri-o://mock"));
+        let (runtime, _volumes) = runtime_with(backend.clone()).await;
+        let pod: rusternetes_common::resources::Pod = serde_json::from_value(serde_json::json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": {
+                "name": "empty-subpath-pod",
+                "namespace": "default",
+                "uid": "empty-subpath-uid"
+            },
+            "spec": {
+                "automountServiceAccountToken": false,
+                "containers": [{
+                    "name": "app",
+                    "image": "example:1",
+                    "volumeMounts": [{
+                        "name": "results",
+                        "mountPath": "/tmp/results",
+                        "subPath": "",
+                        "subPathExpr": ""
+                    }]
+                }],
+                "volumes": [{
+                    "name": "results",
+                    "emptyDir": {}
+                }]
+            }
+        }))
+        .unwrap();
+
+        let paths = runtime.create_pod_volumes(&pod).await.unwrap();
+        runtime
+            .start_container(
+                &pod,
+                &pod.spec.as_ref().unwrap().containers[0],
+                &paths,
+                None,
+                None,
+                Some("10.0.0.2"),
+            )
+            .await
+            .unwrap();
+
+        let state = backend.state.lock().unwrap();
+        let binds = state.containers["empty-subpath-pod_app"]
+            .config
+            .host_config
+            .as_ref()
+            .unwrap()
+            .binds
+            .as_ref()
+            .unwrap();
+        assert!(
+            binds
+                .iter()
+                .any(|b| b.starts_with(&format!("{}:/tmp/results", paths["results"]))),
+            "expected whole volume bind mount without subPath error, got binds: {:?}",
+            binds
+        );
+    }
+}
+
+#[cfg(test)]
+mod csi_volume_tests {
+    use super::ContainerRuntime;
+    use crate::backend::fake::FakeBackend;
+    use crate::csi::fake::{FakeOptions, FakePlugin};
+    use crate::csi::CsiManager;
+    use rusternetes_common::resources::Pod;
+    use rusternetes_storage::{build_key, memory::MemoryStorage, Storage, StorageBackend};
+    use serde_json::json;
+    use std::sync::Arc;
+
+    struct Env {
+        _root: tempfile::TempDir,
+        volumes: tempfile::TempDir,
+        runtime: ContainerRuntime,
+        storage: Arc<StorageBackend>,
+        plugin: FakePlugin,
+    }
+
+    async fn env() -> Env {
+        let root = tempfile::tempdir().unwrap();
+        let volumes = tempfile::tempdir().unwrap();
+        let storage = Arc::new(StorageBackend::Memory(Arc::new(MemoryStorage::new())));
+        let csi = Arc::new(CsiManager::new(root.path()));
+        let plugin = FakePlugin::start(
+            &csi.plugins_registry_dir(),
+            &root.path().join("plugins/fake"),
+            FakeOptions::default(),
+        )
+        .await;
+        csi.plugin_watcher().scan().await;
+        plugin.clear();
+        let runtime = ContainerRuntime::with_backend(
+            Arc::new(FakeBackend::new("fake")),
+            volumes.path().to_string_lossy().into_owned(),
+            "10.96.0.10".to_string(),
+            "cluster.local".to_string(),
+            "rusternetes".to_string(),
+            "10.96.0.1".to_string(),
+            false,
+        )
+        .await
+        .unwrap()
+        .with_storage(storage.clone())
+        .with_csi(csi);
+        Env {
+            _root: root,
+            volumes,
+            runtime,
+            storage,
+            plugin,
+        }
+    }
+
+    async fn put(storage: &StorageBackend, key: &str, value: serde_json::Value) {
+        storage.create(key, &value).await.unwrap();
+    }
+
+    fn pod(volume: serde_json::Value) -> Pod {
+        serde_json::from_value(json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": {"name": "web", "namespace": "ns", "uid": "uid-1"},
+            "spec": {
+                "nodeName": "node-1",
+                "containers": [{"name": "app", "image": "busybox"}],
+                "volumes": [volume]
+            }
+        }))
+        .unwrap()
+    }
+
+    fn ops(plugin: &FakePlugin) -> Vec<String> {
+        plugin
+            .calls()
+            .iter()
+            .map(|c| c.split(' ').next().unwrap().to_string())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn csi_pv_is_staged_and_published_and_torn_down() {
+        let e = env().await;
+        put(
+            &e.storage,
+            &build_key("secrets", Some("ns"), "stage-secret"),
+            json!({"apiVersion": "v1", "kind": "Secret",
+                   "metadata": {"name": "stage-secret", "namespace": "ns"},
+                   "stringData": {"password": "hunter2"}}),
+        )
+        .await;
+        put(
+            &e.storage,
+            &build_key("persistentvolumes", None, "pv-1"),
+            json!({"apiVersion": "v1", "kind": "PersistentVolume",
+                   "metadata": {"name": "pv-1"},
+                   "spec": {"capacity": {"storage": "1Gi"}, "accessModes": ["ReadWriteOnce"],
+                            "mountOptions": ["noatime"],
+                            "csi": {"driver": "fake.csi.rusternetes.io", "volumeHandle": "h-1",
+                                    "fsType": "xfs", "volumeAttributes": {"a": "b"},
+                                    "nodeStageSecretRef": {"name": "stage-secret", "namespace": "ns"}}}}),
+        )
+        .await;
+        put(
+            &e.storage,
+            &build_key("persistentvolumeclaims", Some("ns"), "claim"),
+            json!({"apiVersion": "v1", "kind": "PersistentVolumeClaim",
+                   "metadata": {"name": "claim", "namespace": "ns"},
+                   "spec": {"accessModes": ["ReadWriteOnce"], "volumeName": "pv-1",
+                            "resources": {"requests": {"storage": "1Gi"}}}}),
+        )
+        .await;
+        let pod = pod(json!({"name": "data", "persistentVolumeClaim": {"claimName": "claim"}}));
+
+        let paths = e.runtime.create_pod_volumes(&pod).await.unwrap();
+        let target = e.volumes.path().join("web/data/mount");
+        assert_eq!(paths["data"], target.to_string_lossy());
+        assert_eq!(ops(&e.plugin), vec!["NodeStageVolume", "NodePublishVolume"]);
+        e.plugin.recorded(|r| {
+            assert_eq!(r.stage[0].volume_id, "h-1");
+            assert_eq!(r.stage[0].secrets["password"], "hunter2");
+            assert_eq!(r.publish[0].volume_context["a"], "b");
+            assert!(!r.publish[0].readonly);
+        });
+
+        e.runtime.cleanup_pod_volumes("web").await.unwrap();
+        assert_eq!(
+            ops(&e.plugin),
+            vec![
+                "NodeStageVolume",
+                "NodePublishVolume",
+                "NodeUnpublishVolume",
+                "NodeUnstageVolume"
+            ]
+        );
+        assert!(!e.volumes.path().join("web").exists());
+    }
+
+    #[tokio::test]
+    async fn inline_csi_volume_is_published_with_pod_info() {
+        let e = env().await;
+        put(
+            &e.storage,
+            &build_key("csidrivers", None, "fake.csi.rusternetes.io"),
+            json!({"apiVersion": "storage.k8s.io/v1", "kind": "CSIDriver",
+                   "metadata": {"name": "fake.csi.rusternetes.io"},
+                   "spec": {"podInfoOnMount": true}}),
+        )
+        .await;
+        let pod = pod(json!({"name": "eph", "csi": {
+            "driver": "fake.csi.rusternetes.io", "readOnly": true,
+            "volumeAttributes": {"size": "1Mi"}}}));
+
+        let paths = e.runtime.create_pod_volumes(&pod).await.unwrap();
+        assert!(paths["eph"].ends_with("/web/eph/mount"));
+        assert_eq!(ops(&e.plugin), vec!["NodePublishVolume"]);
+        e.plugin.recorded(|r| {
+            let p = &r.publish[0];
+            assert_eq!(
+                p.volume_id,
+                crate::csi::ephemeral_volume_handle("uid-1", "eph")
+            );
+            assert!(p.readonly);
+            assert_eq!(p.volume_context["size"], "1Mi");
+            assert_eq!(p.volume_context["csi.storage.k8s.io/ephemeral"], "true");
+            assert_eq!(p.volume_context["csi.storage.k8s.io/pod.name"], "web");
+            assert_eq!(p.volume_context["csi.storage.k8s.io/pod.uid"], "uid-1");
+        });
+
+        e.runtime.cleanup_pod_volumes("web").await.unwrap();
+        assert_eq!(
+            ops(&e.plugin),
+            vec!["NodePublishVolume", "NodeUnpublishVolume"]
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_unpublish_keeps_the_pod_volume_dir() {
+        let e = env().await;
+        let pod = pod(json!({"name": "eph", "csi": {"driver": "fake.csi.rusternetes.io"}}));
+        e.runtime.create_pod_volumes(&pod).await.unwrap();
+        e.plugin
+            .set_fail("NodeUnpublishVolume", Some(tonic::Code::Unavailable));
+        e.runtime.cleanup_pod_volumes("web").await.unwrap();
+        assert!(e.volumes.path().join("web/eph/vol_data.json").exists());
+
+        e.plugin.set_fail("NodeUnpublishVolume", None);
+        e.runtime.cleanup_pod_volumes("web").await.unwrap();
+        assert!(!e.volumes.path().join("web").exists());
+    }
+
+    #[tokio::test]
+    async fn hostpath_pv_is_unchanged() {
+        let e = env().await;
+        let host = e.volumes.path().join("host-data");
+        put(
+            &e.storage,
+            &build_key("persistentvolumes", None, "pv-h"),
+            json!({"apiVersion": "v1", "kind": "PersistentVolume",
+                   "metadata": {"name": "pv-h"},
+                   "spec": {"capacity": {"storage": "1Gi"}, "accessModes": ["ReadWriteOnce"],
+                            "hostPath": {"path": host.to_string_lossy()}}}),
+        )
+        .await;
+        put(
+            &e.storage,
+            &build_key("persistentvolumeclaims", Some("ns"), "claim"),
+            json!({"apiVersion": "v1", "kind": "PersistentVolumeClaim",
+                   "metadata": {"name": "claim", "namespace": "ns"},
+                   "spec": {"accessModes": ["ReadWriteOnce"], "volumeName": "pv-h",
+                            "resources": {"requests": {"storage": "1Gi"}}}}),
+        )
+        .await;
+        let pod = pod(json!({"name": "data", "persistentVolumeClaim": {"claimName": "claim"}}));
+        let paths = e.runtime.create_pod_volumes(&pod).await.unwrap();
+        assert_eq!(paths["data"], host.to_string_lossy());
+        assert!(host.is_dir());
+        assert!(e.plugin.calls().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod host_network_and_cni_args_tests {
+    use super::*;
+
+    fn pod(json: serde_json::Value) -> Pod {
+        serde_json::from_value(json).expect("pod")
+    }
+
+    #[test]
+    fn host_network_is_read_from_the_spec() {
+        let on = pod(
+            serde_json::json!({"metadata": {"name": "a"}, "spec": {"hostNetwork": true, "containers": []}}),
+        );
+        let off = pod(serde_json::json!({"metadata": {"name": "b"}, "spec": {"containers": []}}));
+        assert!(is_host_network(&on));
+        assert!(!is_host_network(&off));
+    }
+
+    #[test]
+    fn cni_args_name_the_pod_as_cri_runtimes_do() {
+        let p = pod(serde_json::json!({
+            "metadata": {"name": "web", "namespace": "shop", "uid": "u-1"},
+            "spec": {"containers": []}
+        }));
+        assert_eq!(
+            cni_args(&p, "web"),
+            format!("IgnoreUnknown=1;K8S_POD_NAMESPACE=shop;K8S_POD_NAME=web;K8S_POD_INFRA_CONTAINER_ID={};K8S_POD_UID=u-1", crate::cni::runtime::cni_container_id("web"))
+        );
+    }
+
+    #[test]
+    fn a_pod_without_its_network_waits_as_create_container_error() {
+        let err = pod_network_ready(None, "shop", "web").unwrap_err();
+        // The kubelet keeps a pod with this reason Pending and retries it.
+        assert!(format!("{err:#}").starts_with("CreateContainerError:"));
+        assert_eq!(
+            pod_network_ready(Some("/run/netns/cni-web".into()), "shop", "web").unwrap(),
+            "/run/netns/cni-web"
+        );
     }
 }

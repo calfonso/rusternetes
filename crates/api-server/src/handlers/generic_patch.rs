@@ -379,6 +379,7 @@ where
     T: Serialize + DeserializeOwned + Send + Sync,
 {
     info!("Patching cluster-scoped {} {}", resource_type, name);
+    const MAX_RETRIES: u32 = 5;
 
     // Check authorization - use 'patch' verb for RBAC
     let attrs = RequestAttributes::new(auth_ctx.user, "patch", resource_type)
@@ -411,90 +412,117 @@ where
 
             // Get current resource (if exists)
             let key = build_key(resource_type, None, &name);
-            let current_json = match state.storage.get::<T>(&key).await {
-                Ok(current) => Some(
-                    serde_json::to_value(&current)
-                        .map_err(|e| rusternetes_common::Error::Internal(e.to_string()))?,
-                ),
-                Err(rusternetes_common::Error::NotFound(_)) => None,
-                Err(e) => return Err(e),
-            };
-
-            // Parse desired resource
-            let desired_json: serde_json::Value = serde_json::from_slice(&body).map_err(|e| {
-                rusternetes_common::Error::InvalidResource(format!("Invalid resource: {}", e))
-            })?;
-
-            // Apply with server-side apply semantics
-            let force = params
-                .get("force")
-                .and_then(|v| v.parse::<bool>().ok())
-                .unwrap_or(false);
-
-            let apply_params = if force {
-                ApplyParams::new(field_manager.clone()).with_force()
-            } else {
-                ApplyParams::new(field_manager.clone())
-            };
-
-            let result = server_side_apply(current_json.as_ref(), &desired_json, &apply_params)
-                .map_err(|e| rusternetes_common::Error::InvalidResource(e.to_string()))?;
-
-            match result {
-                ApplyResult::Success(mut applied_json) => {
-                    // Set the last-applied-configuration annotation
-                    if let Some(metadata) = applied_json.get_mut("metadata") {
-                        if let Some(obj) = metadata.as_object_mut() {
-                            let ann = obj
-                                .entry("annotations")
-                                .or_insert_with(|| serde_json::json!({}));
-                            if let Some(ann_obj) = ann.as_object_mut() {
-                                ann_obj.insert(
-                                    "kubectl.kubernetes.io/last-applied-configuration".to_string(),
-                                    serde_json::Value::String(
-                                        serde_json::to_string(&desired_json).unwrap_or_default(),
-                                    ),
-                                );
-                            }
-                        }
-                    }
-
-                    // Convert to resource type
-                    let applied_resource: T =
-                        serde_json::from_value(applied_json).map_err(|e| {
-                            rusternetes_common::Error::InvalidResource(format!(
-                                "Invalid result: {}",
-                                e
-                            ))
-                        })?;
-
-                    // Save to storage (create or update)
-                    let saved = if current_json.is_some() {
-                        state.storage.update(&key, &applied_resource).await?
-                    } else {
-                        state.storage.create(&key, &applied_resource).await?
-                    };
-
-                    return Ok(Json(saved));
-                }
-                ApplyResult::Conflicts(conflicts) => {
-                    // Return 409 Conflict with details
-                    let conflict_details: Vec<String> = conflicts
-                        .iter()
-                        .map(|c| {
-                            format!(
-                                "Field '{}' is owned by '{}' (applying as '{}')",
-                                c.field, c.current_manager, c.applying_manager
-                            )
-                        })
-                        .collect();
-
+            let mut first_uid = None;
+            for attempt in 0..=MAX_RETRIES {
+                let current_json = match state.storage.get::<T>(&key).await {
+                    Ok(current) => Some(
+                        serde_json::to_value(&current)
+                            .map_err(|e| rusternetes_common::Error::Internal(e.to_string()))?,
+                    ),
+                    Err(rusternetes_common::Error::NotFound(_)) => None,
+                    Err(e) => return Err(e),
+                };
+                let uid = current_json
+                    .as_ref()
+                    .and_then(|json| json.pointer("/metadata/uid"))
+                    .cloned();
+                if *first_uid.get_or_insert_with(|| uid.clone()) != uid {
                     return Err(rusternetes_common::Error::Conflict(format!(
-                        "Apply conflict: {}. Use force=true to override.",
-                        conflict_details.join("; ")
+                        "{resource_type} {name} was replaced during apply"
                     )));
                 }
+
+                // Parse desired resource
+                let desired_json: serde_json::Value =
+                    serde_json::from_slice(&body).map_err(|e| {
+                        rusternetes_common::Error::InvalidResource(format!(
+                            "Invalid resource: {}",
+                            e
+                        ))
+                    })?;
+
+                // Apply with server-side apply semantics
+                let force = params
+                    .get("force")
+                    .and_then(|v| v.parse::<bool>().ok())
+                    .unwrap_or(false);
+
+                let apply_params = if force {
+                    ApplyParams::new(field_manager.clone()).with_force()
+                } else {
+                    ApplyParams::new(field_manager.clone())
+                };
+
+                let result = server_side_apply(current_json.as_ref(), &desired_json, &apply_params)
+                    .map_err(|e| rusternetes_common::Error::InvalidResource(e.to_string()))?;
+
+                match result {
+                    ApplyResult::Success(mut applied_json) => {
+                        // Set the last-applied-configuration annotation
+                        if let Some(metadata) = applied_json.get_mut("metadata") {
+                            if let Some(obj) = metadata.as_object_mut() {
+                                let ann = obj
+                                    .entry("annotations")
+                                    .or_insert_with(|| serde_json::json!({}));
+                                if let Some(ann_obj) = ann.as_object_mut() {
+                                    ann_obj.insert(
+                                        "kubectl.kubernetes.io/last-applied-configuration"
+                                            .to_string(),
+                                        serde_json::Value::String(
+                                            serde_json::to_string(&desired_json)
+                                                .unwrap_or_default(),
+                                        ),
+                                    );
+                                }
+                            }
+                        }
+
+                        // Convert to resource type
+                        let applied_resource: T =
+                            serde_json::from_value(applied_json).map_err(|e| {
+                                rusternetes_common::Error::InvalidResource(format!(
+                                    "Invalid result: {}",
+                                    e
+                                ))
+                            })?;
+
+                        // Save to storage (create or update)
+                        let saved = if current_json.is_some() {
+                            state.storage.update(&key, &applied_resource).await
+                        } else {
+                            state.storage.create(&key, &applied_resource).await
+                        };
+
+                        match saved {
+                            Err(rusternetes_common::Error::Conflict(_))
+                                if attempt < MAX_RETRIES =>
+                            {
+                                tokio::time::sleep(std::time::Duration::from_millis(1 << attempt))
+                                    .await;
+                            }
+                            result => return result.map(Json),
+                        }
+                    }
+                    ApplyResult::Conflicts(conflicts) => {
+                        // Return 409 Conflict with details
+                        let conflict_details: Vec<String> = conflicts
+                            .iter()
+                            .map(|c| {
+                                format!(
+                                    "Field '{}' is owned by '{}' (applying as '{}')",
+                                    c.field, c.current_manager, c.applying_manager
+                                )
+                            })
+                            .collect();
+
+                        return Err(rusternetes_common::Error::Conflict(format!(
+                            "Apply conflict: {}. Use force=true to override.",
+                            conflict_details.join("; ")
+                        )));
+                    }
+                }
             }
+            unreachable!("the final apply attempt always returns");
         }
     }
 
@@ -513,67 +541,99 @@ where
 
     // Get current resource
     let key = build_key(resource_type, None, &name);
-    let current_resource: T = state.storage.get(&key).await?;
-
-    // Convert to JSON for patching
-    let current_json = serde_json::to_value(&current_resource)
-        .map_err(|e| rusternetes_common::Error::Internal(e.to_string()))?;
-
-    // Parse patch document
     let patch_json: serde_json::Value = serde_json::from_slice(&body)
         .map_err(|e| rusternetes_common::Error::InvalidResource(format!("Invalid patch: {}", e)))?;
+    let mut first_uid = None;
 
-    // Apply patch (clone patch_type for potential retry on rv conflict)
-    let _patch_type_for_retry = patch_type.clone();
-    let mut patched_json = apply_patch(&current_json, &patch_json, patch_type)
-        .map_err(|e| rusternetes_common::Error::InvalidResource(e.to_string()))?;
+    // A controller can write status between the read and the update. Retry
+    // with fresh state so that the patch does not overwrite those changes.
+    for attempt in 0..=MAX_RETRIES {
+        let current_resource: T = state.storage.get(&key).await?;
 
-    // Increment metadata.generation only when spec changes.
-    // K8s only tracks generation for resources WITH a spec field
-    // (Deployments, StatefulSets, Services, etc.). Resources without
-    // spec (Events, ConfigMaps, Secrets) don't increment generation.
-    // See: staging/src/k8s.io/apiserver/pkg/registry/rest/update.go
-    {
-        let old_spec = current_json.get("spec");
-        let new_spec = patched_json.get("spec");
-        let spec_changed = match (old_spec, new_spec) {
-            (Some(old), Some(new)) => old != new,
-            (None, Some(_)) => true,
-            (Some(_), None) => true,
-            (None, None) => false,
-        };
-        if spec_changed {
-            if let Some(metadata) = patched_json.get_mut("metadata") {
-                if let Some(meta_obj) = metadata.as_object_mut() {
-                    let current_gen = meta_obj
-                        .get("generation")
-                        .and_then(|v| v.as_i64())
-                        .unwrap_or(0);
-                    meta_obj.insert("generation".to_string(), serde_json::json!(current_gen + 1));
+        // Convert to JSON for patching
+        let current_json = serde_json::to_value(&current_resource)
+            .map_err(|e| rusternetes_common::Error::Internal(e.to_string()))?;
+
+        let uid = current_json.pointer("/metadata/uid").cloned();
+        if *first_uid.get_or_insert_with(|| uid.clone()) != uid {
+            return Err(rusternetes_common::Error::Conflict(format!(
+                "{resource_type} {name} was replaced during the patch"
+            )));
+        }
+
+        let mut patched_json = apply_patch(&current_json, &patch_json, patch_type.clone())
+            .map_err(|e| rusternetes_common::Error::InvalidResource(e.to_string()))?;
+        let stored_rv = current_json.pointer("/metadata/resourceVersion");
+        crate::handlers::lifecycle::check_resource_version(
+            stored_rv.and_then(serde_json::Value::as_str),
+            patched_json
+                .pointer("/metadata/resourceVersion")
+                .and_then(serde_json::Value::as_str),
+            &name,
+        )?;
+        if let (Some(rv), Some(meta)) = (
+            stored_rv,
+            patched_json
+                .get_mut("metadata")
+                .and_then(serde_json::Value::as_object_mut),
+        ) {
+            meta.insert("resourceVersion".to_string(), rv.clone());
+        }
+
+        // Increment metadata.generation only when spec changes.
+        // K8s only tracks generation for resources WITH a spec field
+        // (Deployments, StatefulSets, Services, etc.). Resources without
+        // spec (Events, ConfigMaps, Secrets) don't increment generation.
+        // See: staging/src/k8s.io/apiserver/pkg/registry/rest/update.go
+        {
+            let old_spec = current_json.get("spec");
+            let new_spec = patched_json.get("spec");
+            let spec_changed = match (old_spec, new_spec) {
+                (Some(old), Some(new)) => old != new,
+                (None, Some(_)) => true,
+                (Some(_), None) => true,
+                (None, None) => false,
+            };
+            if spec_changed {
+                if let Some(metadata) = patched_json.get_mut("metadata") {
+                    if let Some(meta_obj) = metadata.as_object_mut() {
+                        let current_gen = meta_obj
+                            .get("generation")
+                            .and_then(|v| v.as_i64())
+                            .unwrap_or(0);
+                        meta_obj
+                            .insert("generation".to_string(), serde_json::json!(current_gen + 1));
+                    }
                 }
             }
         }
+
+        // Convert back to resource type
+        let patched_resource: T = serde_json::from_value(patched_json).map_err(|e| {
+            rusternetes_common::Error::InvalidResource(format!("Invalid result: {}", e))
+        })?;
+
+        // Check if this is a dry-run request
+        let is_dry_run = crate::handlers::dryrun::is_dry_run(&params);
+        if is_dry_run {
+            info!(
+                "Dry-run: {} {} patch validated (not applied)",
+                resource_type, name
+            );
+            return Ok(Json(patched_resource));
+        }
+
+        match state.storage.update(&key, &patched_resource).await {
+            Err(rusternetes_common::Error::Conflict(_)) if attempt < MAX_RETRIES => {
+                // Rhino/SQLite can briefly report the old revision while the
+                // winning write advances its current-revision index.
+                tokio::time::sleep(std::time::Duration::from_millis(1 << attempt)).await;
+            }
+            result => return result.map(Json),
+        }
     }
 
-    // Convert back to resource type
-    let patched_resource: T = serde_json::from_value(patched_json).map_err(|e| {
-        rusternetes_common::Error::InvalidResource(format!("Invalid result: {}", e))
-    })?;
-
-    // Check if this is a dry-run request
-    let is_dry_run = crate::handlers::dryrun::is_dry_run(&params);
-    if is_dry_run {
-        info!(
-            "Dry-run: {} {} patch validated (not applied)",
-            resource_type, name
-        );
-        return Ok(Json(patched_resource));
-    }
-
-    // Update in storage
-    let updated = state.storage.update(&key, &patched_resource).await?;
-
-    Ok(Json(updated))
+    unreachable!("the final attempt always returns")
 }
 
 /// Macro to create a PATCH handler for a namespaced resource

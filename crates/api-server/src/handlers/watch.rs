@@ -1,5 +1,6 @@
 #![allow(dead_code)]
 
+use crate::watch_cache::WatchCache;
 use crate::{middleware::AuthContext, state::ApiServerState};
 use axum::{
     body::Body,
@@ -172,6 +173,13 @@ where
 
     // Create watch stream via the shared watch cache (one etcd watch per prefix)
     let prefix = build_prefix(resource_type, Some(&namespace));
+    if let Some(response) = state
+        .watch_cache
+        .retry_after_for_future_revision(params.resource_version.as_deref())
+        .await?
+    {
+        return Ok(response);
+    }
 
     // Extract parameters
     let allow_bookmarks = params.allow_watch_bookmarks.unwrap_or(false);
@@ -227,7 +235,11 @@ where
                     "Failed to create watch from revision {}: {}, falling back to cache",
                     since_rev, e
                 );
-                let (history, rx) = state.watch_cache.subscribe_from(&prefix, since_rev).await;
+                let Some((history, rx)) =
+                    state.watch_cache.subscribe_from(&prefix, since_rev).await
+                else {
+                    return Ok(WatchCache::retry_response(since_rev));
+                };
                 crate::watch_cache::broadcast_to_stream_with_history(history, rx)
             }
         }
@@ -387,6 +399,10 @@ where
         let watch_future = async {
             loop {
                 tokio::select! {
+                    _ = tx.closed() => {
+                        debug!("Watch: client disconnected");
+                        break;
+                    }
                     // Process watch events
                     event_opt = watch_stream.next() => {
                         match event_opt {
@@ -636,6 +652,30 @@ pub async fn watch_cluster_scoped<T>(
 where
     T: Serialize + DeserializeOwned + Send + Sync + 'static + Clone + HasMetadata,
 {
+    watch_cluster_scoped_at::<T>(
+        state,
+        auth_ctx,
+        resource_type,
+        api_group,
+        resource_type,
+        params,
+    )
+    .await
+}
+
+/// Watch a resource served under a different name than its backing collection.
+/// Authorization and bookmark types use the public name, not the storage key.
+pub async fn watch_cluster_scoped_at<T>(
+    state: Arc<ApiServerState>,
+    auth_ctx: AuthContext,
+    resource_type: &str,
+    api_group: &str,
+    storage_type: &str,
+    params: WatchParams,
+) -> Result<Response>
+where
+    T: Serialize + DeserializeOwned + Send + Sync + 'static + Clone + HasMetadata,
+{
     info!(
         "Starting watch for cluster-scoped {} (timeout: {:?}s, bookmarks: {})",
         resource_type,
@@ -663,7 +703,14 @@ where
     }
 
     // Create watch stream via the shared watch cache
-    let prefix = build_prefix(resource_type, None);
+    let prefix = build_prefix(storage_type, None);
+    if let Some(response) = state
+        .watch_cache
+        .retry_after_for_future_revision(params.resource_version.as_deref())
+        .await?
+    {
+        return Ok(response);
+    }
 
     // Extract parameters
     let allow_bookmarks = params.allow_watch_bookmarks.unwrap_or(false);
@@ -715,7 +762,11 @@ where
                     "Failed to create watch from revision {}: {}, falling back to cache",
                     since_rev, e
                 );
-                let (history, rx) = state.watch_cache.subscribe_from(&prefix, since_rev).await;
+                let Some((history, rx)) =
+                    state.watch_cache.subscribe_from(&prefix, since_rev).await
+                else {
+                    return Ok(WatchCache::retry_response(since_rev));
+                };
                 crate::watch_cache::broadcast_to_stream_with_history(history, rx)
             }
         }
@@ -870,6 +921,10 @@ where
         let watch_future = async {
             loop {
                 tokio::select! {
+                    _ = tx.closed() => {
+                        debug!("Watch: client disconnected");
+                        break;
+                    }
                     // Process watch events
                     event_opt = watch_stream.next() => {
                         match event_opt {
@@ -1108,10 +1163,10 @@ fn matches_label_selector(metadata: &ObjectMeta, selector: &Option<String>) -> b
         _ => return true, // No selector = match all
     };
 
-    let labels = match &metadata.labels {
-        Some(l) => l,
-        None => return false, // No labels but selector exists = no match
-    };
+    // No labels is the empty set: `!key`, `key!=v` and `notin` still match it
+    // (Cilium watches Services with `!service.kubernetes.io/headless,…`).
+    let empty = std::collections::HashMap::new();
+    let labels = metadata.labels.as_ref().unwrap_or(&empty);
 
     // Parse selector: supports key=value, key!=value, key in (v1,v2), key notin (v1,v2), key, !key
     for requirement in split_label_requirements(selector) {
@@ -1321,6 +1376,13 @@ pub(crate) async fn bookmark_kind_and_version(
     resource_type: &str,
     api_group: &str,
 ) -> (String, String) {
+    if let Some(kind) = state
+        .extensions
+        .resource_kind(api_group, None, resource_type)
+    {
+        return kind;
+    }
+
     if !api_group.is_empty() {
         if let Some(plural) =
             resource_type.strip_prefix(&format!("{}_", api_group.replace('.', "_")))
@@ -1394,7 +1456,13 @@ fn resource_type_to_kind_and_version(resource_type: &str, api_group: &str) -> (S
         "mutatingwebhookconfigurations" => "MutatingWebhookConfiguration",
         "validatingadmissionpolicies" => "ValidatingAdmissionPolicy",
         "validatingadmissionpolicybindings" => "ValidatingAdmissionPolicyBinding",
+        "mutatingadmissionpolicies" => "MutatingAdmissionPolicy",
+        "mutatingadmissionpolicybindings" => "MutatingAdmissionPolicyBinding",
         "certificatesigningrequests" => "CertificateSigningRequest",
+        "storageversionmigrations" => "StorageVersionMigration",
+        "clustertrustbundles" => "ClusterTrustBundle",
+        "podcertificaterequests" => "PodCertificateRequest",
+        "devicetaintrules" => "DeviceTaintRule",
         "flowschemas" => "FlowSchema",
         "prioritylevelconfigurations" => "PriorityLevelConfiguration",
         "servicecidrs" => "ServiceCIDR",
@@ -1408,7 +1476,7 @@ fn resource_type_to_kind_and_version(resource_type: &str, api_group: &str) -> (S
             // CamelCase heuristic: capitalize first letter, remove trailing 's'
             let s = other.strip_suffix('s').unwrap_or(other);
             return (
-                format!("{}{}", &s[..1].to_uppercase(), &s[1..]),
+                format!("{}{}", s[..1].to_uppercase(), &s[1..]),
                 if api_group.is_empty() {
                     "v1".to_string()
                 } else {
@@ -1495,6 +1563,8 @@ impl_has_metadata!(
     rusternetes_common::resources::MutatingWebhookConfiguration,
     rusternetes_common::resources::ValidatingAdmissionPolicy,
     rusternetes_common::resources::ValidatingAdmissionPolicyBinding,
+    rusternetes_common::resources::MutatingAdmissionPolicy,
+    rusternetes_common::resources::MutatingAdmissionPolicyBinding,
     rusternetes_common::resources::LimitRange,
     rusternetes_common::resources::ReplicationController,
     rusternetes_common::resources::PriorityClass,
@@ -1505,6 +1575,9 @@ impl_has_metadata!(
     rusternetes_common::resources::Role,
     rusternetes_common::resources::RoleBinding,
     rusternetes_common::resources::CertificateSigningRequest,
+    rusternetes_common::resources::StorageVersionMigration,
+    rusternetes_common::resources::ClusterTrustBundle,
+    rusternetes_common::resources::PodCertificateRequest,
     rusternetes_common::resources::FlowSchema,
     rusternetes_common::resources::PriorityLevelConfiguration,
     rusternetes_common::resources::IngressClass,
@@ -1960,6 +2033,70 @@ pub async fn watch_validatingadmissionpolicybindings(
     .await
 }
 
+/// Watch mutatingadmissionpolicies (cluster-scoped)
+pub async fn watch_mutatingadmissionpolicies(
+    State(state): State<Arc<ApiServerState>>,
+    Extension(auth_ctx): Extension<AuthContext>,
+    Query(params): Query<WatchParams>,
+) -> Result<Response> {
+    watch_cluster_scoped::<rusternetes_common::resources::MutatingAdmissionPolicy>(
+        state,
+        auth_ctx,
+        "mutatingadmissionpolicies",
+        "admissionregistration.k8s.io",
+        params,
+    )
+    .await
+}
+
+/// Watch mutatingadmissionpolicybindings (cluster-scoped)
+pub async fn watch_mutatingadmissionpolicybindings(
+    State(state): State<Arc<ApiServerState>>,
+    Extension(auth_ctx): Extension<AuthContext>,
+    Query(params): Query<WatchParams>,
+) -> Result<Response> {
+    watch_cluster_scoped::<rusternetes_common::resources::MutatingAdmissionPolicyBinding>(
+        state,
+        auth_ctx,
+        "mutatingadmissionpolicybindings",
+        "admissionregistration.k8s.io",
+        params,
+    )
+    .await
+}
+
+/// Watch storageversionmigrations (cluster-scoped)
+pub async fn watch_storageversionmigrations(
+    State(state): State<Arc<ApiServerState>>,
+    Extension(auth_ctx): Extension<AuthContext>,
+    Query(params): Query<WatchParams>,
+) -> Result<Response> {
+    watch_cluster_scoped::<rusternetes_common::resources::StorageVersionMigration>(
+        state,
+        auth_ctx,
+        "storageversionmigrations",
+        "storagemigration.k8s.io",
+        params,
+    )
+    .await
+}
+
+/// Watch devicetaintrules (cluster-scoped)
+pub async fn watch_devicetaintrules(
+    State(state): State<Arc<ApiServerState>>,
+    Extension(auth_ctx): Extension<AuthContext>,
+    Query(params): Query<WatchParams>,
+) -> Result<Response> {
+    watch_cluster_scoped_json(
+        state,
+        auth_ctx,
+        "devicetaintrules",
+        "resource.k8s.io",
+        params,
+    )
+    .await
+}
+
 /// Watch poddisruptionbudgets in a namespace
 pub async fn watch_poddisruptionbudgets(
     State(state): State<Arc<ApiServerState>>,
@@ -2218,6 +2355,56 @@ pub async fn watch_certificatesigningrequests(
     .await
 }
 
+/// Watch clustertrustbundles (cluster-scoped)
+pub async fn watch_clustertrustbundles(
+    State(state): State<Arc<ApiServerState>>,
+    Extension(auth_ctx): Extension<AuthContext>,
+    Query(params): Query<WatchParams>,
+) -> Result<Response> {
+    watch_cluster_scoped::<rusternetes_common::resources::ClusterTrustBundle>(
+        state,
+        auth_ctx,
+        "clustertrustbundles",
+        "certificates.k8s.io",
+        params,
+    )
+    .await
+}
+
+/// Watch podcertificaterequests in a namespace
+pub async fn watch_podcertificaterequests(
+    State(state): State<Arc<ApiServerState>>,
+    Extension(auth_ctx): Extension<AuthContext>,
+    Path(namespace): Path<String>,
+    Query(params): Query<WatchParams>,
+) -> Result<Response> {
+    watch_namespaced::<rusternetes_common::resources::PodCertificateRequest>(
+        state,
+        auth_ctx,
+        namespace,
+        "podcertificaterequests",
+        "certificates.k8s.io",
+        params,
+    )
+    .await
+}
+
+/// Watch podcertificaterequests across all namespaces
+pub async fn watch_podcertificaterequests_all(
+    State(state): State<Arc<ApiServerState>>,
+    Extension(auth_ctx): Extension<AuthContext>,
+    Query(params): Query<WatchParams>,
+) -> Result<Response> {
+    watch_cluster_scoped::<rusternetes_common::resources::PodCertificateRequest>(
+        state,
+        auth_ctx,
+        "podcertificaterequests",
+        "certificates.k8s.io",
+        params,
+    )
+    .await
+}
+
 /// Watch flowschemas (cluster-scoped)
 pub async fn watch_flowschemas(
     State(state): State<Arc<ApiServerState>>,
@@ -2315,19 +2502,33 @@ pub async fn watch_cluster_scoped_json(
     }
 
     let prefix = build_prefix(resource_type, None);
+    if let Some(response) = state
+        .watch_cache
+        .retry_after_for_future_revision(params.resource_version.as_deref())
+        .await?
+    {
+        return Ok(response);
+    }
 
-    // Use history-aware subscription when a specific resourceVersion is requested.
-    // This replays MODIFIED events from the watch cache history, which is critical
-    // for CRD Established condition delivery — the Go informer ignores duplicate
-    // ADDED events but processes MODIFIED events from history replay.
+    // Replay from storage first. A fresh cache can serve the replay if storage
+    // cannot start it, but must not silently skip unavailable history.
     let requested_rv = params.resource_version.clone();
     let (watch_stream, existing_resources) = if let Some(ref rv_str) = requested_rv {
         if let Ok(rv) = rv_str.parse::<i64>() {
             if rv > 1 {
                 // Specific RV: replay history from that revision
-                let (history, rx) = state.watch_cache.subscribe_from(&prefix, rv).await;
-                let stream = crate::watch_cache::broadcast_to_stream_with_history(history, rx);
-                // Don't send initial ADDED events — history replay delivers MODIFIED events
+                let stream = match state.storage.watch_from_revision(&prefix, rv + 1).await {
+                    Ok(stream) => stream,
+                    Err(_) => {
+                        let Some((history, rx)) =
+                            state.watch_cache.subscribe_from(&prefix, rv).await
+                        else {
+                            return Ok(WatchCache::retry_response(rv));
+                        };
+                        crate::watch_cache::broadcast_to_stream_with_history(history, rx)
+                    }
+                };
+                // A resumed watch should not resend the initial list.
                 (stream, Vec::new())
             } else {
                 let rx = state.watch_cache.subscribe(&prefix).await;
@@ -2421,6 +2622,9 @@ pub async fn watch_cluster_scoped_json(
         let watch_future = async {
             loop {
                 tokio::select! {
+                    _ = tx.closed() => {
+                        return;
+                    }
                     event_opt = watch_stream.next() => {
                         match event_opt {
                             Some(Ok(event)) => {
@@ -2528,6 +2732,13 @@ pub async fn watch_namespaced_json(
     }
 
     let prefix = build_prefix(resource_type, Some(&namespace));
+    if let Some(response) = state
+        .watch_cache
+        .retry_after_for_future_revision(params.resource_version.as_deref())
+        .await?
+    {
+        return Ok(response);
+    }
     let watch_rx = state.watch_cache.subscribe(&prefix).await;
     let watch_stream = crate::watch_cache::broadcast_to_stream(watch_rx);
     let existing_resources: Vec<serde_json::Value> = state.storage.list(&prefix).await?;
@@ -2609,6 +2820,9 @@ pub async fn watch_namespaced_json(
         let watch_future = async {
             loop {
                 tokio::select! {
+                    _ = tx.closed() => {
+                        return;
+                    }
                     event_opt = watch_stream.next() => {
                         match event_opt {
                             Some(Ok(event)) => {
@@ -2688,6 +2902,24 @@ pub async fn watch_namespaced_json(
         .header(header::TRANSFER_ENCODING, "chunked")
         .body(body)
         .unwrap())
+}
+
+#[cfg(test)]
+mod label_selector_without_labels_tests {
+    use super::*;
+
+    #[test]
+    fn an_object_without_labels_matches_negative_requirements_only() {
+        let meta = ObjectMeta::new("web");
+        let sel = |s: &str| Some(s.to_string());
+        assert!(matches_label_selector(
+            &meta,
+            &sel("!service.kubernetes.io/headless,!service.kubernetes.io/service-proxy-name")
+        ));
+        assert!(matches_label_selector(&meta, &sel("app!=x")));
+        assert!(!matches_label_selector(&meta, &sel("app=x")));
+        assert!(!matches_label_selector(&meta, &sel("app")));
+    }
 }
 
 #[cfg(test)]
@@ -2829,5 +3061,95 @@ mod tests {
             &m,
             &Some("metadata.namespace!=default".to_string())
         ));
+    }
+
+    #[tokio::test]
+    async fn watch_handlers_return_429_with_retry_after_for_future_resource_version() {
+        use rusternetes_common::{
+            auth::{TokenManager, UserInfo},
+            authz::AlwaysAllowAuthorizer,
+            observability::MetricsRegistry,
+            resources::{ConfigMap, Namespace},
+        };
+        use rusternetes_storage::StorageBackend;
+
+        let storage = Arc::new(StorageBackend::new_memory());
+        let future_rv = (storage.current_revision().await.unwrap() + 1000).to_string();
+        let state = Arc::new(ApiServerState::new(
+            storage,
+            Arc::new(TokenManager::new(b"test-secret")),
+            Arc::new(AlwaysAllowAuthorizer),
+            Arc::new(MetricsRegistry::new()),
+            true,
+        ));
+        let auth_ctx = || AuthContext {
+            user: UserInfo {
+                username: "system:admin".to_string(),
+                uid: "admin".to_string(),
+                groups: vec!["system:masters".to_string()],
+                extra: std::collections::HashMap::new(),
+            },
+        };
+        let params = || WatchParams {
+            resource_version: Some(future_rv.clone()),
+            timeout_seconds: None,
+            label_selector: None,
+            field_selector: None,
+            watch: Some(true),
+            allow_watch_bookmarks: None,
+            send_initial_events: None,
+        };
+
+        let responses = [
+            watch_namespaced::<ConfigMap>(
+                state.clone(),
+                auth_ctx(),
+                "default".to_string(),
+                "configmaps",
+                "",
+                params(),
+            )
+            .await
+            .unwrap(),
+            watch_cluster_scoped::<Namespace>(
+                state.clone(),
+                auth_ctx(),
+                "namespaces",
+                "",
+                params(),
+            )
+            .await
+            .unwrap(),
+            watch_cluster_scoped_json(
+                state.clone(),
+                auth_ctx(),
+                "deviceclasses",
+                "resource.k8s.io",
+                params(),
+            )
+            .await
+            .unwrap(),
+            watch_namespaced_json(
+                state.clone(),
+                auth_ctx(),
+                "default".to_string(),
+                "resourceclaims",
+                "resource.k8s.io",
+                params(),
+            )
+            .await
+            .unwrap(),
+        ];
+
+        for response in responses {
+            assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+            assert_eq!(
+                response
+                    .headers()
+                    .get(header::RETRY_AFTER)
+                    .and_then(|v| v.to_str().ok()),
+                Some("1")
+            );
+        }
     }
 }

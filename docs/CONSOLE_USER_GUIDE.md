@@ -301,7 +301,7 @@ The Nodes page shows every node in the cluster with real-time resource utilizati
 - **Name** (clickable → detail view) and **Ready/NotReady** status badge
 - **Role badges** (e.g., "control-plane") from `node-role.kubernetes.io/` labels
 - **"cordoned"** badge if the node is marked unschedulable
-- **Version** — kubelet version (e.g., v1.35.0-rusternetes)
+- **Version** — kubelet version (e.g., v1.37.2-rusternetes)
 - **OS/Architecture** — e.g., linux/amd64
 - **Pod count** — number of pods scheduled to this node
 - **Age** — how long the node has been registered

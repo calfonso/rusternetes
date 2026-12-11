@@ -214,7 +214,9 @@ pub async fn proxy_service(
     //   "name", "name:port", or "scheme:name:port"
     // K8s ref: k8s.io/apimachinery/pkg/util/net.SplitSchemeNamePort
     let (scheme, actual_service_name, port_id) =
-        split_scheme_name_port(&service_name).unwrap_or(("", service_name.as_str(), ""));
+        split_scheme_name_port(&service_name).ok_or_else(|| {
+            rusternetes_common::Error::InvalidResource("Invalid service proxy identifier".into())
+        })?;
 
     // Determine the URL scheme — default to http when unspecified
     let url_scheme = if scheme.is_empty() { "http" } else { scheme };
@@ -253,44 +255,29 @@ pub async fn proxy_service(
         // No port specified — use first
         service.spec.ports.first()
     } else if let Some(num) = port_id_as_num {
-        // Port specified as number — match by port number, fallback to first
-        service
-            .spec
-            .ports
-            .iter()
-            .find(|p| p.port == num)
-            .or_else(|| service.spec.ports.first())
+        service.spec.ports.iter().find(|p| p.port == num)
     } else {
-        // Port specified as name — match by name, fallback to first
         service
             .spec
             .ports
             .iter()
             .find(|p| p.name.as_deref() == Some(port_id))
-            .or_else(|| service.spec.ports.first())
-    };
+    }
+    .ok_or_else(|| {
+        rusternetes_common::Error::NotFound(format!(
+            "Service {namespace}/{actual_service_name} has no port matching {port_id:?}"
+        ))
+    })?;
 
-    let service_port = matched_service_port.map(|p| p.port).unwrap_or(80);
-
-    // Resolve target port (what the pod actually listens on)
-    let target_port = matched_service_port
-        .and_then(|sp| {
-            sp.target_port.as_ref().map(|tp| match tp {
-                rusternetes_common::resources::IntOrString::Int(p) => *p as u16,
-                rusternetes_common::resources::IntOrString::String(s) => {
-                    s.parse::<u16>().unwrap_or(service_port)
-                }
-            })
-        })
-        .unwrap_or(service_port);
+    let service_port = matched_service_port.port;
+    let port_name = matched_service_port.name.as_deref().unwrap_or_default();
+    let protocol = matched_service_port.protocol.as_deref().unwrap_or("TCP");
 
     // Look up endpoint IPs — try EndpointSlices first, then fall back to Endpoints.
-    // The API server container does NOT have kube-proxy's iptables rules,
-    // so ClusterIP DNAT is not available. We MUST resolve to a pod IP.
+    // Prefer the endpoint to avoid depending on kube-proxy rules in the API
+    // server's network namespace.
     let mut endpoint_ip: Option<String> = None;
-    // Resolved port from the endpoint itself (may differ from service targetPort
-    // when using named ports). Falls back to target_port if endpoint has no port.
-    let mut resolved_port: u16 = target_port;
+    let mut resolved_port = 0;
 
     // Strategy 1: EndpointSlices
     let es_prefix = rusternetes_storage::build_prefix("endpointslices", Some(&namespace));
@@ -303,33 +290,24 @@ pub async fn proxy_service(
             .as_ref()
             .and_then(|l| l.get("kubernetes.io/service-name"));
         if svc.map(|s| s == actual_service_name).unwrap_or(false) {
-            // Extract the endpoint port matching the requested service port.
-            // EndpointSlice ports are at the slice level, not per-endpoint.
-            // Match by port name first, then by port number.
-            if let Some(ep_port) = if !port_id.is_empty() {
-                // Match by name or number
-                es.ports.iter().find(|p| {
-                    p.name.as_deref() == Some(port_id)
-                        || p.port.map(|n| n.to_string()) == Some(port_id.to_string())
-                })
-            } else {
-                // No specific port requested — use first
-                es.ports.first()
-            } {
-                if let Some(p) = ep_port.port {
-                    resolved_port = p as u16;
-                }
-            } else if !es.ports.is_empty() {
-                // Fallback: use first port from the EndpointSlice
-                if let Some(p) = es.ports.first().and_then(|ep| ep.port) {
-                    resolved_port = p as u16;
-                }
-            }
+            let Some(port) = es.ports.iter().find_map(|port| {
+                (port.name.as_deref().unwrap_or_default() == port_name
+                    && port.protocol.as_deref().unwrap_or("TCP") == protocol)
+                    .then(|| {
+                        port.port
+                            .and_then(|p| u16::try_from(p).ok())
+                            .filter(|p| *p != 0)
+                    })
+                    .flatten()
+            }) else {
+                continue;
+            };
 
             for ep in &es.endpoints {
                 if ep.conditions.as_ref().and_then(|c| c.ready).unwrap_or(true) {
                     if let Some(addr) = ep.addresses.first() {
                         endpoint_ip = Some(addr.clone());
+                        resolved_port = port;
                         break;
                     }
                 }
@@ -352,22 +330,17 @@ pub async fn proxy_service(
             .await
         {
             for subset in &endpoints.subsets {
-                // Also extract the port from the endpoint subset
-                if let Some(ports) = &subset.ports {
-                    if let Some(ep_port) = if !port_id.is_empty() {
-                        ports.iter().find(|p| {
-                            p.name.as_deref() == Some(port_id) || p.port.to_string() == port_id
-                        })
-                    } else {
-                        ports.first()
-                    } {
-                        resolved_port = ep_port.port;
-                    }
-                }
+                let Some(port) = subset.ports.iter().flatten().find(|p| {
+                    p.name.as_deref().unwrap_or_default() == port_name
+                        && p.protocol.as_deref().unwrap_or("TCP") == protocol
+                }) else {
+                    continue;
+                };
 
                 if let Some(addrs) = &subset.addresses {
                     if let Some(addr) = addrs.first() {
                         endpoint_ip = Some(addr.ip.clone());
+                        resolved_port = port.port;
                         break;
                     }
                 }
@@ -391,7 +364,12 @@ pub async fn proxy_service(
             .spec
             .cluster_ip
             .clone()
-            .unwrap_or_else(|| "127.0.0.1".to_string());
+            .filter(|ip| ip.parse::<std::net::IpAddr>().is_ok())
+            .ok_or_else(|| {
+                rusternetes_common::Error::NotFound(format!(
+                    "Service {namespace}/{actual_service_name} has no endpoints or ClusterIP"
+                ))
+            })?;
         warn!(
             "Service proxy: no endpoints found for {}/{}, falling back to ClusterIP {}",
             namespace, actual_service_name, cluster_ip
@@ -609,6 +587,14 @@ async fn proxy_request_with_rewrite(
     body: Body,
     proxy_base_path: Option<String>,
 ) -> Result<Response> {
+    if let Some(location) = proxy_root_redirect(original_uri, &method) {
+        return Ok(Response::builder()
+            .status(StatusCode::MOVED_PERMANENTLY)
+            .header("location", location)
+            .body(Body::empty())
+            .unwrap());
+    }
+
     // Forward the original query string verbatim. Re-encoding a HashMap
     // loses key ordering, duplicate keys, and exact encoding — all of which
     // proxy clients rely on. K8s forwards the raw query bytes through.
@@ -777,6 +763,34 @@ async fn proxy_request_with_rewrite(
         .unwrap())
 }
 
+fn proxy_root_redirect(uri: &Uri, method: &Method) -> Option<String> {
+    if !matches!(*method, Method::GET | Method::HEAD) || !uri.path().ends_with("/proxy") {
+        return None;
+    }
+
+    let parts: Vec<_> = uri.path().split('/').collect();
+    if !matches!(
+        parts.as_slice(),
+        [
+            "",
+            "api",
+            "v1",
+            "namespaces",
+            _,
+            "pods" | "services",
+            _,
+            "proxy"
+        ]
+    ) {
+        return None;
+    }
+
+    Some(match uri.query() {
+        Some(query) => format!("{}/?{query}", uri.path()),
+        None => format!("{}/", uri.path()),
+    })
+}
+
 /// Check if a header is a hop-by-hop header that should not be forwarded
 fn is_hop_by_hop_header(name: &str) -> bool {
     matches!(
@@ -796,6 +810,139 @@ fn is_hop_by_hop_header(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn proxy_routes_forward_options_and_keep_queries_on_redirects() {
+        use serde_json::json;
+        use tower::ServiceExt;
+
+        let backend = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = backend.local_addr().unwrap().port();
+        let backend = tokio::spawn(async move {
+            axum::serve(
+                backend,
+                axum::Router::new()
+                    .fallback(|method: Method, uri: Uri| async move { format!("{method} {uri}") }),
+            )
+            .await
+            .unwrap();
+        });
+
+        let storage = Arc::new(rusternetes_storage::StorageBackend::new_memory());
+        storage
+            .create(
+                "/registry/pods/ns/backend",
+                &json!({
+                    "apiVersion": "v1", "kind": "Pod",
+                    "metadata": {"name": "backend", "namespace": "ns"},
+                    "spec": {"containers": [{"name": "backend", "image": "test"}]},
+                    "status": {"podIP": "127.0.0.1"}
+                }),
+            )
+            .await
+            .unwrap();
+        storage
+            .create(
+                "/registry/services/ns/backend",
+                &json!({
+                    "apiVersion": "v1", "kind": "Service",
+                    "metadata": {"name": "backend", "namespace": "ns"},
+                    "spec": {"ports": [{"name": "first", "port": 80}, {"name": "http", "port": 81}]}
+                }),
+            )
+            .await
+            .unwrap();
+        for (name, target) in [("first", 1), ("http", port)] {
+            storage
+                .create(
+                    &format!("/registry/endpointslices/ns/backend-{name}"),
+                    &json!({
+                        "apiVersion": "discovery.k8s.io/v1", "kind": "EndpointSlice",
+                        "metadata": {"name": format!("backend-{name}"), "namespace": "ns",
+                            "labels": {"kubernetes.io/service-name": "backend"}},
+                        "addressType": "IPv4",
+                        "endpoints": [{"addresses": ["127.0.0.1"]}],
+                        "ports": [{"name": name, "port": target}]
+                    }),
+                )
+                .await
+                .unwrap();
+        }
+
+        let state = ApiServerState::new(
+            storage,
+            Arc::new(rusternetes_common::auth::TokenManager::new(b"test")),
+            Arc::new(rusternetes_common::authz::AlwaysAllowAuthorizer),
+            Arc::new(rusternetes_common::observability::MetricsRegistry::new()),
+            true,
+        );
+        let app = crate::router::build_router(Arc::new(state), None);
+
+        for path in [
+            format!("pods/http:backend:{port}"),
+            "services/backend:81".into(),
+        ] {
+            let base = format!("/api/v1/namespaces/ns/{path}/proxy");
+            for (method, suffix, expected) in [
+                (Method::OPTIONS, "", StatusCode::OK),
+                (Method::POST, "", StatusCode::OK),
+                (Method::GET, "/", StatusCode::OK),
+                (Method::GET, "", StatusCode::MOVED_PERMANENTLY),
+                (Method::HEAD, "", StatusCode::MOVED_PERMANENTLY),
+            ] {
+                let response = app
+                    .clone()
+                    .oneshot(
+                        axum::http::Request::builder()
+                            .method(method.clone())
+                            .uri(format!("{base}{suffix}?x=1&x=2"))
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+
+                assert_eq!(response.status(), expected, "{method} {base}{suffix}");
+                if expected == StatusCode::OK {
+                    let body = axum::body::to_bytes(response.into_body(), 256)
+                        .await
+                        .unwrap();
+                    assert_eq!(body, format!("{method} /?x=1&x=2"));
+                } else {
+                    assert_eq!(response.headers()["location"], format!("{base}/?x=1&x=2"));
+                }
+            }
+        }
+        backend.abort();
+    }
+
+    #[test]
+    fn slashless_proxy_redirects_only_get_and_head() {
+        for resource in ["pods", "services"] {
+            let base = format!("/api/v1/namespaces/ns/{resource}/https:name:443/proxy");
+            let uri: Uri = format!("{base}?key=a&key=b").parse().unwrap();
+
+            for method in [Method::GET, Method::HEAD] {
+                assert_eq!(
+                    proxy_root_redirect(&uri, &method).unwrap(),
+                    format!("{base}/?key=a&key=b")
+                );
+            }
+            for method in [
+                Method::OPTIONS,
+                Method::DELETE,
+                Method::PATCH,
+                Method::POST,
+                Method::PUT,
+            ] {
+                assert_eq!(proxy_root_redirect(&uri, &method), None);
+            }
+            assert_eq!(
+                proxy_root_redirect(&format!("{base}/").parse().unwrap(), &Method::GET),
+                None
+            );
+        }
+    }
 
     #[test]
     fn test_hop_by_hop_headers() {

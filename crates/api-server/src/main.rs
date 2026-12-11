@@ -1,40 +1,14 @@
-mod admission;
-mod admission_webhook;
-mod bootstrap;
-mod conversion;
-mod dynamic_routes;
-#[allow(dead_code)]
-mod flow_control;
-mod gnostic;
-mod handlers;
-mod ip_allocator;
-mod middleware;
-mod openapi;
-mod patch;
-mod prometheus_client;
-pub mod protobuf;
-#[allow(dead_code)]
-mod response;
-mod router;
-#[allow(dead_code)]
-mod spdy;
-#[allow(dead_code)]
-mod spdy_handlers;
-mod state;
-#[allow(dead_code)]
-mod streaming;
-mod watch_cache;
-
 use anyhow::Result;
 use axum_server::tls_rustls::RustlsConfig;
 use clap::Parser;
-use prometheus_client::PrometheusClient;
+use rusternetes_api_server::{
+    bootstrap, middleware, prometheus_client::PrometheusClient, router, state::ApiServerState,
+};
 use rusternetes_common::auth::TokenManager;
 use rusternetes_common::authz::RBACAuthorizer;
 use rusternetes_common::observability::MetricsRegistry;
 use rusternetes_common::tls::TlsConfig;
 use rusternetes_storage::{Storage, StorageBackend, StorageConfig};
-use state::ApiServerState;
 use std::sync::Arc;
 use tracing::debug;
 use tracing::{info, warn, Level};
@@ -173,7 +147,7 @@ async fn main() -> Result<()> {
     let metrics = Arc::new(MetricsRegistry::new().with_api_server_metrics()?);
 
     // Load or generate TLS config (if TLS is enabled)
-    let ca_cert_pem = if args.tls {
+    let tls_config = if args.tls {
         info!("TLS enabled - loading/generating certificates");
 
         let tls_config = if let (Some(cert_file), Some(key_file)) =
@@ -197,10 +171,15 @@ async fn main() -> Result<()> {
             anyhow::bail!("TLS enabled but no certificate provided. Use --tls-cert-file and --tls-key-file, or --tls-self-signed");
         };
 
-        tls_config.cert_pem.clone()
+        Some(tls_config)
     } else {
         None
     };
+
+    let ca_cert_pem = bootstrap::root_ca_pem(
+        args.client_ca_file.as_deref(),
+        tls_config.as_ref().and_then(|tls| tls.cert_pem.clone()),
+    )?;
 
     // Bootstrap kubernetes Service Endpoints with dynamic IP discovery
     let api_port = args
@@ -210,6 +189,18 @@ async fn main() -> Result<()> {
         .and_then(|p| p.parse::<u16>().ok())
         .unwrap_or(6443);
 
+    if let Err(e) = bootstrap::bootstrap_system_namespaces(storage.clone()).await {
+        warn!(
+            "Failed to bootstrap the system namespaces: {}. Continuing anyway.",
+            e
+        );
+    }
+    if let Err(e) = bootstrap::bootstrap_root_ca(storage.clone(), ca_cert_pem.as_deref()).await {
+        warn!(
+            "Failed to bootstrap kube-root-ca.crt ConfigMaps: {}. Continuing anyway.",
+            e
+        );
+    }
     if let Err(e) = bootstrap::bootstrap_kubernetes_service(storage.clone(), api_port).await {
         warn!(
             "Failed to bootstrap kubernetes Service Endpoints: {}. Continuing anyway.",
@@ -298,6 +289,7 @@ async fn main() -> Result<()> {
     // Create shared state with CA certificate and Prometheus client
     let state = Arc::new(
         ApiServerState::new(storage, token_manager, authorizer, metrics, args.skip_auth)
+            .with_tls_credentials_required(args.tls && args.client_ca_file.is_some())
             .with_ca_cert(ca_cert_pem)
             .with_prometheus_client(prometheus_client),
     );
@@ -330,27 +322,23 @@ async fn main() -> Result<()> {
     let app = router::build_router(state, console_path.as_deref());
 
     // Start server (with or without TLS)
-    if args.tls {
+    if let Some(tls_config) = tls_config {
         info!("TLS enabled - starting HTTPS server");
 
-        // Reload TLS config for server
-        let tls_config =
-            if let (Some(cert_file), Some(key_file)) = (args.tls_cert_file, args.tls_key_file) {
-                TlsConfig::from_pem_files(&cert_file, &key_file)?
-            } else {
-                // Must be self-signed
-                let sans: Vec<String> = args
-                    .tls_san
-                    .split(',')
-                    .map(|s| s.trim().to_string())
-                    .collect();
-                TlsConfig::generate_self_signed("rusternetes-api", sans)?
-            };
-
-        let rustls_config = RustlsConfig::from_config(tls_config.into_server_config()?);
+        let server_config = if let Some(client_ca) = &args.client_ca_file {
+            info!(
+                "Client certificate authentication enabled (CA: {})",
+                client_ca
+            );
+            tls_config.into_mtls_server_config(client_ca)?
+        } else {
+            tls_config.into_server_config()?
+        };
+        let rustls_config = RustlsConfig::from_config(server_config);
 
         info!("HTTPS server listening on {}", args.bind_address);
-        let mut server = axum_server::bind_rustls(args.bind_address.parse()?, rustls_config);
+        let mut server = axum_server::bind(args.bind_address.parse()?)
+            .acceptor(middleware::ClientIdentityAcceptor::new(rustls_config));
 
         // Configure HTTP/2 settings to match K8s API server.
         // K8s sets these in secure_serving.go:175-199:

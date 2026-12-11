@@ -265,11 +265,7 @@ impl<S: Storage + 'static> NodeController<S> {
         // Node condition heartbeat is stale — check Lease as fallback.
         // The Lease is updated by a separate kubelet task that doesn't
         // compete with node status updates.
-        if self.is_node_lease_fresh(&node.metadata.name) {
-            return true;
-        }
-
-        false
+        self.is_node_lease_fresh(&node.metadata.name)
     }
 
     /// Async version that checks BOTH node condition AND Lease.
@@ -352,8 +348,9 @@ impl<S: Storage + 'static> NodeController<S> {
         let node_name = &node.metadata.name;
         let node_key = build_key("nodes", None, node_name);
 
-        // Get current node
-        let mut updated_node: Node = self.storage.get(&node_key).await?;
+        // Use the resource version from the readiness check. A heartbeat that
+        // arrived since that check must win over this now-stale decision.
+        let mut updated_node = node.clone();
 
         // Initialize status if needed
         if updated_node.status.is_none() {
@@ -369,6 +366,7 @@ impl<S: Storage + 'static> NodeController<S> {
                 daemon_endpoints: None,
                 config: None,
                 features: None,
+                declared_features: None,
                 runtime_handlers: None,
             });
         }
@@ -432,6 +430,9 @@ impl<S: Storage + 'static> NodeController<S> {
         let node_name = &node.metadata.name;
         let key = build_key("nodes", None, node_name);
         let mut updated_node: Node = self.storage.get(&key).await?;
+        if self.is_node_ready(&updated_node) {
+            return Ok(());
+        }
 
         let not_ready_taint = rusternetes_common::resources::node::Taint {
             key: "node.kubernetes.io/not-ready".to_string(),
@@ -637,6 +638,7 @@ mod tests {
                 daemon_endpoints: None,
                 config: None,
                 features: None,
+                declared_features: None,
                 runtime_handlers: None,
             }),
         };
@@ -665,6 +667,7 @@ mod tests {
                 daemon_endpoints: None,
                 config: None,
                 features: None,
+                declared_features: None,
                 runtime_handlers: None,
             }),
             ..node_ready

@@ -19,6 +19,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use tracing::{debug, info, warn};
 
+use super::validation::{strict_duplicate_error, validate_strict_fields};
+
 /// Create a new CustomResourceDefinition
 pub async fn create_crd(
     State(state): State<Arc<ApiServerState>>,
@@ -47,26 +49,13 @@ pub async fn create_crd(
         ));
     }
 
-    // Check for strict field validation mode
-    let is_strict = params.get("fieldValidation").map(|v| v.as_str()) == Some("Strict");
-
     // Try to parse the body as JSON. If it fails, return appropriate error.
     let mut crd: CustomResourceDefinition =
         match serde_json::from_slice::<CustomResourceDefinition>(&body) {
             Ok(c) => c,
             Err(e) => {
-                // If strict mode, check for duplicate fields before falling through
-                if is_strict {
-                    if let Ok(body_str) = std::str::from_utf8(&body) {
-                        if let Some(dup_field) =
-                            crate::handlers::validation::find_duplicate_json_key_public(body_str)
-                        {
-                            return Err(rusternetes_common::Error::InvalidResource(format!(
-                                "strict decoding error: json: duplicate field \"{}\"",
-                                dup_field
-                            )));
-                        }
-                    }
+                if let Some(error) = strict_duplicate_error(&params, &body) {
+                    return Err(error);
                 }
 
                 // Try parsing as Value first and inject missing defaults
@@ -98,7 +87,7 @@ pub async fn create_crd(
         };
 
     // Strict field validation: reject unknown or duplicate fields when requested
-    crate::handlers::validation::validate_strict_fields(&params, &body, &crd)?;
+    validate_strict_fields(&params, &body, &crd)?;
     let crd_name = crd.metadata.name.clone();
     info!("Creating CustomResourceDefinition: {}", crd_name);
 
@@ -126,6 +115,7 @@ pub async fn create_crd(
     // Ensure metadata fields
     crd.metadata.ensure_uid();
     crd.metadata.ensure_creation_timestamp();
+    crd.metadata.generation = Some(1);
 
     // Initialize status with Established and NamesAccepted conditions. A
     // status in the create request is dropped, as upstream's
@@ -248,35 +238,13 @@ pub async fn create_crd(
 
     let key = build_key("customresourcedefinitions", None, &crd_name);
 
-    // Store the CRD using the ORIGINAL JSON body to preserve all schema fields.
-    // Going through the typed CustomResourceDefinition struct loses nested schemas
-    // (like items in JSONSchemaPropsOrArray) due to serde untagged enum limitations.
-    // K8s stores CRDs as raw JSON in etcd.
+    // Keep explicit schema values from the request, including JSON nulls.
     let mut crd_value: serde_json::Value = serde_json::from_slice(&body)
         .map_err(|e| rusternetes_common::Error::Internal(format!("re-parse: {}", e)))?;
-    // Apply metadata enrichment from the typed struct
-    if let Some(obj) = crd_value.as_object_mut() {
-        if let Some(meta) = obj.get_mut("metadata").and_then(|m| m.as_object_mut()) {
-            meta.insert("uid".to_string(), serde_json::json!(crd.metadata.uid));
-            if let Some(ts) = &crd.metadata.creation_timestamp {
-                meta.insert("creationTimestamp".to_string(), serde_json::json!(ts));
-            }
-            meta.insert(
-                "generation".to_string(),
-                serde_json::json!(crd.metadata.generation),
-            );
-            meta.insert("name".to_string(), serde_json::json!(crd.metadata.name));
-        }
-    }
-    // Merge the typed struct's status into the raw JSON value.
-    // The original body from the client usually lacks status, but our typed
-    // `crd` struct has the Established/NamesAccepted conditions set above.
-    // K8s always returns status in the CRD response and stores it.
-    if let Ok(status_json) = serde_json::to_value(&crd.status) {
-        if let Some(obj) = crd_value.as_object_mut() {
-            obj.insert("status".to_string(), status_json);
-        }
-    }
+    crd_value["apiVersion"] = serde_json::json!(crd.api_version);
+    crd_value["kind"] = serde_json::json!(crd.kind);
+    crd_value["metadata"] = serde_json::to_value(&crd.metadata)?;
+    crd_value["status"] = serde_json::to_value(&crd.status)?;
 
     let created: serde_json::Value = match state.storage.create(&key, &crd_value).await {
         Ok(v) => v,
@@ -290,47 +258,8 @@ pub async fn create_crd(
     };
     info!("CRD created: {}", crd_name);
 
-    // Generate a MODIFIED watch event by touching the CRD status.
-    // K8s clients watch from the CREATE's resourceVersion for a MODIFIED event
-    // containing the Established condition. Do this synchronously to ensure
-    // the event exists before returning the CREATE response.
-    // Retry up to 3 times in case of CAS conflict.
-    for attempt in 0..3 {
-        match state.storage.get::<serde_json::Value>(&key).await {
-            Ok(mut val) => {
-                if let Some(status) = val.get_mut("status").and_then(|s| s.as_object_mut()) {
-                    status.insert("observedGeneration".to_string(), serde_json::json!(1));
-                }
-                match state.storage.update(&key, &val).await {
-                    Ok(_) => {
-                        tracing::info!(
-                            "CRD {} status update succeeded (attempt {})",
-                            crd_name,
-                            attempt + 1
-                        );
-                        break;
-                    }
-                    Err(e) => {
-                        tracing::warn!(
-                            "CRD {} status update failed (attempt {}): {}",
-                            crd_name,
-                            attempt + 1,
-                            e
-                        );
-                    }
-                }
-            }
-            Err(e) => {
-                tracing::warn!(
-                    "CRD {} status get failed (attempt {}): {}",
-                    crd_name,
-                    attempt + 1,
-                    e
-                );
-            }
-        }
-    }
-
+    // Conditions are already persisted in the ADDED event and CREATE response.
+    // A second write would make the returned resourceVersion stale.
     Ok((StatusCode::CREATED, Json(created)))
 }
 
@@ -430,38 +359,15 @@ pub async fn update_crd(
         ));
     }
 
-    // Check for strict field validation mode
-    let is_strict = params.get("fieldValidation").map(|v| v.as_str()) == Some("Strict");
-
     // Parse the body manually for better error handling
     let mut crd: CustomResourceDefinition = serde_json::from_slice(&body).map_err(|e| {
-        let msg = e.to_string();
-        if is_strict && msg.contains("duplicate field") {
-            if let Some(field) = msg.split('`').nth(1) {
-                return rusternetes_common::Error::InvalidResource(format!(
-                    "strict decoding error: json: duplicate field \"{}\"",
-                    field
-                ));
-            }
-        }
-        // Also check with our manual duplicate detector
-        if is_strict {
-            if let Ok(body_str) = std::str::from_utf8(&body) {
-                if let Some(dup_field) =
-                    crate::handlers::validation::find_duplicate_json_key_public(body_str)
-                {
-                    return rusternetes_common::Error::InvalidResource(format!(
-                        "strict decoding error: json: duplicate field \"{}\"",
-                        dup_field
-                    ));
-                }
-            }
-        }
-        rusternetes_common::Error::InvalidResource(format!("failed to decode CRD: {}", msg))
+        strict_duplicate_error(&params, &body).unwrap_or_else(|| {
+            rusternetes_common::Error::InvalidResource(format!("failed to decode CRD: {e}"))
+        })
     })?;
 
     // Strict field validation: reject unknown or duplicate fields when requested
-    crate::handlers::validation::validate_strict_fields(&params, &body, &crd)?;
+    validate_strict_fields(&params, &body, &crd)?;
 
     info!("Updating CustomResourceDefinition: {}", name);
 

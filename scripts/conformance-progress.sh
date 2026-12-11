@@ -1,7 +1,7 @@
 #!/bin/bash
 # Conformance test progress monitor for Rusternetes
 # Parses e2e container logs to show real-time pass/fail counts
-# since sonobuoy's built-in progress reporting doesn't work with K8s v1.35
+# since sonobuoy's built-in progress reporting doesn't work with K8s v1.35+
 #
 # Usage: bash scripts/conformance-progress.sh [interval_seconds]
 
@@ -52,15 +52,19 @@ except: pass
 
 parse_progress() {
     python3 -c "
-import sys
+import os, re, sys
 text = sys.stdin.read()
 lines = text.split('\n')
 passed = 0
 failed = 0
 completed = False
 last_test = ''
+detected_total = None
 for line in lines:
     stripped = line.strip()
+    m = re.match(r'^(?:Will run|Ran) (\d+) of \d+ [Ss]pecs', stripped)
+    if m:
+        detected_total = int(m.group(1))
     # Count • on progress lines (SSSS•SSS) as passes
     if '\u2022' in stripped:
         if '[FAILED]' in stripped:
@@ -72,7 +76,13 @@ for line in lines:
     if stripped.startswith('Ran '):
         completed = True
 
-total = 441
+env_total = os.environ.get('CONFORMANCE_TOTAL', '').strip()
+if env_total:
+    total = int(env_total)
+elif detected_total is not None:
+    total = detected_total
+else:
+    total = 462
 done = passed + failed
 remaining = max(0, total - done)
 pct = f'{passed * 100 / done:.1f}' if done > 0 else '0.0'

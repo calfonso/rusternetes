@@ -21,6 +21,7 @@ pub mod ingress;
 pub mod ingressclass;
 pub mod ipaddress;
 pub mod metrics;
+pub mod mutating_admission_policy;
 pub mod namespace;
 pub mod networking;
 pub mod node;
@@ -32,6 +33,7 @@ pub mod serde_helpers;
 pub mod service;
 pub mod service_account;
 pub mod servicecidr;
+pub mod storage_version_migration;
 pub mod validating_admission_policy;
 pub mod volume;
 pub mod workloads;
@@ -70,7 +72,9 @@ pub use binding::Binding;
 pub use certificates::{
     CertificateSigningRequest, CertificateSigningRequestCondition,
     CertificateSigningRequestConditionType, CertificateSigningRequestSpec,
-    CertificateSigningRequestStatus, KeyUsage,
+    CertificateSigningRequestStatus, ClusterTrustBundle, ClusterTrustBundleSpec, KeyUsage,
+    PodCertificateRequest, PodCertificateRequestCondition, PodCertificateRequestSpec,
+    PodCertificateRequestStatus,
 };
 pub use componentstatus::{ComponentCondition, ComponentStatus};
 pub use config_and_secret::{ConfigMap, Secret};
@@ -97,14 +101,16 @@ pub use custom_metrics::{
 };
 pub use deployment::{Deployment, DeploymentCondition, DeploymentSpec, DeploymentStatus};
 pub use dra::{
-    AllocatedDeviceStatus, AllocationConfigSource, AllocationResult, CELDeviceSelector,
-    CapacityRequestPolicy, CapacityRequestPolicyRange, Counter, CounterSet, Device,
-    DeviceAllocationConfiguration, DeviceAllocationMode, DeviceAllocationResult, DeviceAttribute,
-    DeviceCapacity, DeviceCapacityRequirement, DeviceClaim, DeviceClaimConfiguration, DeviceClass,
-    DeviceClassConfiguration, DeviceClassList, DeviceClassSpec, DeviceCondition, DeviceConstraint,
-    DeviceCounterConsumption, DeviceRequest, DeviceRequestAllocationResult, DeviceSelector,
-    DeviceSubRequest, DeviceTaint, DeviceTaintEffect, DeviceToleration, ExactDeviceRequest,
-    FullyQualifiedName, OpaqueDeviceConfiguration, QualifiedName, ResourceClaim,
+    AllocatedDeviceStatus, AllocationConfigSource, AllocationResult, BasicDevice,
+    CELDeviceSelector, CapacityRequestPolicy, CapacityRequestPolicyRange, Counter, CounterSet,
+    Device, DeviceAllocationConfiguration, DeviceAllocationMode, DeviceAllocationResult,
+    DeviceAttribute, DeviceCapacity, DeviceCapacityRequirement, DeviceClaim,
+    DeviceClaimConfiguration, DeviceClass, DeviceClassConfiguration, DeviceClassList,
+    DeviceClassSpec, DeviceCondition, DeviceConstraint, DeviceCounterConsumption, DeviceRequest,
+    DeviceRequestAllocationResult, DeviceSelector, DeviceSubRequest, DeviceTaint,
+    DeviceTaintEffect, DeviceTaintRule, DeviceTaintRuleList, DeviceTaintRuleSpec,
+    DeviceTaintRuleStatus, DeviceTaintSelector, DeviceToleration, ExactDeviceRequest,
+    FullyQualifiedName, NetworkDeviceData, OpaqueDeviceConfiguration, QualifiedName, ResourceClaim,
     ResourceClaimConsumerReference, ResourceClaimList, ResourceClaimSpec, ResourceClaimStatus,
     ResourceClaimTemplate, ResourceClaimTemplateList, ResourceClaimTemplateSpec, ResourcePool,
     ResourceSlice, ResourceSliceList, ResourceSliceSpec, TolerationOperator,
@@ -130,6 +136,10 @@ pub use ipaddress::{IPAddress, IPAddressSpec, ParentReference};
 pub use metrics::{
     ContainerMetrics, NodeMetrics, NodeMetricsMetadata, PodMetrics, PodMetricsMetadata,
 };
+pub use mutating_admission_policy::{
+    ApplyConfiguration, JSONPatch, MutatingAdmissionPolicy, MutatingAdmissionPolicyBinding,
+    MutatingAdmissionPolicyBindingSpec, MutatingAdmissionPolicySpec, Mutation, PatchType,
+};
 pub use namespace::{Namespace, NamespaceCondition, NamespaceStatus};
 pub use networking::{
     IPBlock, NetworkPolicy, NetworkPolicyEgressRule, NetworkPolicyIngressRule, NetworkPolicyPeer,
@@ -148,12 +158,12 @@ pub use pod::{
     HostPathVolumeSource, ImageVolumeSource, KeyToPath, Lifecycle, LifecycleHandler, NodeAffinity,
     NodeSelector, NodeSelectorRequirement, NodeSelectorTerm, ObjectFieldSelector,
     PersistentVolumeClaimTemplate, PersistentVolumeClaimVolumeSource, Pod, PodAffinity,
-    PodAffinityTerm, PodAntiAffinity, PodCondition, PodIP, PodSpec, PodStatus,
-    PreferredSchedulingTerm, Probe, ProjectedVolumeSource, ResourceFieldSelector, ResourceHealth,
-    ResourceStatus, SeccompProfile, SecretEnvSource, SecretKeySelector, SecretProjection,
-    SecretVolumeSource, SecurityContext, ServiceAccountTokenProjection, SleepAction,
-    TCPSocketAction, Toleration, TopologySpreadConstraint, Volume, VolumeDevice, VolumeMount,
-    VolumeProjection, WeightedPodAffinityTerm,
+    PodAffinityTerm, PodAntiAffinity, PodCertificateProjection, PodCondition, PodIP, PodSpec,
+    PodStatus, PreferredSchedulingTerm, Probe, ProjectedVolumeSource, ResourceFieldSelector,
+    ResourceHealth, ResourceStatus, SeccompProfile, SecretEnvSource, SecretKeySelector,
+    SecretProjection, SecretVolumeSource, SecurityContext, ServiceAccountTokenProjection,
+    SleepAction, TCPSocketAction, Toleration, TopologySpreadConstraint, Volume, VolumeDevice,
+    VolumeMount, VolumeProjection, WeightedPodAffinityTerm,
 };
 pub use policy::{
     IntOrString, LimitRange, LimitRangeItem, LimitRangeSpec, PodDisruptionBudget,
@@ -170,6 +180,10 @@ pub use service::{
 };
 pub use service_account::{LocalObjectReference, ObjectReference, ServiceAccount};
 pub use servicecidr::{ServiceCIDR, ServiceCIDRCondition, ServiceCIDRSpec, ServiceCIDRStatus};
+pub use storage_version_migration::{
+    GroupResource as MigrationGroupResource, MigrationCondition, MigrationConditionType,
+    StorageVersionMigration, StorageVersionMigrationSpec, StorageVersionMigrationStatus,
+};
 pub use validating_admission_policy::{
     AuditAnnotation, ExpressionWarning, FailurePolicy as PolicyFailurePolicy, MatchPolicyType,
     MatchResources, NamedRuleWithOperations, OperationType as PolicyOperationType, ParamKind,

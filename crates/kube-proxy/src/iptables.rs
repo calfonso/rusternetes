@@ -1,27 +1,66 @@
 use anyhow::{Context, Result};
+use std::collections::HashSet;
+use std::path::Path;
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use tracing::{debug, error, info, warn};
 
+use crate::network_policy::{
+    CompiledNetworkPolicyRules, NETPOL_DYNAMIC_CHAIN_PREFIX, NETPOL_EGRESS_CHAIN,
+    NETPOL_FORWARD_CHAIN, NETPOL_INGRESS_CHAIN, NETPOL_INPUT_CHAIN,
+};
+
+const IPTABLES_CMD: &str = "/usr/sbin/iptables";
+const IPTABLES_LEGACY_CMD: &str = "/usr/sbin/iptables-legacy";
+const NETPOL_FORWARD_COMMENT: &str = "kubernetes network policy";
+const NETPOL_INPUT_COMMENT: &str = "kubernetes network policy input";
+
+fn select_iptables_cmd(has_docker_chain: bool, legacy_exists: bool) -> &'static str {
+    if has_docker_chain {
+        IPTABLES_CMD
+    } else if legacy_exists {
+        IPTABLES_LEGACY_CMD
+    } else {
+        IPTABLES_CMD
+    }
+}
+
+fn select_iptables_restore_cmd(iptables_cmd: &str) -> &'static str {
+    if iptables_cmd.ends_with("iptables-legacy") {
+        "iptables-legacy-restore"
+    } else {
+        "iptables-restore"
+    }
+}
+
 /// Detect the correct iptables command to use.
-/// Docker Desktop uses nftables backend (`iptables`), while Podman uses `iptables-legacy`.
+/// Docker Desktop and nftables-only hosts (such as Fedora / Fedora CoreOS) use
+/// `iptables` (`iptables-nft`), while older Podman setups use `iptables-legacy`.
 /// We must match the backend that the container runtime uses, otherwise DNAT rules
 /// won't apply to container traffic.
-fn detect_iptables_cmd() -> &'static str {
+pub(crate) fn detect_iptables_cmd() -> &'static str {
     // Try `iptables` first (nftables backend, used by Docker Desktop)
-    if let Ok(output) = Command::new("/usr/sbin/iptables")
+    let has_docker_chain = Command::new(IPTABLES_CMD)
         .args(["-t", "nat", "-L", "PREROUTING", "-n"])
         .output()
-    {
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        // If the DOCKER chain jump exists in iptables (nftables), Docker is using this backend
-        if stdout.contains("DOCKER") {
-            info!("Detected Docker nftables backend, using /usr/sbin/iptables");
-            return "/usr/sbin/iptables";
-        }
+        .map(|output| {
+            // If the DOCKER chain jump exists in iptables (nftables), Docker is using this backend
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("DOCKER")
+        })
+        .unwrap_or(false);
+
+    let legacy_exists = !has_docker_chain && Path::new(IPTABLES_LEGACY_CMD).exists();
+    let cmd = select_iptables_cmd(has_docker_chain, legacy_exists);
+
+    if has_docker_chain {
+        info!("Detected Docker nftables backend, using {}", cmd);
+    } else if legacy_exists {
+        info!("Using {} (Podman/legacy backend)", cmd);
+    } else {
+        info!("Using {} (nftables backend)", cmd);
     }
-    // Fall back to iptables-legacy (Podman, older systems)
-    info!("Using /usr/sbin/iptables-legacy (Podman/legacy backend)");
-    "/usr/sbin/iptables-legacy"
+
+    cmd
 }
 
 /// Detect the container bridge interface and its CIDR.
@@ -89,6 +128,10 @@ pub struct IptablesManager {
     iptables_cmd: String,
     /// Track per-endpoint chains (KUBE-SEP-*) so we can clean them up on flush
     sep_chains: std::sync::Mutex<Vec<String>>,
+    /// Track dynamic NetworkPolicy filter chains (KUBE-NP-*) so stale ones can be GC'd
+    netpol_chains: std::sync::Mutex<HashSet<String>>,
+    /// Whether leftover KUBE-NP-* chains from prior runs have been scanned once
+    netpol_gc_scanned: AtomicBool,
     /// Whether the xt_recent kernel module is available
     recent_available: bool,
     /// Detected container bridge interface name (e.g., "podman1", "br-abcdef")
@@ -115,6 +158,8 @@ impl IptablesManager {
             nodeports_chain: "RUSTERNETES-NODEPORTS".to_string(),
             iptables_cmd: "/usr/sbin/iptables".to_string(),
             sep_chains: std::sync::Mutex::new(Vec::new()),
+            netpol_chains: std::sync::Mutex::new(HashSet::new()),
+            netpol_gc_scanned: AtomicBool::new(true),
             recent_available,
             bridge_iface: None,
             bridge_cidr: None,
@@ -164,6 +209,8 @@ impl IptablesManager {
             nodeports_chain: "RUSTERNETES-NODEPORTS".to_string(),
             iptables_cmd,
             sep_chains: std::sync::Mutex::new(Vec::new()),
+            netpol_chains: std::sync::Mutex::new(HashSet::new()),
+            netpol_gc_scanned: AtomicBool::new(false),
             recent_available,
             bridge_iface,
             bridge_cidr,
@@ -688,6 +735,23 @@ impl IptablesManager {
             "KUBE-FORWARD",
             "kubernetes forwarding rules",
         )?;
+
+        // Create NetworkPolicy chains in the filter table and hook them at position 1
+        // of FORWARD (before KUBE-FORWARD so DNAT'd Service traffic and pod-to-pod
+        // traffic are enforced before KUBE-FORWARD accepts) and INPUT (so pod egress
+        // to local host IPs is enforced while host->pod kubelet probes remain open).
+        self.ensure_chain("filter", NETPOL_FORWARD_CHAIN)?;
+        self.ensure_chain("filter", NETPOL_INPUT_CHAIN)?;
+        self.ensure_chain("filter", NETPOL_EGRESS_CHAIN)?;
+        self.ensure_chain("filter", NETPOL_INGRESS_CHAIN)?;
+
+        self.ensure_jump_rule(
+            "filter",
+            "FORWARD",
+            NETPOL_FORWARD_CHAIN,
+            NETPOL_FORWARD_COMMENT,
+        )?;
+        self.ensure_jump_rule("filter", "INPUT", NETPOL_INPUT_CHAIN, NETPOL_INPUT_COMMENT)?;
 
         info!("Iptables chains initialized successfully");
         Ok(())
@@ -1298,16 +1362,33 @@ impl IptablesManager {
 
         // Flush our chains (also cleans up SEP chains)
         self.flush_rules()?;
+        let _ = self.flush_network_policy_rules();
 
         // Remove jump rules
         self.remove_jump_rule("nat", "PREROUTING", &self.services_chain)?;
         self.remove_jump_rule("nat", "OUTPUT", &self.services_chain)?;
         self.remove_jump_rule("nat", "PREROUTING", &self.nodeports_chain)?;
         self.remove_jump_rule("nat", "OUTPUT", &self.nodeports_chain)?;
+        self.remove_jump_rule_with_comment(
+            "filter",
+            "FORWARD",
+            NETPOL_FORWARD_CHAIN,
+            NETPOL_FORWARD_COMMENT,
+        )?;
+        self.remove_jump_rule_with_comment(
+            "filter",
+            "INPUT",
+            NETPOL_INPUT_CHAIN,
+            NETPOL_INPUT_COMMENT,
+        )?;
 
         // Delete our chains
         self.delete_chain("nat", &self.services_chain)?;
         self.delete_chain("nat", &self.nodeports_chain)?;
+        self.delete_chain("filter", NETPOL_FORWARD_CHAIN)?;
+        self.delete_chain("filter", NETPOL_INPUT_CHAIN)?;
+        self.delete_chain("filter", NETPOL_EGRESS_CHAIN)?;
+        self.delete_chain("filter", NETPOL_INGRESS_CHAIN)?;
 
         info!("Kube-proxy iptables cleanup complete");
         Ok(())
@@ -1331,6 +1412,36 @@ impl IptablesManager {
         }
 
         Ok(())
+    }
+
+    fn remove_jump_rule_with_comment(
+        &self,
+        table: &str,
+        from_chain: &str,
+        to_chain: &str,
+        comment: &str,
+    ) -> Result<()> {
+        let output = Command::new(&self.iptables_cmd)
+            .args([
+                "-t",
+                table,
+                "-D",
+                from_chain,
+                "-j",
+                to_chain,
+                "-m",
+                "comment",
+                "--comment",
+                comment,
+            ])
+            .output();
+
+        if matches!(output, Ok(ref out) if out.status.success()) {
+            debug!("Removed jump rule from {} to {}", from_chain, to_chain);
+            return Ok(());
+        }
+
+        self.remove_jump_rule(table, from_chain, to_chain)
     }
 
     fn delete_chain(&self, table: &str, chain: &str) -> Result<()> {
@@ -1380,53 +1491,20 @@ impl IptablesManager {
                 let port = svc_port.port;
                 let proto = svc_port.protocol.as_deref().unwrap_or("TCP").to_lowercase();
 
-                // Find endpoints for this service+port.
-                // EndpointSlice ports are TARGET ports (container port), not service ports.
-                // Match by: port name, target port number, or if service has only one port
-                // take all endpoints.
-                // K8s ref: pkg/proxy/iptables/proxier.go — servicePortEndpointChains
                 let svc_key = format!("{}/{}", namespace, service.metadata.name);
-                let target_port = svc_port.target_port.as_ref().and_then(|tp| match tp {
-                    rusternetes_common::resources::IntOrString::Int(p) => Some(*p as u16),
-                    rusternetes_common::resources::IntOrString::String(s) => s.parse::<u16>().ok(),
-                });
-                let endpoints: Vec<(String, u16)> = endpointslice_map
-                    .get(&svc_key)
-                    .map(|eps| {
-                        eps.iter()
-                            .filter(|(_, port_name, ep_port)| {
-                                // Match by port name (most reliable)
-                                if svc_port.name.is_some()
-                                    && svc_port.name.as_deref() == port_name.as_deref()
-                                {
-                                    return true;
-                                }
-                                // Match by target port number
-                                if let Some(tp) = target_port {
-                                    if *ep_port == tp {
-                                        return true;
-                                    }
-                                }
-                                // Match by service port (for services where target_port == port)
-                                if *ep_port == port {
-                                    return true;
-                                }
-                                // If service has only one port, take all endpoints
-                                service.spec.ports.len() == 1
-                            })
-                            .map(|(ip, _, ep_port)| (ip.clone(), *ep_port))
-                            .collect()
-                    })
-                    .unwrap_or_default();
+                let endpoints =
+                    crate::proxy::backends_for_port(endpointslice_map.get(&svc_key), svc_port);
 
                 if endpoints.is_empty() {
                     debug!(
-                        "No endpoints matched for service {}/{}:{} (target_port={:?}, endpointslice_entries={})",
+                        "No endpoints matched for service {}/{}:{} (endpointslice_entries={})",
                         namespace,
                         service.metadata.name,
                         port,
-                        target_port,
-                        endpointslice_map.get(&svc_key).map(|e| e.len()).unwrap_or(0)
+                        endpointslice_map
+                            .get(&svc_key)
+                            .map(|e| e.len())
+                            .unwrap_or(0)
                     );
                     continue;
                 }
@@ -1545,34 +1623,8 @@ impl IptablesManager {
                 let port = svc_port.port;
 
                 let svc_key = format!("{}/{}", namespace, service.metadata.name);
-                let np_target_port = svc_port.target_port.as_ref().and_then(|tp| match tp {
-                    rusternetes_common::resources::IntOrString::Int(p) => Some(*p as u16),
-                    rusternetes_common::resources::IntOrString::String(s) => s.parse::<u16>().ok(),
-                });
-                let endpoints: Vec<(String, u16)> = endpointslice_map
-                    .get(&svc_key)
-                    .map(|eps| {
-                        eps.iter()
-                            .filter(|(_, port_name, ep_port)| {
-                                if svc_port.name.is_some()
-                                    && svc_port.name.as_deref() == port_name.as_deref()
-                                {
-                                    return true;
-                                }
-                                if let Some(tp) = np_target_port {
-                                    if *ep_port == tp {
-                                        return true;
-                                    }
-                                }
-                                if *ep_port == svc_port.port {
-                                    return true;
-                                }
-                                service.spec.ports.len() == 1
-                            })
-                            .map(|(ip, _, ep_port)| (ip.clone(), *ep_port))
-                            .collect()
-                    })
-                    .unwrap_or_default();
+                let endpoints =
+                    crate::proxy::backends_for_port(endpointslice_map.get(&svc_key), svc_port);
 
                 if endpoints.is_empty() {
                     continue;
@@ -1660,14 +1712,51 @@ impl IptablesManager {
         rules
     }
 
+    fn restore_cmd(&self) -> &'static str {
+        select_iptables_restore_cmd(&self.iptables_cmd)
+    }
+
+    fn apply_restore_noflush(&self, rules: &str, label: &str) -> Result<()> {
+        use std::io::Write;
+
+        let restore_cmd = self.restore_cmd();
+        let mut child = Command::new(restore_cmd)
+            .args(["--noflush"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .with_context(|| format!("Failed to spawn {restore_cmd} for {label}"))?;
+
+        if let Some(ref mut stdin) = child.stdin {
+            stdin
+                .write_all(rules.as_bytes())
+                .with_context(|| format!("Failed to write {label} rules to {restore_cmd}"))?;
+        }
+        // Close stdin so iptables-restore processes the input
+        drop(child.stdin.take());
+
+        let output = child
+            .wait_with_output()
+            .with_context(|| format!("Failed to wait for {restore_cmd} ({label})"))?;
+
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            error!("{restore_cmd} ({label}) failed: {}", stderr);
+            return Err(anyhow::anyhow!("{restore_cmd} ({label}) failed: {stderr}"));
+        }
+
+        Ok(())
+    }
+
     /// Atomically apply NAT rules using iptables-restore --noflush.
     /// This replaces our chain rules without any gap.
     pub fn apply_nat_rules_atomic(&self, rules: &str) -> Result<()> {
-        use std::io::Write;
-
+        let restore_cmd = self.restore_cmd();
         debug!(
-            "Applying {} bytes of NAT rules via iptables-restore",
-            rules.len()
+            "Applying {} bytes of NAT rules via {}",
+            rules.len(),
+            restore_cmd
         );
 
         // DO NOT flush chains before iptables-restore.
@@ -1682,40 +1771,8 @@ impl IptablesManager {
             std::mem::take(&mut *guard)
         };
 
-        // Apply rules via iptables-restore --noflush
-        // Use the matching restore command for the detected iptables backend
-        let restore_cmd = if self.iptables_cmd.contains("legacy") {
-            "iptables-legacy-restore"
-        } else {
-            "iptables-restore"
-        };
-        let mut child = Command::new(restore_cmd)
-            .args(["--noflush"])
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-            .context("Failed to spawn iptables-restore")?;
-
-        if let Some(ref mut stdin) = child.stdin {
-            stdin
-                .write_all(rules.as_bytes())
-                .context("Failed to write to iptables-restore stdin")?;
-        }
-        // Close stdin so iptables-restore processes the input
-        drop(child.stdin.take());
-
-        let output = child
-            .wait_with_output()
-            .context("Failed to wait for iptables-restore")?;
-
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            error!("iptables-restore failed: {}", stderr);
-            return Err(anyhow::anyhow!("iptables-restore failed: {}", stderr));
-        }
-
-        debug!("iptables-restore applied successfully");
+        self.apply_restore_noflush(rules, "nat")?;
+        debug!("{} (nat) applied successfully", restore_cmd);
 
         // Clean up old SEP chains AFTER successful restore.
         // These chains are no longer referenced by the new rules.
@@ -1729,6 +1786,107 @@ impl IptablesManager {
         }
 
         Ok(())
+    }
+
+    /// Atomically apply NetworkPolicy `filter` table rules using
+    /// `iptables-restore --noflush`, then garbage-collect any stale `KUBE-NP-*`
+    /// chains that are no longer referenced.
+    pub fn apply_filter_rules_atomic(&self, compiled: &CompiledNetworkPolicyRules) -> Result<()> {
+        let restore_cmd = self.restore_cmd();
+        debug!(
+            "Applying {} bytes of NetworkPolicy filter rules via {}",
+            compiled.iptables_restore_rules.len(),
+            restore_cmd
+        );
+
+        self.apply_restore_noflush(&compiled.iptables_restore_rules, "filter")?;
+        debug!("{} (filter) applied successfully", restore_cmd);
+
+        let new_chains: HashSet<String> = compiled.dynamic_chains.iter().cloned().collect();
+        let mut stale_chains: HashSet<String> = {
+            let mut guard = self.netpol_chains.lock().unwrap();
+            let stale = guard.difference(&new_chains).cloned().collect();
+            *guard = new_chains.clone();
+            stale
+        };
+
+        // On first sync in this process, scan for leftover KUBE-NP-* chains from
+        // a prior process run or crash so stale chains never accumulate.
+        if !self.netpol_gc_scanned.swap(true, Ordering::AcqRel) {
+            for existing in self.list_filter_netpol_chains() {
+                if !new_chains.contains(&existing) {
+                    stale_chains.insert(existing);
+                }
+            }
+        }
+
+        // Flush all stale chains before deleting any of them so cross-chain
+        // references (e.g., KUBE-NP-I-* -> KUBE-NP-B-*) are dropped first.
+        for chain in &stale_chains {
+            let _ = Command::new(&self.iptables_cmd)
+                .args(["-t", "filter", "-F", chain.as_str()])
+                .output();
+        }
+        for chain in &stale_chains {
+            let _ = Command::new(&self.iptables_cmd)
+                .args(["-t", "filter", "-X", chain.as_str()])
+                .output();
+            debug!("Cleaned up stale NetworkPolicy chain {}", chain);
+        }
+
+        Ok(())
+    }
+
+    /// Flush all static NetworkPolicy chains and delete all dynamic `KUBE-NP-*` chains.
+    pub fn flush_network_policy_rules(&self) -> Result<()> {
+        self.flush_chain("filter", NETPOL_FORWARD_CHAIN)?;
+        self.flush_chain("filter", NETPOL_INPUT_CHAIN)?;
+        self.flush_chain("filter", NETPOL_EGRESS_CHAIN)?;
+        self.flush_chain("filter", NETPOL_INGRESS_CHAIN)?;
+
+        let mut chains: HashSet<String> = {
+            let mut guard = self.netpol_chains.lock().unwrap();
+            std::mem::take(&mut *guard)
+        };
+        chains.extend(self.list_filter_netpol_chains());
+
+        for chain in &chains {
+            let _ = Command::new(&self.iptables_cmd)
+                .args(["-t", "filter", "-F", chain.as_str()])
+                .output();
+        }
+        for chain in &chains {
+            let _ = Command::new(&self.iptables_cmd)
+                .args(["-t", "filter", "-X", chain.as_str()])
+                .output();
+        }
+
+        Ok(())
+    }
+
+    fn list_filter_netpol_chains(&self) -> Vec<String> {
+        let Ok(output) = Command::new(&self.iptables_cmd)
+            .args(["-t", "filter", "-L", "-n"])
+            .output()
+        else {
+            return Vec::new();
+        };
+
+        let prefix = format!("Chain {NETPOL_DYNAMIC_CHAIN_PREFIX}");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let mut found = Vec::new();
+
+        for line in stdout.lines() {
+            if let Some(rest) = line.strip_prefix(&prefix) {
+                if let Some(suffix) = rest.split_whitespace().next() {
+                    if !suffix.is_empty() {
+                        found.push(format!("{NETPOL_DYNAMIC_CHAIN_PREFIX}{suffix}"));
+                    }
+                }
+            }
+        }
+
+        found
     }
 }
 
@@ -1864,7 +2022,7 @@ mod tests {
         assert_eq!(np_chain, "KUBE-NP-SEP-30080-0");
     }
 
-    use super::IptablesManager;
+    use super::{select_iptables_cmd, select_iptables_restore_cmd, IptablesManager};
     use rusternetes_common::resources::service::{ClientIPConfig, SessionAffinityConfig};
     use rusternetes_common::resources::{Service, ServicePort, ServiceSpec, ServiceType};
     use rusternetes_common::types::ObjectMeta;
@@ -2178,5 +2336,51 @@ mod tests {
             "expected direct DNAT fallback:\n{}",
             rules
         );
+    }
+
+    #[test]
+    fn test_select_iptables_cmd_docker_chain_present() {
+        assert_eq!(select_iptables_cmd(true, false), "/usr/sbin/iptables");
+        assert_eq!(select_iptables_cmd(true, true), "/usr/sbin/iptables");
+    }
+
+    #[test]
+    fn test_select_iptables_cmd_legacy_present() {
+        assert_eq!(
+            select_iptables_cmd(false, true),
+            "/usr/sbin/iptables-legacy"
+        );
+    }
+
+    #[test]
+    fn test_select_iptables_cmd_nftables_only_host() {
+        assert_eq!(select_iptables_cmd(false, false), "/usr/sbin/iptables");
+    }
+
+    #[test]
+    fn test_select_iptables_restore_cmd_matches_backend() {
+        assert_eq!(
+            select_iptables_restore_cmd("/usr/sbin/iptables-legacy"),
+            "iptables-legacy-restore"
+        );
+        assert_eq!(
+            select_iptables_restore_cmd("iptables-legacy"),
+            "iptables-legacy-restore"
+        );
+        assert_eq!(
+            select_iptables_restore_cmd("/usr/sbin/iptables"),
+            "iptables-restore"
+        );
+        assert_eq!(select_iptables_restore_cmd("iptables"), "iptables-restore");
+        assert_eq!(
+            select_iptables_restore_cmd("/opt/legacy/iptables"),
+            "iptables-restore"
+        );
+
+        let mut mgr = IptablesManager::for_testing(false);
+        assert_eq!(mgr.restore_cmd(), "iptables-restore");
+
+        mgr.iptables_cmd = "/usr/sbin/iptables-legacy".to_string();
+        assert_eq!(mgr.restore_cmd(), "iptables-legacy-restore");
     }
 }

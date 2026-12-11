@@ -119,11 +119,13 @@ impl TlsConfig {
         Ok(Arc::new(config))
     }
 
-    /// Create rustls server config with mutual TLS (mTLS)
+    /// Offer client certificates without requiring one from bearer-token clients.
+    /// rustls still verifies any certificate the client presents.
     pub fn into_mtls_server_config(
         self,
         client_ca_cert_path: &str,
     ) -> Result<Arc<rustls::ServerConfig>> {
+        ensure_crypto_provider();
         // Load client CA certificate
         let client_ca_pem =
             std::fs::read(client_ca_cert_path).context("Failed to read client CA certificate")?;
@@ -136,15 +138,55 @@ impl TlsConfig {
 
         let client_cert_verifier =
             rustls::server::WebPkiClientVerifier::builder(Arc::new(client_auth_roots))
+                .allow_unauthenticated()
                 .build()
                 .context("Failed to build client cert verifier")?;
 
-        let config = rustls::ServerConfig::builder()
+        let mut config = rustls::ServerConfig::builder()
             .with_client_cert_verifier(client_cert_verifier)
             .with_single_cert(self.cert, self.key)
             .context("Failed to create mTLS server config")?;
 
+        config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+
         Ok(Arc::new(config))
+    }
+}
+
+/// A dedicated client identity for the API aggregator. Its CA must only
+/// authenticate request headers from the aggregator, not ordinary users.
+pub struct FrontProxyIdentity {
+    pub ca_pem: String,
+    pub identity_pem: String,
+}
+
+impl FrontProxyIdentity {
+    pub const COMMON_NAME: &str = "rusternetes-front-proxy";
+
+    pub fn generate() -> Result<Self> {
+        let mut ca = CertificateParams::default();
+        ca.distinguished_name = DistinguishedName::new();
+        ca.distinguished_name
+            .push(DnType::CommonName, "Rusternetes front-proxy CA");
+        ca.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Constrained(0));
+        ca.key_usages = vec![rcgen::KeyUsagePurpose::KeyCertSign];
+        let ca_key = rcgen::KeyPair::generate()?;
+        let ca = ca.self_signed(&ca_key)?;
+
+        let mut client = CertificateParams::default();
+        client.distinguished_name = DistinguishedName::new();
+        client
+            .distinguished_name
+            .push(DnType::CommonName, Self::COMMON_NAME);
+        client.key_usages = vec![rcgen::KeyUsagePurpose::DigitalSignature];
+        client.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ClientAuth];
+        let client_key = rcgen::KeyPair::generate()?;
+        let client = client.signed_by(&client_key, &ca, &ca_key)?;
+
+        Ok(Self {
+            ca_pem: ca.pem(),
+            identity_pem: format!("{}{}", client.pem(), client_key.serialize_pem()),
+        })
     }
 }
 

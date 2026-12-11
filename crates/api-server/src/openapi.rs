@@ -9,6 +9,7 @@ use openapiv3::{
     Parameter, ParameterData, ParameterSchemaOrContent, PathItem, Paths, ReferenceOr, RequestBody,
     Response, Responses, Schema, SchemaData, SchemaKind, Server, StringType, Tag, Type,
 };
+use rusternetes_common::kubernetes_version;
 
 /// Generate the OpenAPI v3 specification for the Kubernetes API
 pub fn generate_openapi_spec() -> OpenAPI {
@@ -22,7 +23,7 @@ pub fn generate_openapi_spec() -> OpenAPI {
             terms_of_service: None,
             contact: None,
             license: None,
-            version: "v1.35.0".to_string(),
+            version: kubernetes_version::GIT_VERSION.to_string(),
             extensions: IndexMap::new(),
         },
         servers: vec![Server {

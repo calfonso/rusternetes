@@ -101,7 +101,7 @@ Rusternetes implements the Kubernetes Custom Metrics API (`custom.metrics.k8s.io
    - **Custom application exporters** (for application-specific metrics)
 
 3. **Rusternetes Cluster**
-   - API server v1.35+
+   - API server v1.37+
    - Controller manager with HPA support
 
 ### Optional Components
@@ -1510,7 +1510,7 @@ rusternetes-api-server \
 ## Support
 
 For issues or questions:
-- GitHub Issues: [rusternetes/rusternetes](https://github.com/rusternetes/rusternetes/issues)
+- GitHub Issues: file an issue against this project's repository
 - Documentation: [docs/](../docs/)
 - Implementation Plan: [IMPLEMENTATION_PLAN.md](../planning/IMPLEMENTATION_PLAN.md)
 

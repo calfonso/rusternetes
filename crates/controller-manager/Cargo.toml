@@ -38,6 +38,7 @@ base64.workspace = true
 
 [dev-dependencies]
 async-trait = { workspace = true }
+tempfile = "3"
 
 [features]
 default = []

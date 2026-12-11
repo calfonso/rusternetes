@@ -45,12 +45,22 @@ fn pod_tolerates_node_taints(tolerations: &[Toleration], taints: &[Taint]) -> bo
 }
 
 pub struct DaemonSetController<S: Storage> {
+    admission: super::PodAdmissionPlugins<S>,
     storage: Arc<S>,
 }
 
 impl<S: Storage + 'static> DaemonSetController<S> {
     pub fn new(storage: Arc<S>) -> Self {
-        Self { storage }
+        Self {
+            storage,
+            admission: Vec::new(),
+        }
+    }
+
+    pub fn with_admission_plugins(mut self, mut plugins: super::PodAdmissionPlugins<S>) -> Self {
+        plugins.append(&mut self.admission);
+        self.admission = plugins;
+        self
     }
 
     pub async fn run(self: Arc<Self>) -> Result<()> {
@@ -297,6 +307,10 @@ impl<S: Storage + 'static> DaemonSetController<S> {
             return self.delete_owned_pods(daemonset).await;
         }
 
+        if super::namespace::namespace_is_terminating(self.storage.as_ref(), namespace).await? {
+            return Ok(());
+        }
+
         debug!("Reconciling DaemonSet {}/{}", namespace, name);
 
         // Ensure a ControllerRevision exists for the current template.
@@ -304,7 +318,7 @@ impl<S: Storage + 'static> DaemonSetController<S> {
         // The ControllerRevision data must match getPatch() format exactly:
         //   {"spec":{"template":{...,"$patch":"replace"}}}
         let template_hash = Self::compute_template_hash(&daemonset.spec.template);
-        let cr_name = format!("{}-{}", name, &template_hash);
+        let cr_name = format!("{}-{}", name, template_hash);
 
         // Check if ControllerRevision already exists before creating
         let cr_key =
@@ -981,7 +995,7 @@ impl<S: Storage + 'static> DaemonSetController<S> {
             }
         }
 
-        let pod = Pod {
+        let mut pod = Pod {
             type_meta: rusternetes_common::types::TypeMeta {
                 kind: "Pod".to_string(),
                 api_version: "v1".to_string(),
@@ -1008,6 +1022,8 @@ impl<S: Storage + 'static> DaemonSetController<S> {
                 observed_generation: None,
             }),
         };
+
+        super::admit_pod(&self.admission, &*self.storage, &mut pod).await?;
 
         // Check ResourceQuota before creating pod
         super::check_resource_quota(&*self.storage, namespace).await?;

@@ -15,6 +15,48 @@ use tower_http::services::{ServeDir, ServeFile};
 use tower_http::trace::TraceLayer;
 use tracing::{debug, info, warn};
 
+pub(crate) fn delete_options(
+    body: &[u8],
+) -> rusternetes_common::Result<rusternetes_common::deletion::DeleteOptions> {
+    if body.is_empty() {
+        return Ok(rusternetes_common::deletion::DeleteOptions {
+            grace_period_seconds: None,
+            propagation_policy: None,
+            ..Default::default()
+        });
+    }
+    serde_json::from_slice(body)
+        .map_err(|e| rusternetes_common::Error::BadRequest(format!("invalid DeleteOptions: {e}")))
+}
+
+pub(crate) fn check_delete_preconditions(
+    metadata: &rusternetes_common::types::ObjectMeta,
+    options: &rusternetes_common::deletion::DeleteOptions,
+) -> rusternetes_common::Result<()> {
+    if let Some(preconditions) = &options.preconditions {
+        for (field, required, actual) in [
+            (
+                "uid",
+                preconditions.uid.as_deref(),
+                Some(metadata.uid.as_str()),
+            ),
+            (
+                "resourceVersion",
+                preconditions.resource_version.as_deref(),
+                metadata.resource_version.as_deref(),
+            ),
+        ] {
+            if required.is_some() && required != actual {
+                return Err(rusternetes_common::Error::Conflict(format!(
+                    "precondition failed for {}: {field} must be {required:?}, is {actual:?}",
+                    metadata.name
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Fallback handler for custom resources defined by CRDs
 /// This handler is called for any route not matched by the static routes
 /// It checks if the request matches a CRD and routes to the appropriate handler
@@ -328,8 +370,6 @@ async fn custom_resource_fallback(
                 .unwrap_or(false);
 
             if is_watch {
-                // Watch custom resources using the JSON watch handler
-                let resource_type = format!("{}_{}", group.replace('.', "_"), plural);
                 let watch_params = crate::handlers::watch::WatchParams {
                     resource_version: crate::handlers::watch::normalize_resource_version(
                         query_params.get("resourceVersion").cloned(),
@@ -347,42 +387,21 @@ async fn custom_resource_fallback(
                         .get("sendInitialEvents")
                         .and_then(|v| v.parse::<bool>().ok()),
                 };
-                if let Some(ns) = namespace {
-                    match crate::handlers::watch::watch_namespaced::<
-                        rusternetes_common::resources::CustomResource,
-                    >(
-                        state.clone(),
-                        auth_ctx.clone(),
-                        ns.to_string(),
-                        &resource_type,
-                        group,
-                        watch_params,
-                    )
-                    .await
-                    {
-                        Ok(resp) => resp,
-                        Err(e) => {
-                            warn!("Error watching custom resources: {}", e);
-                            e.into_response()
-                        }
-                    }
-                } else {
-                    match crate::handlers::watch::watch_cluster_scoped::<
-                        rusternetes_common::resources::CustomResource,
-                    >(
-                        state.clone(),
-                        auth_ctx.clone(),
-                        &resource_type,
-                        group,
-                        watch_params,
-                    )
-                    .await
-                    {
-                        Ok(resp) => resp,
-                        Err(e) => {
-                            warn!("Error watching custom resources: {}", e);
-                            e.into_response()
-                        }
+                match handlers::custom_resource::watch_custom_resources(
+                    state.clone(),
+                    auth_ctx.clone(),
+                    group.to_string(),
+                    version.to_string(),
+                    plural.to_string(),
+                    namespace.map(|s| s.to_string()),
+                    watch_params,
+                )
+                .await
+                {
+                    Ok(resp) => resp,
+                    Err(e) => {
+                        warn!("Error watching custom resources: {}", e);
+                        e.into_response()
                     }
                 }
             } else {
@@ -794,6 +813,10 @@ pub fn build_router(state: Arc<ApiServerState>, console_dir: Option<&Path>) -> R
             get(handlers::discovery::get_admissionregistration_v1_resources),
         )
         .route(
+            "/apis/admissionregistration.k8s.io/v1beta1",
+            get(handlers::discovery::get_admissionregistration_v1beta1_resources),
+        )
+        .route(
             "/apis/coordination.k8s.io/v1",
             get(handlers::discovery::get_coordination_v1_resources),
         )
@@ -802,8 +825,20 @@ pub fn build_router(state: Arc<ApiServerState>, console_dir: Option<&Path>) -> R
             get(handlers::discovery::get_flowcontrol_v1_resources),
         )
         .route(
+            "/apis/certificates.k8s.io",
+            get(|| {
+                handlers::discovery::get_api_group(axum::extract::Path(
+                    "certificates.k8s.io".to_string(),
+                ))
+            }),
+        )
+        .route(
             "/apis/certificates.k8s.io/v1",
             get(handlers::discovery::get_certificates_v1_resources),
+        )
+        .route(
+            "/apis/certificates.k8s.io/v1beta1",
+            get(handlers::discovery::get_certificates_v1beta1_resources),
         )
         .route(
             "/apis/snapshot.storage.k8s.io/v1",
@@ -838,6 +873,26 @@ pub fn build_router(state: Arc<ApiServerState>, console_dir: Option<&Path>) -> R
             get(handlers::discovery::get_authorization_v1_resources),
         )
         .route(
+            "/apis/metrics.k8s.io",
+            get(|| {
+                handlers::discovery::get_api_group(axum::extract::Path(
+                    "metrics.k8s.io".to_string(),
+                ))
+            }),
+        )
+        .route(
+            "/apis/metrics.k8s.io/",
+            get(|| {
+                handlers::discovery::get_api_group(axum::extract::Path(
+                    "metrics.k8s.io".to_string(),
+                ))
+            }),
+        )
+        .route(
+            "/apis/metrics.k8s.io/v1",
+            get(handlers::discovery::get_metrics_v1_resources),
+        )
+        .route(
             "/apis/metrics.k8s.io/v1beta1",
             get(handlers::discovery::get_metrics_v1beta1_resources),
         )
@@ -846,8 +901,24 @@ pub fn build_router(state: Arc<ApiServerState>, console_dir: Option<&Path>) -> R
             get(handlers::discovery::get_custom_metrics_v1beta2_resources),
         )
         .route(
+            "/apis/resource.k8s.io",
+            get(|| {
+                handlers::discovery::get_api_group(axum::extract::Path(
+                    "resource.k8s.io".to_string(),
+                ))
+            }),
+        )
+        .route(
             "/apis/resource.k8s.io/v1",
             get(handlers::discovery::get_resource_v1_resources),
+        )
+        .route(
+            "/apis/resource.k8s.io/v1alpha3",
+            get(handlers::discovery::get_resource_v1alpha3_resources),
+        )
+        .route(
+            "/apis/storagemigration.k8s.io/v1",
+            get(handlers::discovery::get_storagemigration_v1_resources),
         )
         .route(
             "/apis/events.k8s.io/v1",
@@ -856,20 +927,6 @@ pub fn build_router(state: Arc<ApiServerState>, console_dir: Option<&Path>) -> R
         .route(
             "/apis/apiregistration.k8s.io/v1",
             get(handlers::discovery::get_apiregistration_v1_resources),
-        )
-        .route(
-            "/apis/apiregistration.k8s.io/v1/apiservices",
-            get(handlers::generic::list_apiservices).post(handlers::generic::create_apiservice),
-        )
-        .route(
-            "/apis/apiregistration.k8s.io/v1/apiservices/:name",
-            get(handlers::generic::get_apiservice)
-                .put(handlers::generic::update_apiservice)
-                .delete(handlers::generic::delete_apiservice),
-        )
-        .route(
-            "/apis/apiregistration.k8s.io/v1/apiservices/:name/status",
-            get(handlers::generic::get_apiservice).put(handlers::generic::update_apiservice_status),
         )
         .route("/version", get(handlers::discovery::get_version))
         .route("/version/", get(handlers::discovery::get_version))
@@ -881,6 +938,7 @@ pub fn build_router(state: Arc<ApiServerState>, console_dir: Option<&Path>) -> R
             get(handlers::openapi::get_openapi_spec_path),
         )
         .route("/swagger.json", get(handlers::openapi::get_swagger_spec))
+        .merge(state.extensions.discovery_routes())
         .layer(axum_middleware::map_response(
             |mut response: Response| async move {
                 response.headers_mut().insert(
@@ -914,7 +972,7 @@ pub fn build_router(state: Arc<ApiServerState>, console_dir: Option<&Path>) -> R
         )
         .route(
             "/api/v1/namespaces/:name/finalize",
-            put(handlers::namespace::update),
+            put(handlers::namespace::finalize),
         )
         // Watch namespaces (cluster-scoped)
         .route(
@@ -990,6 +1048,7 @@ pub fn build_router(state: Arc<ApiServerState>, console_dir: Option<&Path>) -> R
         .route(
             "/api/v1/namespaces/:namespace/pods/:name/proxy",
             get(handlers::proxy::proxy_pod_root)
+                .options(handlers::proxy::proxy_pod_root)
                 .post(handlers::proxy::proxy_pod_root)
                 .put(handlers::proxy::proxy_pod_root)
                 .patch(handlers::proxy::proxy_pod_root)
@@ -998,6 +1057,7 @@ pub fn build_router(state: Arc<ApiServerState>, console_dir: Option<&Path>) -> R
         .route(
             "/api/v1/namespaces/:namespace/pods/:name/proxy/",
             get(handlers::proxy::proxy_pod_root)
+                .options(handlers::proxy::proxy_pod_root)
                 .post(handlers::proxy::proxy_pod_root)
                 .put(handlers::proxy::proxy_pod_root)
                 .patch(handlers::proxy::proxy_pod_root)
@@ -1006,6 +1066,7 @@ pub fn build_router(state: Arc<ApiServerState>, console_dir: Option<&Path>) -> R
         .route(
             "/api/v1/namespaces/:namespace/pods/:name/proxy/*path",
             get(handlers::proxy::proxy_pod)
+                .options(handlers::proxy::proxy_pod)
                 .post(handlers::proxy::proxy_pod)
                 .put(handlers::proxy::proxy_pod)
                 .patch(handlers::proxy::proxy_pod)
@@ -1042,6 +1103,7 @@ pub fn build_router(state: Arc<ApiServerState>, console_dir: Option<&Path>) -> R
         .route(
             "/api/v1/namespaces/:namespace/services/:name/proxy",
             get(handlers::proxy::proxy_service_root)
+                .options(handlers::proxy::proxy_service_root)
                 .post(handlers::proxy::proxy_service_root)
                 .put(handlers::proxy::proxy_service_root)
                 .patch(handlers::proxy::proxy_service_root)
@@ -1050,6 +1112,7 @@ pub fn build_router(state: Arc<ApiServerState>, console_dir: Option<&Path>) -> R
         .route(
             "/api/v1/namespaces/:namespace/services/:name/proxy/",
             get(handlers::proxy::proxy_service_root)
+                .options(handlers::proxy::proxy_service_root)
                 .post(handlers::proxy::proxy_service_root)
                 .put(handlers::proxy::proxy_service_root)
                 .patch(handlers::proxy::proxy_service_root)
@@ -1058,6 +1121,7 @@ pub fn build_router(state: Arc<ApiServerState>, console_dir: Option<&Path>) -> R
         .route(
             "/api/v1/namespaces/:namespace/services/:name/proxy/*path",
             get(handlers::proxy::proxy_service)
+                .options(handlers::proxy::proxy_service)
                 .post(handlers::proxy::proxy_service)
                 .put(handlers::proxy::proxy_service)
                 .patch(handlers::proxy::proxy_service)
@@ -1826,6 +1890,93 @@ pub fn build_router(state: Arc<ApiServerState>, console_dir: Option<&Path>) -> R
                 .put(handlers::certificates::approve_certificate_signing_request)
                 .patch(handlers::certificates::patch_certificate_signing_request),
         )
+        // Certificates API - ClusterTrustBundles (cluster-scoped, v1 + v1beta1 + v1alpha1)
+        .route(
+            "/apis/certificates.k8s.io/v1/clustertrustbundles",
+            get(handlers::certificates::list_cluster_trust_bundles)
+                .post(handlers::certificates::create_cluster_trust_bundle)
+                .delete(handlers::certificates::deletecollection_clustertrustbundles),
+        )
+        .route(
+            "/apis/certificates.k8s.io/v1/clustertrustbundles/:name",
+            get(handlers::certificates::get_cluster_trust_bundle)
+                .put(handlers::certificates::update_cluster_trust_bundle)
+                .patch(handlers::certificates::patch_cluster_trust_bundle)
+                .delete(handlers::certificates::delete_cluster_trust_bundle),
+        )
+        .route(
+            "/apis/certificates.k8s.io/v1beta1/clustertrustbundles",
+            get(handlers::certificates::list_cluster_trust_bundles)
+                .post(handlers::certificates::create_cluster_trust_bundle)
+                .delete(handlers::certificates::deletecollection_clustertrustbundles),
+        )
+        .route(
+            "/apis/certificates.k8s.io/v1beta1/clustertrustbundles/:name",
+            get(handlers::certificates::get_cluster_trust_bundle)
+                .put(handlers::certificates::update_cluster_trust_bundle)
+                .patch(handlers::certificates::patch_cluster_trust_bundle)
+                .delete(handlers::certificates::delete_cluster_trust_bundle),
+        )
+        .route(
+            "/apis/certificates.k8s.io/v1alpha1/clustertrustbundles",
+            get(handlers::certificates::list_cluster_trust_bundles)
+                .post(handlers::certificates::create_cluster_trust_bundle)
+                .delete(handlers::certificates::deletecollection_clustertrustbundles),
+        )
+        .route(
+            "/apis/certificates.k8s.io/v1alpha1/clustertrustbundles/:name",
+            get(handlers::certificates::get_cluster_trust_bundle)
+                .put(handlers::certificates::update_cluster_trust_bundle)
+                .patch(handlers::certificates::patch_cluster_trust_bundle)
+                .delete(handlers::certificates::delete_cluster_trust_bundle),
+        )
+        // Certificates API - PodCertificateRequests (namespace-scoped, v1 + v1beta1)
+        .route(
+            "/apis/certificates.k8s.io/v1/namespaces/:namespace/podcertificaterequests",
+            get(handlers::certificates::list_pod_certificate_requests)
+                .post(handlers::certificates::create_pod_certificate_request)
+                .delete(handlers::certificates::deletecollection_podcertificaterequests),
+        )
+        .route(
+            "/apis/certificates.k8s.io/v1/namespaces/:namespace/podcertificaterequests/:name",
+            get(handlers::certificates::get_pod_certificate_request)
+                .put(handlers::certificates::update_pod_certificate_request)
+                .patch(handlers::certificates::patch_pod_certificate_request)
+                .delete(handlers::certificates::delete_pod_certificate_request),
+        )
+        .route(
+            "/apis/certificates.k8s.io/v1/namespaces/:namespace/podcertificaterequests/:name/status",
+            get(handlers::certificates::get_pod_certificate_request_status)
+                .put(handlers::certificates::update_pod_certificate_request_status)
+                .patch(handlers::status::update_status),
+        )
+        .route(
+            "/apis/certificates.k8s.io/v1/podcertificaterequests",
+            get(handlers::certificates::list_all_pod_certificate_requests),
+        )
+        .route(
+            "/apis/certificates.k8s.io/v1beta1/namespaces/:namespace/podcertificaterequests",
+            get(handlers::certificates::list_pod_certificate_requests)
+                .post(handlers::certificates::create_pod_certificate_request)
+                .delete(handlers::certificates::deletecollection_podcertificaterequests),
+        )
+        .route(
+            "/apis/certificates.k8s.io/v1beta1/namespaces/:namespace/podcertificaterequests/:name",
+            get(handlers::certificates::get_pod_certificate_request)
+                .put(handlers::certificates::update_pod_certificate_request)
+                .patch(handlers::certificates::patch_pod_certificate_request)
+                .delete(handlers::certificates::delete_pod_certificate_request),
+        )
+        .route(
+            "/apis/certificates.k8s.io/v1beta1/namespaces/:namespace/podcertificaterequests/:name/status",
+            get(handlers::certificates::get_pod_certificate_request_status)
+                .put(handlers::certificates::update_pod_certificate_request_status)
+                .patch(handlers::status::update_status),
+        )
+        .route(
+            "/apis/certificates.k8s.io/v1beta1/podcertificaterequests",
+            get(handlers::certificates::list_all_pod_certificate_requests),
+        )
         // Discovery API - EndpointSlices (namespace-scoped)
         .route(
             "/apis/discovery.k8s.io/v1/namespaces/:namespace/endpointslices",
@@ -2021,6 +2172,65 @@ pub fn build_router(state: Arc<ApiServerState>, console_dir: Option<&Path>) -> R
                 .patch(handlers::resourceslice::patch_resourceslice)
                 .delete(handlers::resourceslice::delete_resourceslice),
         )
+        // Resource API - DeviceTaintRules (cluster-scoped, v1 + v1alpha3)
+        .route(
+            "/apis/resource.k8s.io/v1/devicetaintrules",
+            get(handlers::devicetaintrule::list_devicetaintrules)
+                .post(handlers::devicetaintrule::create_devicetaintrule)
+                .delete(handlers::devicetaintrule::deletecollection_devicetaintrules),
+        )
+        .route(
+            "/apis/resource.k8s.io/v1/devicetaintrules/:name",
+            get(handlers::devicetaintrule::get_devicetaintrule)
+                .put(handlers::devicetaintrule::update_devicetaintrule)
+                .patch(handlers::devicetaintrule::patch_devicetaintrule)
+                .delete(handlers::devicetaintrule::delete_devicetaintrule),
+        )
+        .route(
+            "/apis/resource.k8s.io/v1/devicetaintrules/:name/status",
+            get(handlers::status::get_cluster_status)
+                .put(handlers::devicetaintrule::update_devicetaintrule_status)
+                .patch(handlers::status::update_cluster_status),
+        )
+        .route(
+            "/apis/resource.k8s.io/v1alpha3/devicetaintrules",
+            get(handlers::devicetaintrule::list_devicetaintrules)
+                .post(handlers::devicetaintrule::create_devicetaintrule)
+                .delete(handlers::devicetaintrule::deletecollection_devicetaintrules),
+        )
+        .route(
+            "/apis/resource.k8s.io/v1alpha3/devicetaintrules/:name",
+            get(handlers::devicetaintrule::get_devicetaintrule)
+                .put(handlers::devicetaintrule::update_devicetaintrule)
+                .patch(handlers::devicetaintrule::patch_devicetaintrule)
+                .delete(handlers::devicetaintrule::delete_devicetaintrule),
+        )
+        .route(
+            "/apis/resource.k8s.io/v1alpha3/devicetaintrules/:name/status",
+            get(handlers::status::get_cluster_status)
+                .put(handlers::devicetaintrule::update_devicetaintrule_status)
+                .patch(handlers::status::update_cluster_status),
+        )
+        // StorageMigration v1 API - StorageVersionMigrations (cluster-scoped, KEP-4192 GA)
+        .route(
+            "/apis/storagemigration.k8s.io/v1/storageversionmigrations",
+            get(handlers::storage_version_migration::list_storage_version_migrations)
+                .post(handlers::storage_version_migration::create_storage_version_migration)
+                .delete(handlers::storage_version_migration::deletecollection_storageversionmigrations),
+        )
+        .route(
+            "/apis/storagemigration.k8s.io/v1/storageversionmigrations/:name",
+            get(handlers::storage_version_migration::get_storage_version_migration)
+                .put(handlers::storage_version_migration::update_storage_version_migration)
+                .patch(handlers::storage_version_migration::patch_storage_version_migration)
+                .delete(handlers::storage_version_migration::delete_storage_version_migration),
+        )
+        .route(
+            "/apis/storagemigration.k8s.io/v1/storageversionmigrations/:name/status",
+            get(handlers::storage_version_migration::get_storage_version_migration_status)
+                .put(handlers::storage_version_migration::update_storage_version_migration_status)
+                .patch(handlers::status::update_cluster_status),
+        )
         // Storage v1 API - CSIDrivers (cluster-scoped)
         .route(
             "/apis/storage.k8s.io/v1/csidrivers",
@@ -2116,6 +2326,60 @@ pub fn build_router(state: Arc<ApiServerState>, console_dir: Option<&Path>) -> R
                 .put(handlers::validating_admission_policy::update_validating_admission_policy_binding)
                 .patch(handlers::validating_admission_policy::patch_validating_admission_policy_binding)
                 .delete(handlers::validating_admission_policy::delete_validating_admission_policy_binding),
+        )
+        // Admission v1 (+ v1beta1 alias) API - MutatingAdmissionPolicies (cluster-scoped, KEP-3962 GA)
+        .route(
+            "/apis/admissionregistration.k8s.io/v1/mutatingadmissionpolicies",
+            get(handlers::mutating_admission_policy::list_mutating_admission_policies)
+                .post(handlers::mutating_admission_policy::create_mutating_admission_policy)
+                .delete(handlers::mutating_admission_policy::deletecollection_mutatingadmissionpolicies),
+        )
+        .route(
+            "/apis/admissionregistration.k8s.io/v1/mutatingadmissionpolicies/:name",
+            get(handlers::mutating_admission_policy::get_mutating_admission_policy)
+                .put(handlers::mutating_admission_policy::update_mutating_admission_policy)
+                .patch(handlers::mutating_admission_policy::patch_mutating_admission_policy)
+                .delete(handlers::mutating_admission_policy::delete_mutating_admission_policy),
+        )
+        .route(
+            "/apis/admissionregistration.k8s.io/v1beta1/mutatingadmissionpolicies",
+            get(handlers::mutating_admission_policy::list_mutating_admission_policies)
+                .post(handlers::mutating_admission_policy::create_mutating_admission_policy)
+                .delete(handlers::mutating_admission_policy::deletecollection_mutatingadmissionpolicies),
+        )
+        .route(
+            "/apis/admissionregistration.k8s.io/v1beta1/mutatingadmissionpolicies/:name",
+            get(handlers::mutating_admission_policy::get_mutating_admission_policy)
+                .put(handlers::mutating_admission_policy::update_mutating_admission_policy)
+                .patch(handlers::mutating_admission_policy::patch_mutating_admission_policy)
+                .delete(handlers::mutating_admission_policy::delete_mutating_admission_policy),
+        )
+        // Admission v1 (+ v1beta1 alias) API - MutatingAdmissionPolicyBindings (cluster-scoped)
+        .route(
+            "/apis/admissionregistration.k8s.io/v1/mutatingadmissionpolicybindings",
+            get(handlers::mutating_admission_policy::list_mutating_admission_policy_bindings)
+                .post(handlers::mutating_admission_policy::create_mutating_admission_policy_binding)
+                .delete(handlers::mutating_admission_policy::deletecollection_mutatingadmissionpolicybindings),
+        )
+        .route(
+            "/apis/admissionregistration.k8s.io/v1/mutatingadmissionpolicybindings/:name",
+            get(handlers::mutating_admission_policy::get_mutating_admission_policy_binding)
+                .put(handlers::mutating_admission_policy::update_mutating_admission_policy_binding)
+                .patch(handlers::mutating_admission_policy::patch_mutating_admission_policy_binding)
+                .delete(handlers::mutating_admission_policy::delete_mutating_admission_policy_binding),
+        )
+        .route(
+            "/apis/admissionregistration.k8s.io/v1beta1/mutatingadmissionpolicybindings",
+            get(handlers::mutating_admission_policy::list_mutating_admission_policy_bindings)
+                .post(handlers::mutating_admission_policy::create_mutating_admission_policy_binding)
+                .delete(handlers::mutating_admission_policy::deletecollection_mutatingadmissionpolicybindings),
+        )
+        .route(
+            "/apis/admissionregistration.k8s.io/v1beta1/mutatingadmissionpolicybindings/:name",
+            get(handlers::mutating_admission_policy::get_mutating_admission_policy_binding)
+                .put(handlers::mutating_admission_policy::update_mutating_admission_policy_binding)
+                .patch(handlers::mutating_admission_policy::patch_mutating_admission_policy_binding)
+                .delete(handlers::mutating_admission_policy::delete_mutating_admission_policy_binding),
         )
         // Networking v1 API - ServiceCIDRs (cluster-scoped)
         .route(
@@ -2298,6 +2562,27 @@ pub fn build_router(state: Arc<ApiServerState>, console_dir: Option<&Path>) -> R
             "/apis/authorization.k8s.io/v1/selfsubjectrulesreviews",
             post(handlers::authorization::create_self_subject_rules_review),
         )
+        // Metrics API - metrics.k8s.io/v1 (KEP-5207 GA)
+        .route(
+            "/apis/metrics.k8s.io/v1/nodes/:name",
+            get(handlers::metrics::get_node_metrics_v1),
+        )
+        .route(
+            "/apis/metrics.k8s.io/v1/nodes",
+            get(handlers::metrics::list_node_metrics_v1),
+        )
+        .route(
+            "/apis/metrics.k8s.io/v1/namespaces/:namespace/pods/:name",
+            get(handlers::metrics::get_pod_metrics_v1),
+        )
+        .route(
+            "/apis/metrics.k8s.io/v1/namespaces/:namespace/pods",
+            get(handlers::metrics::list_pod_metrics_v1),
+        )
+        .route(
+            "/apis/metrics.k8s.io/v1/pods",
+            get(handlers::metrics::list_all_pod_metrics_v1),
+        )
         // Metrics API - metrics.k8s.io/v1beta1
         .route(
             "/apis/metrics.k8s.io/v1beta1/nodes/:name",
@@ -2356,6 +2641,34 @@ pub fn build_router(state: Arc<ApiServerState>, console_dir: Option<&Path>) -> R
         .route(
             "/apis/admissionregistration.k8s.io/v1/watch/validatingadmissionpolicybindings",
             get(handlers::watch::watch_validatingadmissionpolicybindings),
+        )
+        .route(
+            "/apis/admissionregistration.k8s.io/v1/watch/mutatingadmissionpolicies",
+            get(handlers::watch::watch_mutatingadmissionpolicies),
+        )
+        .route(
+            "/apis/admissionregistration.k8s.io/v1/watch/mutatingadmissionpolicybindings",
+            get(handlers::watch::watch_mutatingadmissionpolicybindings),
+        )
+        .route(
+            "/apis/admissionregistration.k8s.io/v1beta1/watch/mutatingadmissionpolicies",
+            get(handlers::watch::watch_mutatingadmissionpolicies),
+        )
+        .route(
+            "/apis/admissionregistration.k8s.io/v1beta1/watch/mutatingadmissionpolicybindings",
+            get(handlers::watch::watch_mutatingadmissionpolicybindings),
+        )
+        .route(
+            "/apis/storagemigration.k8s.io/v1/watch/storageversionmigrations",
+            get(handlers::watch::watch_storageversionmigrations),
+        )
+        .route(
+            "/apis/resource.k8s.io/v1/watch/devicetaintrules",
+            get(handlers::watch::watch_devicetaintrules),
+        )
+        .route(
+            "/apis/resource.k8s.io/v1alpha3/watch/devicetaintrules",
+            get(handlers::watch::watch_devicetaintrules),
         )
         .route(
             "/apis/policy/v1/watch/namespaces/:namespace/poddisruptionbudgets",
@@ -2422,6 +2735,30 @@ pub fn build_router(state: Arc<ApiServerState>, console_dir: Option<&Path>) -> R
             get(handlers::watch::watch_certificatesigningrequests),
         )
         .route(
+            "/apis/certificates.k8s.io/v1/watch/clustertrustbundles",
+            get(handlers::watch::watch_clustertrustbundles),
+        )
+        .route(
+            "/apis/certificates.k8s.io/v1/watch/namespaces/:namespace/podcertificaterequests",
+            get(handlers::watch::watch_podcertificaterequests),
+        )
+        .route(
+            "/apis/certificates.k8s.io/v1/watch/podcertificaterequests",
+            get(handlers::watch::watch_podcertificaterequests_all),
+        )
+        .route(
+            "/apis/certificates.k8s.io/v1beta1/watch/clustertrustbundles",
+            get(handlers::watch::watch_clustertrustbundles),
+        )
+        .route(
+            "/apis/certificates.k8s.io/v1beta1/watch/namespaces/:namespace/podcertificaterequests",
+            get(handlers::watch::watch_podcertificaterequests),
+        )
+        .route(
+            "/apis/certificates.k8s.io/v1beta1/watch/podcertificaterequests",
+            get(handlers::watch::watch_podcertificaterequests_all),
+        )
+        .route(
             "/apis/flowcontrol.apiserver.k8s.io/v1/watch/flowschemas",
             get(handlers::watch::watch_flowschemas),
         )
@@ -2437,11 +2774,41 @@ pub fn build_router(state: Arc<ApiServerState>, console_dir: Option<&Path>) -> R
             "/apis/apps/v1/watch/namespaces/:namespace/controllerrevisions",
             get(handlers::watch::watch_controllerrevisions),
         )
+        .route(
+            "/apis/apiregistration.k8s.io/v1/apiservices",
+            get(handlers::generic::list_apiservices)
+                .post(handlers::generic::create_apiservice)
+                .delete(handlers::generic::deletecollection_apiservices),
+        )
+        .route(
+            "/apis/apiregistration.k8s.io/v1/apiservices/:name",
+            get(handlers::generic::get_apiservice)
+                .put(handlers::generic::update_apiservice)
+                .patch(handlers::generic::patch_apiservice)
+                .delete(handlers::generic::delete_apiservice),
+        )
+        .route(
+            "/apis/apiregistration.k8s.io/v1/apiservices/:name/status",
+            get(handlers::generic::get_apiservice)
+                .put(handlers::generic::update_apiservice_status)
+                .patch(handlers::status::update_cluster_status),
+        )
         // CRD fallback — must be inside protected_routes so auth middleware applies
+        .merge(state.extensions.routes.clone())
         .fallback(custom_resource_fallback);
 
     // Conditionally apply authentication middleware
-    if skip_auth {
+    if state.require_tls_credentials {
+        protected_routes = protected_routes
+            .layer(axum_middleware::from_fn(
+                middleware::normalize_content_type_middleware,
+            ))
+            .layer(axum_middleware::from_fn(
+                middleware::require_credentials_middleware,
+            ))
+            .layer(Extension(state.token_manager.clone()))
+            .layer(Extension(state.bootstrap_token_manager.clone()));
+    } else if skip_auth {
         // In skip-auth mode, inject a default admin user context
         protected_routes = protected_routes
             .layer(axum_middleware::from_fn(
@@ -2503,6 +2870,355 @@ pub fn build_router(state: Arc<ApiServerState>, console_dir: Option<&Path>) -> R
     ))
     .layer(TraceLayer::new_for_http())
     .with_state(state)
+}
+
+#[cfg(test)]
+mod parity_tests {
+    use super::*;
+    use axum::body::Body;
+    use rusternetes_storage::StorageBackend;
+    use serde_json::{json, Value};
+    use tower::ServiceExt;
+
+    fn setup() -> (Arc<ApiServerState>, Router) {
+        let state = Arc::new(ApiServerState::new(
+            Arc::new(StorageBackend::new_memory()),
+            Arc::new(rusternetes_common::auth::TokenManager::new(b"test")),
+            Arc::new(rusternetes_common::authz::AlwaysAllowAuthorizer),
+            Arc::new(rusternetes_common::observability::MetricsRegistry::new()),
+            true,
+        ));
+        (state.clone(), build_router(state, None))
+    }
+
+    async fn request(app: &Router, method: Method, uri: &str, body: Value) -> (StatusCode, Value) {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri(uri)
+                    .header("content-type", "application/merge-patch+json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        (status, value)
+    }
+
+    #[tokio::test]
+    async fn pod_subresources_allow_only_their_fields() {
+        let (state, app) = setup();
+        let uri = "/api/v1/namespaces/default/pods/test";
+        let base = json!({
+            "apiVersion": "v1", "kind": "Pod", "metadata": { "name": "test", "namespace": "default" },
+            "spec": { "containers": [{"name": "main", "image": "pause", "resources": {"requests": {"cpu": "10m"}}}] },
+            "status": { "phase": "Running" }
+        });
+        state
+            .storage
+            .create("/registry/pods/default/test", &base)
+            .await
+            .unwrap();
+
+        let mut resize = base;
+        resize["spec"]["containers"][0]["resources"]["requests"]["cpu"] = json!("20m");
+        let (status, pod) = request(&app, Method::PUT, &format!("{uri}/resize"), resize).await;
+        assert_eq!(status, StatusCode::OK, "{pod}");
+        assert_eq!(
+            pod["spec"]["containers"][0]["resources"]["requests"]["cpu"],
+            "20m"
+        );
+        assert_eq!(pod["status"]["resize"], "Proposed");
+
+        let debug = json!({"spec": {"ephemeralContainers": [{"name": "debug", "image": "pause"}]}});
+        let (status, pod) = request(
+            &app,
+            Method::PATCH,
+            &format!("{uri}/ephemeralcontainers"),
+            debug,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{pod}");
+        assert_eq!(pod["spec"]["ephemeralContainers"][0]["name"], "debug");
+
+        let unrelated = json!({"spec": {"hostname": "changed"}});
+        let (status, _) = request(&app, Method::PATCH, &format!("{uri}/resize"), unrelated).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        let removal = json!({"spec": {"ephemeralContainers": []}});
+        let (status, _) = request(
+            &app,
+            Method::PATCH,
+            &format!("{uri}/ephemeralcontainers"),
+            removal,
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    }
+
+    #[tokio::test]
+    async fn pod_validation_rejects_git_repo_and_allows_a_dotted_hostname() {
+        let (_, app) = setup();
+        let uri = "/api/v1/namespaces/default/pods?dryRun=All";
+        let mut pod = json!({
+            "apiVersion": "v1", "kind": "Pod", "metadata": {"name": "test"},
+            "spec": {"hostname": "1.test.example", "containers": [{"name": "main", "image": "pause"}]}
+        });
+        let (status, content) = request(&app, Method::POST, uri, pod.clone()).await;
+        assert_eq!(status, StatusCode::CREATED, "{content}");
+
+        pod["spec"]["subdomain"] = json!("example");
+        let (status, _) = request(&app, Method::POST, uri, pod.clone()).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        pod["spec"].as_object_mut().unwrap().remove("subdomain");
+        pod["spec"]["volumes"] =
+            json!([{"name": "repo", "gitRepo": {"repository": "https://example.invalid/repo"}}]);
+        let (status, error) = request(&app, Method::POST, uri, pod).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(error["message"]
+            .as_str()
+            .unwrap()
+            .contains("spec.volumes[0].gitRepo"));
+    }
+
+    #[tokio::test]
+    async fn force_delete_checks_uid_and_version_and_respects_finalizers() {
+        let (state, app) = setup();
+        let uri = "/api/v1/namespaces/default/pods/test";
+        let key = "/registry/pods/default/test";
+        let pod = json!({
+            "apiVersion": "v1", "kind": "Pod", "metadata": { "name": "test", "namespace": "default",
+                "uid": "original", "resourceVersion": "42", "finalizers": ["example.invalid/hold"] },
+            "spec": { "containers": [{"name": "main", "image": "pause"}] }
+        });
+        state.storage.create(key, &pod).await.unwrap();
+
+        for precondition in [json!({"uid": "wrong"}), json!({"resourceVersion": "wrong"})] {
+            let (status, _) = request(
+                &app,
+                Method::DELETE,
+                uri,
+                json!({
+                    "gracePeriodSeconds": 0, "preconditions": precondition
+                }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CONFLICT);
+        }
+        let (status, retained) = request(
+            &app,
+            Method::DELETE,
+            uri,
+            json!({
+                "gracePeriodSeconds": 0, "preconditions": {"uid": "original"}
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(retained["metadata"]["deletionTimestamp"].is_string());
+        let mut stored: Value = state.storage.get(key).await.unwrap();
+        stored["metadata"]["finalizers"] = json!([]);
+        state.storage.update(key, &stored).await.unwrap();
+        let (status, _) =
+            request(&app, Method::DELETE, uri, json!({"gracePeriodSeconds": 0})).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(state.storage.get::<Value>(key).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn service_list_has_resume_version_and_future_reads_are_retryable() {
+        let (_, app) = setup();
+        let uri = "/api/v1/services";
+        let (status, list) = request(&app, Method::GET, uri, Value::Null).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            list["metadata"]["resourceVersion"]
+                .as_str()
+                .unwrap()
+                .parse::<i64>()
+                .unwrap()
+                > 0
+        );
+
+        for watch in ["true", "false"] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(format!("{uri}?watch={watch}&resourceVersion={}", i64::MAX))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+            assert_eq!(response.headers()["retry-after"], "1");
+        }
+    }
+
+    #[tokio::test]
+    async fn digit_led_service_waits_for_finalizer_then_is_deleted() {
+        let (state, app) = setup();
+        let uri = "/api/v1/namespaces/default/services";
+        let key = "/registry/services/default/1-api";
+        let svc = json!({
+            "apiVersion": "v1", "kind": "Service", "metadata": {"name": "1-api", "finalizers": ["example.invalid/hold"]},
+            "spec": {"ports": [{"port": 80}]}
+        });
+        let (status, content) = request(&app, Method::POST, uri, svc).await;
+        assert_eq!(status, StatusCode::CREATED, "{content}");
+
+        let uri = format!("{uri}/1-api");
+        let (status, terminating) = request(&app, Method::DELETE, &uri, json!({})).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(terminating["metadata"]["deletionTimestamp"].is_string());
+        assert!(state.storage.get::<Value>(key).await.is_ok());
+
+        let (status, content) = request(
+            &app,
+            Method::PATCH,
+            &uri,
+            json!({"metadata": {"finalizers": []}}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{content}");
+        assert!(state.storage.get::<Value>(key).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn namespace_delete_marks_terminating_without_consuming_spec_finalizers() {
+        let (state, app) = setup();
+        let (status, ns) = request(
+            &app,
+            Method::POST,
+            "/api/v1/namespaces",
+            json!({
+                "apiVersion": "v1", "kind": "Namespace", "metadata": {"name": "hold"},
+                "spec": {"finalizers": ["example.invalid/hold"]}
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{ns}");
+        assert_eq!(
+            ns["spec"]["finalizers"],
+            json!(["example.invalid/hold", "kubernetes"])
+        );
+        let cm: Value = state
+            .storage
+            .get("/registry/configmaps/hold/kube-root-ca.crt")
+            .await
+            .unwrap();
+        assert!(cm["data"]["ca.crt"].is_string());
+
+        let (status, ns) =
+            request(&app, Method::DELETE, "/api/v1/namespaces/hold", json!({})).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(ns["status"]["phase"], "Terminating");
+        assert!(ns["metadata"]["deletionTimestamp"].is_string());
+        assert_eq!(
+            ns["spec"]["finalizers"],
+            json!(["example.invalid/hold", "kubernetes"])
+        );
+        assert!(state
+            .storage
+            .get::<Value>("/registry/namespaces/hold")
+            .await
+            .is_ok());
+    }
+
+    #[tokio::test]
+    async fn uid_only_rc_foreground_delete_retries_status_conflict() {
+        let (state, app) = setup();
+        let key = "/registry/replicationcontrollers/default/rc";
+        let rc: rusternetes_common::resources::ReplicationController = serde_json::from_value(json!({
+            "apiVersion": "v1", "kind": "ReplicationController",
+            "metadata": {"name": "rc", "namespace": "default", "uid": "original", "resourceVersion": "42"},
+            "spec": {"replicas": 1, "selector": {"app": "test"}}
+        })).unwrap();
+        state.storage.create(key, &rc).await.unwrap();
+        let StorageBackend::Memory(memory) = state.storage.as_ref() else {
+            unreachable!()
+        };
+        memory.inject_conflicts(1);
+
+        let (status, rc) = request(
+            &app,
+            Method::DELETE,
+            "/api/v1/namespaces/default/replicationcontrollers/rc",
+            json!({
+                "propagationPolicy": "Foreground", "preconditions": {"uid": "original"}
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{rc}");
+        assert_eq!(rc["metadata"]["finalizers"], json!(["foregroundDeletion"]));
+    }
+
+    #[tokio::test]
+    async fn cluster_patch_retries_status_conflict_and_service_ports_default_zero_targets() {
+        let (state, app) = setup();
+        let ns_key = "/registry/namespaces/patch-ns";
+        state
+            .storage
+            .create(
+                ns_key,
+                &json!({
+                    "apiVersion": "v1",
+                    "kind": "Namespace",
+                    "metadata": {"name": "patch-ns", "uid": "ns-uid", "resourceVersion": "42"}
+                }),
+            )
+            .await
+            .unwrap();
+
+        let StorageBackend::Memory(memory) = state.storage.as_ref() else {
+            unreachable!()
+        };
+        memory.inject_conflicts(2);
+
+        let (status, patched) = request(
+            &app,
+            Method::PATCH,
+            "/api/v1/namespaces/patch-ns",
+            json!({"metadata": {"labels": {"env": "test"}}}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{patched}");
+        assert_eq!(patched["metadata"]["labels"]["env"], "test");
+
+        let (status, _) = request(
+            &app,
+            Method::PATCH,
+            "/api/v1/namespaces/patch-ns",
+            json!({"metadata": {"resourceVersion": "999999", "labels": {"env": "stale"}}}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+
+        let (status, svc) = request(
+            &app,
+            Method::POST,
+            "/api/v1/namespaces/default/services",
+            json!({
+                "apiVersion": "v1", "kind": "Service", "metadata": {"name": "zero-target"},
+                "spec": {"ports": [
+                    {"name": "a", "port": 8080, "targetPort": 0, "protocol": ""},
+                    {"name": "b", "port": 8081, "targetPort": ""}
+                ]}
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{svc}");
+        assert_eq!(svc["spec"]["ports"][0]["targetPort"], 8080);
+        assert_eq!(svc["spec"]["ports"][0]["protocol"], "TCP");
+        assert_eq!(svc["spec"]["ports"][1]["targetPort"], 8081);
+    }
 }
 
 #[cfg(test)]

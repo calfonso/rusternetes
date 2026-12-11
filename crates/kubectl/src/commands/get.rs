@@ -24,6 +24,7 @@ pub(crate) enum OutputFormat {
     Table,
     Json,
     Yaml,
+    Kyaml,
     Wide,
     Name,
     JsonPath(String),
@@ -34,6 +35,7 @@ impl OutputFormat {
         match s {
             "json" => Ok(Self::Json),
             "yaml" => Ok(Self::Yaml),
+            "kyaml" => Ok(Self::Kyaml),
             "wide" => Ok(Self::Wide),
             "name" => Ok(Self::Name),
             _ if s.starts_with("jsonpath=") => Ok(Self::JsonPath(s[9..].to_string())),
@@ -44,7 +46,7 @@ impl OutputFormat {
                 Ok(Self::JsonPath(expr.trim().to_string()))
             }
             _ => anyhow::bail!(
-                "Unknown output format: {}. Supported formats: json, yaml, wide, name, jsonpath=<expr>",
+                "Unknown output format: {}. Supported formats: json, yaml, kyaml, wide, name, jsonpath=<expr>",
                 s
             ),
         }
@@ -58,6 +60,9 @@ pub(crate) fn format_output<T: Serialize>(resource: &T, format: &OutputFormat) -
         }
         OutputFormat::Yaml => {
             println!("{}", serde_yaml::to_string(resource)?);
+        }
+        OutputFormat::Kyaml => {
+            print!("{}", crate::kyaml::to_kyaml(resource)?);
         }
         OutputFormat::JsonPath(expr) => {
             let value = serde_json::to_value(resource)?;
@@ -1788,6 +1793,12 @@ mod tests {
     fn test_output_format_yaml() {
         let fmt = OutputFormat::from_str("yaml").unwrap();
         assert_eq!(fmt, OutputFormat::Yaml);
+    }
+
+    #[test]
+    fn test_output_format_kyaml() {
+        let fmt = OutputFormat::from_str("kyaml").unwrap();
+        assert_eq!(fmt, OutputFormat::Kyaml);
     }
 
     #[test]

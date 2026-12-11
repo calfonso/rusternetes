@@ -303,9 +303,18 @@ impl<S: AuthzStorage> RBACAuthorizer<S> {
 #[async_trait]
 impl<S: AuthzStorage> Authorizer for RBACAuthorizer<S> {
     async fn authorize(&self, attrs: &RequestAttributes) -> Result<Decision> {
-        // System admin has full access
-        if attrs.user.username == "system:admin" {
+        // System admin and system:masters group have full access
+        if attrs.user.username == "system:admin"
+            || attrs.user.groups.iter().any(|g| g == "system:masters")
+        {
             return Ok(Decision::Allow);
+        }
+
+        // Delegate node requests (system:node:*) to NodeAuthorizer first
+        if NodeAuthorizer::extract_node_name(&attrs.user.username).is_some() {
+            if let Decision::Allow = NodeAuthorizer.authorize(attrs).await? {
+                return Ok(Decision::Allow);
+            }
         }
 
         // Check RBAC
@@ -320,6 +329,10 @@ impl<S: AuthzStorage> Authorizer for RBACAuthorizer<S> {
         Vec<crate::resources::ResourceRule>,
         Vec<crate::resources::NonResourceRule>,
     )> {
+        if user.username == "system:admin" || user.groups.iter().any(|g| g == "system:masters") {
+            return AlwaysAllowAuthorizer.get_user_rules(user, namespace).await;
+        }
+
         let mut resource_rules = Vec::new();
         let mut non_resource_rules = Vec::new();
 
@@ -619,6 +632,15 @@ impl Authorizer for NodeAuthorizer {
             return Ok(Decision::Allow);
         }
 
+        // Allow nodes to mint service account tokens for pods via TokenRequest
+        if attrs.resource == "serviceaccounts/token"
+            && attrs.api_group.is_empty()
+            && attrs.namespace.is_some()
+            && attrs.verb == "create"
+        {
+            return Ok(Decision::Allow);
+        }
+
         // Deny everything else
         Ok(Decision::Deny(format!(
             "Node {} is not authorized to {} {} in namespace {:?}",
@@ -908,5 +930,49 @@ mod tests {
             &u
         ));
         assert!(!subject_matches(&subject("Group", "bob", None), &u));
+    }
+
+    #[tokio::test]
+    async fn node_and_masters_authorizer_rules_cover_token_request() {
+        struct EmptyStorage;
+
+        #[async_trait]
+        impl AuthzStorage for EmptyStorage {
+            async fn list<T>(&self, _namespace: Option<&str>) -> Result<Vec<T>>
+            where
+                T: serde::de::DeserializeOwned + Send,
+            {
+                Ok(vec![])
+            }
+
+            async fn get<T>(&self, name: &str, _namespace: Option<&str>) -> Result<T>
+            where
+                T: serde::de::DeserializeOwned + Send,
+            {
+                Err(crate::Error::NotFound(name.to_string()))
+            }
+        }
+
+        let rbac = RBACAuthorizer::new(std::sync::Arc::new(EmptyStorage));
+
+        let node_user = user("system:node:node-2", &["system:nodes"]);
+        let tr_attrs = RequestAttributes::new(node_user.clone(), "create", "serviceaccounts/token")
+            .with_namespace("default")
+            .with_api_group("");
+        assert_eq!(rbac.authorize(&tr_attrs).await.unwrap(), Decision::Allow);
+
+        let cluster_scoped =
+            RequestAttributes::new(node_user, "create", "serviceaccounts/token").with_api_group("");
+        assert!(matches!(
+            rbac.authorize(&cluster_scoped).await.unwrap(),
+            Decision::Deny(_)
+        ));
+
+        let masters_user = user("kube-admin", &["system:masters"]);
+        let delete_attrs = RequestAttributes::new(masters_user, "delete", "namespaces");
+        assert_eq!(
+            rbac.authorize(&delete_attrs).await.unwrap(),
+            Decision::Allow
+        );
     }
 }

@@ -4,11 +4,15 @@
 //! to all subscribed client watches. This avoids creating N etcd watches
 //! for N clients, which overwhelms etcd and exhausts HTTP/2 stream limits.
 
+use axum::{
+    http::{header, HeaderValue},
+    response::{IntoResponse, Response},
+};
 use rusternetes_storage::StorageBackend;
 use rusternetes_storage::{Storage, WatchEvent, WatchStream};
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
-use tokio::sync::{broadcast, RwLock};
+use tokio::sync::{broadcast, watch, RwLock};
 use tracing::{debug, error, info};
 
 /// Maximum number of events to retain in the history ring buffer per prefix
@@ -33,16 +37,17 @@ pub enum WatchEventData {
     Deleted(String, Arc<String>),  // key, previous value JSON
 }
 
+#[derive(Clone)]
+struct PrefixWatch {
+    events: broadcast::Sender<CachedWatchEvent>,
+    started: watch::Receiver<bool>,
+}
+
 /// WatchCache manages shared watch streams for resource prefixes.
 /// Instead of one etcd watch per client, we have one per prefix.
 pub struct WatchCache {
-    /// Map of resource prefix → broadcast sender
-    /// Each prefix has one etcd watch that broadcasts to all subscribers
-    watchers: RwLock<HashMap<String, broadcast::Sender<CachedWatchEvent>>>,
+    watchers: Arc<RwLock<HashMap<String, PrefixWatch>>>,
     storage: Arc<StorageBackend>,
-    /// Current revision counter (approximation based on timestamp)
-    #[allow(dead_code)]
-    revision: RwLock<i64>,
     /// Ring buffer of recent events per prefix for history replay
     history: Arc<RwLock<HashMap<String, VecDeque<CachedWatchEvent>>>>,
 }
@@ -50,43 +55,98 @@ pub struct WatchCache {
 impl WatchCache {
     pub fn new(storage: Arc<StorageBackend>) -> Self {
         Self {
-            watchers: RwLock::new(HashMap::new()),
+            watchers: Arc::new(RwLock::new(HashMap::new())),
             storage,
-            revision: RwLock::new(0), // Will be populated from etcd events
             history: Arc::new(RwLock::new(HashMap::new())),
         }
+    }
+
+    /// The request can use a direct storage read or storage-backed watch, but
+    /// neither can yet satisfy a resourceVersion ahead of storage itself.
+    pub(crate) async fn retry_after_for_future_revision(
+        &self,
+        requested: Option<&str>,
+    ) -> rusternetes_common::Result<Option<Response>> {
+        let Some(requested) = requested.filter(|rv| !rv.is_empty()) else {
+            return Ok(None);
+        };
+
+        let revision = requested
+            .parse::<i64>()
+            .ok()
+            .filter(|rv| *rv >= 0)
+            .ok_or_else(|| {
+                rusternetes_common::Error::BadRequest(format!(
+                    "invalid resourceVersion: {requested}"
+                ))
+            })?;
+
+        if revision == 0 || self.storage.current_revision().await? >= revision {
+            return Ok(None);
+        }
+
+        Ok(Some(Self::retry_response(revision)))
+    }
+
+    pub(crate) fn retry_response(revision: i64) -> Response {
+        let mut response = rusternetes_common::Error::TooManyRequests(format!(
+            "resourceVersion {revision} is not available yet",
+        ))
+        .into_response();
+        response
+            .headers_mut()
+            .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+        response
     }
 
     /// Subscribe to watch events for a resource prefix.
     /// Returns a broadcast receiver that will receive all events for this prefix.
     /// If no etcd watch exists for this prefix, one is started.
     pub async fn subscribe(&self, prefix: &str) -> broadcast::Receiver<CachedWatchEvent> {
-        // Check if we already have a watcher for this prefix
-        {
-            let watchers = self.watchers.read().await;
-            if let Some(tx) = watchers.get(prefix) {
-                return tx.subscribe();
-            }
-        }
+        let existing = self.watchers.read().await.get(prefix).cloned();
 
-        // Create a new watcher
-        // Buffer size: K8s default watch cache is 1000 events. 16384 used ~1.2GB
-        // of memory with 26 prefixes × 16K events × ~3KB each.
-        let (tx, rx) = broadcast::channel(1000);
-        {
+        let (rx, mut started) = if let Some(watcher) = existing {
+            (watcher.events.subscribe(), watcher.started)
+        } else {
             let mut watchers = self.watchers.write().await;
-            // Double-check after acquiring write lock
-            if let Some(existing_tx) = watchers.get(prefix) {
-                return existing_tx.subscribe();
+            if let Some(watcher) = watchers.get(prefix) {
+                (watcher.events.subscribe(), watcher.started.clone())
+            } else {
+                let (events, rx) = broadcast::channel(1000);
+                let (mark_started, started) = watch::channel(false);
+                watchers.insert(
+                    prefix.to_owned(),
+                    PrefixWatch {
+                        events: events.clone(),
+                        started: started.clone(),
+                    },
+                );
+                self.spawn_watch(prefix, events, mark_started);
+                (rx, started)
             }
-            watchers.insert(prefix.to_string(), tx.clone());
-        }
+        };
 
-        // Start the etcd watch in a background task
+        // Register the client before the underlying watch can deliver events,
+        // but don't return the first client response until storage has subscribed.
+        let _ =
+            tokio::time::timeout(std::time::Duration::from_secs(5), started.wait_for(|v| *v)).await;
+        rx
+    }
+
+    fn spawn_watch(
+        &self,
+        prefix: &str,
+        events: broadcast::Sender<CachedWatchEvent>,
+        started: watch::Sender<bool>,
+    ) {
         let storage = self.storage.clone();
         let prefix_owned = prefix.to_string();
-        let tx_clone = tx.clone();
         let history_ref = self.history.clone();
+        let watchers_ref = self.watchers.clone();
+        // Namespaced prefixes look like `/registry/<kind>/<namespace>/` (>= 4 slashes).
+        // Ephemeral test namespaces are deleted after each test; reaping idle
+        // namespaced watches prevents unbounded etcd gRPC stream + history growth.
+        let is_namespaced_prefix = prefix_owned.matches('/').count() >= 4;
 
         tokio::spawn(async move {
             info!(
@@ -96,8 +156,33 @@ impl WatchCache {
             loop {
                 match storage.watch(&prefix_owned).await {
                     Ok(mut stream) => {
+                        started.send_replace(true);
                         use futures::StreamExt;
-                        while let Some(event_result) = stream.next().await {
+                        let mut idle_check =
+                            tokio::time::interval(std::time::Duration::from_secs(30));
+                        idle_check.tick().await;
+                        loop {
+                            let event_result = tokio::select! {
+                                next_ev = stream.next() => match next_ev {
+                                    Some(ev) => ev,
+                                    None => break,
+                                },
+                                _ = idle_check.tick(), if is_namespaced_prefix => {
+                                    if events.receiver_count() == 0 {
+                                        let mut watchers = watchers_ref.write().await;
+                                        if events.receiver_count() == 0 {
+                                            watchers.remove(&prefix_owned);
+                                            history_ref.write().await.remove(&prefix_owned);
+                                            debug!(
+                                                "WatchCache: reaped idle namespaced watch for {}",
+                                                prefix_owned
+                                            );
+                                            return;
+                                        }
+                                    }
+                                    continue;
+                                }
+                            };
                             // Extract the resourceVersion from the event value's metadata.
                             // Uses string search instead of full JSON parse since the format
                             // is controlled by our inject_resource_version() and is always
@@ -137,10 +222,7 @@ impl WatchCache {
                                         revision: rev,
                                     }
                                 }
-                                Err(_) => {
-                                    // Transient error, continue
-                                    continue;
-                                }
+                                Err(_) => break,
                             };
 
                             // Append to history ring buffer
@@ -157,8 +239,10 @@ impl WatchCache {
                             }
 
                             // Broadcast to live subscribers (Err is OK if no receivers)
-                            let _ = tx_clone.send(cached);
+                            let _ = events.send(cached);
                         }
+                        // A new stream cannot replay changes missed between streams.
+                        history_ref.write().await.remove(&prefix_owned);
                         // Stream ended, reconnect after brief pause
                         // Don't check subscriber count here — new subscribers may arrive
                         debug!(
@@ -177,42 +261,35 @@ impl WatchCache {
                 }
             }
         });
-
-        rx
-    }
-
-    /// Get the current approximate revision
-    #[allow(dead_code)]
-    pub async fn current_revision(&self) -> i64 {
-        *self.revision.read().await
-    }
-
-    /// Get all cached events for a prefix with revision > the given revision.
-    pub async fn get_events_since(&self, prefix: &str, revision: i64) -> Vec<CachedWatchEvent> {
-        let hist = self.history.read().await;
-        match hist.get(prefix) {
-            Some(buf) => buf
-                .iter()
-                .filter(|e| e.revision > revision)
-                .cloned()
-                .collect(),
-            None => Vec::new(),
-        }
     }
 
     /// Subscribe to watch events and replay any historical events since the
     /// given resourceVersion. Returns (historical_events, live_receiver).
     /// The caller should send historical events first, then consume the receiver.
-    pub async fn subscribe_from(
+    pub(crate) async fn subscribe_from(
         &self,
         prefix: &str,
         since_revision: i64,
-    ) -> (Vec<CachedWatchEvent>, broadcast::Receiver<CachedWatchEvent>) {
+    ) -> Option<(Vec<CachedWatchEvent>, broadcast::Receiver<CachedWatchEvent>)> {
         // Subscribe first to avoid missing events between history query and subscribe
         let rx = self.subscribe(prefix).await;
+
         // Then get historical events
-        let history = self.get_events_since(prefix, since_revision).await;
-        (history, rx)
+        let history = self.history.read().await;
+        let buffer = history.get(prefix)?;
+
+        // Never use an empty or lagging cache, or a buffer that no longer
+        // covers the starting revision. Storage replay is preferred.
+        if !(buffer.front()?.revision..=buffer.back()?.revision).contains(&since_revision) {
+            return None;
+        }
+
+        let events = buffer
+            .iter()
+            .filter(|e| e.revision > since_revision)
+            .cloned()
+            .collect();
+        Some((events, rx))
     }
 }
 
@@ -288,4 +365,97 @@ pub fn broadcast_to_stream_with_history(
         }
     };
     Box::pin(stream)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::StatusCode;
+
+    #[tokio::test]
+    async fn cache_replay_requires_coverage_for_the_requested_revision() {
+        let cache = WatchCache::new(Arc::new(StorageBackend::new_memory()));
+        let prefix = "/registry/namespaces/";
+        let (tx, _rx) = broadcast::channel(4);
+        let (_, started) = watch::channel(true);
+        cache.watchers.write().await.insert(
+            prefix.into(),
+            PrefixWatch {
+                events: tx,
+                started,
+            },
+        );
+        assert!(cache.subscribe_from(prefix, 5).await.is_none());
+
+        let event = |revision| CachedWatchEvent {
+            event: WatchEventData::Added("ns".into(), Arc::new("{}".into())),
+            revision,
+        };
+        cache
+            .history
+            .write()
+            .await
+            .insert(prefix.into(), VecDeque::from([event(4), event(6)]));
+
+        assert!(cache.subscribe_from(prefix, 3).await.is_none());
+        assert!(cache.subscribe_from(prefix, 7).await.is_none());
+
+        let (events, _) = cache.subscribe_from(prefix, 5).await.unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].revision, 6);
+    }
+
+    #[tokio::test]
+    async fn future_resource_version_returns_429_with_retry_after() {
+        let storage = Arc::new(StorageBackend::new_memory());
+        let cache = WatchCache::new(storage.clone());
+        let current = storage.current_revision().await.unwrap();
+        let future = (current + 1000).to_string();
+
+        assert!(cache
+            .retry_after_for_future_revision(None)
+            .await
+            .unwrap()
+            .is_none());
+        assert!(cache
+            .retry_after_for_future_revision(Some(""))
+            .await
+            .unwrap()
+            .is_none());
+        assert!(cache
+            .retry_after_for_future_revision(Some("0"))
+            .await
+            .unwrap()
+            .is_none());
+        assert!(cache
+            .retry_after_for_future_revision(Some(&current.to_string()))
+            .await
+            .unwrap()
+            .is_none());
+
+        let response = cache
+            .retry_after_for_future_revision(Some(&future))
+            .await
+            .unwrap()
+            .expect("expected 429 response for future resourceVersion");
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            response
+                .headers()
+                .get(header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok()),
+            Some("1")
+        );
+
+        assert!(matches!(
+            cache
+                .retry_after_for_future_revision(Some("not-a-rv"))
+                .await,
+            Err(rusternetes_common::Error::BadRequest(_))
+        ));
+        assert!(matches!(
+            cache.retry_after_for_future_revision(Some("-1")).await,
+            Err(rusternetes_common::Error::BadRequest(_))
+        ));
+    }
 }

@@ -41,8 +41,10 @@ tower-http.workspace = true
 hyper.workspace = true
 hyper-util = { version = "0.1", features = ["tokio"] }
 uuid.workspace = true
+x509-parser.workspace = true
 chrono.workspace = true
 futures.workspace = true
+async-trait.workspace = true
 async-stream = "0.3"
 tokio-stream = "0.1"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
@@ -64,6 +66,9 @@ prost-types = "0.13"
 prost-build = "0.13"
 
 [dev-dependencies]
+jsonwebtoken.workspace = true
+rcgen.workspace = true
+tempfile = "3"
 tokio-test = "0.4"
 rusternetes-controller-manager = { path = "../controller-manager" }
 warp.workspace = true

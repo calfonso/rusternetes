@@ -15,6 +15,12 @@ mod tests {
     }
 
     #[test]
+    fn test_output_format_kyaml() {
+        let format = OutputFormat::from_str("kyaml").unwrap();
+        assert!(matches!(format, OutputFormat::Kyaml));
+    }
+
+    #[test]
     fn test_output_format_wide() {
         let format = OutputFormat::from_str("wide").unwrap();
         assert!(matches!(format, OutputFormat::Wide));
@@ -37,6 +43,7 @@ mod tests {
         assert!(err_msg.contains("Supported formats"));
         assert!(err_msg.contains("json"));
         assert!(err_msg.contains("yaml"));
+        assert!(err_msg.contains("kyaml"));
         assert!(err_msg.contains("wide"));
     }
 
@@ -77,6 +84,25 @@ mod tests {
 
         // Just verify it doesn't panic
         let result = format_output(&resource, &OutputFormat::Yaml);
+        assert!(result.is_ok());
+    }
+
+    #[test]
+    fn test_format_output_kyaml() {
+        use serde::Serialize;
+
+        #[derive(Serialize)]
+        struct TestResource {
+            name: String,
+            value: i32,
+        }
+
+        let resource = TestResource {
+            name: "test".to_string(),
+            value: 42,
+        };
+
+        let result = format_output(&resource, &OutputFormat::Kyaml);
         assert!(result.is_ok());
     }
 

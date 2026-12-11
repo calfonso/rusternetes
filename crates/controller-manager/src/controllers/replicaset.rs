@@ -10,6 +10,7 @@ use tracing::{debug, error, info, warn};
 /// ReplicaSetController reconciles ReplicaSet resources
 /// A ReplicaSet ensures that a specified number of pod replicas are running at any given time
 pub struct ReplicaSetController<S: Storage> {
+    admission: super::PodAdmissionPlugins<S>,
     storage: Arc<S>,
     interval: Duration,
 }
@@ -18,8 +19,15 @@ impl<S: Storage + 'static> ReplicaSetController<S> {
     pub fn new(storage: Arc<S>, interval_secs: u64) -> Self {
         Self {
             storage,
+            admission: Vec::new(),
             interval: Duration::from_secs(interval_secs),
         }
+    }
+
+    pub fn with_admission_plugins(mut self, mut plugins: super::PodAdmissionPlugins<S>) -> Self {
+        plugins.append(&mut self.admission);
+        self.admission = plugins;
+        self
     }
 
     pub async fn run(self: Arc<Self>) -> rusternetes_common::Result<()> {
@@ -233,6 +241,10 @@ impl<S: Storage + 'static> ReplicaSetController<S> {
             .namespace
             .as_deref()
             .unwrap_or("default");
+
+        if super::namespace::namespace_is_terminating(self.storage.as_ref(), namespace).await? {
+            return Ok(());
+        }
 
         debug!(
             "Reconciling replicaset: {}/{}",
@@ -668,7 +680,7 @@ impl<S: Storage + 'static> ReplicaSetController<S> {
             block_owner_deletion: Some(true),
         }]);
 
-        let pod = Pod {
+        let mut pod = Pod {
             type_meta: rusternetes_common::types::TypeMeta {
                 kind: "Pod".to_string(),
                 api_version: "v1".to_string(),
@@ -695,6 +707,8 @@ impl<S: Storage + 'static> ReplicaSetController<S> {
                 start_time: None,
             }),
         };
+
+        super::admit_pod(&self.admission, &*self.storage, &mut pod).await?;
 
         // Check ResourceQuota before creating pod
         super::check_resource_quota(&*self.storage, namespace)
@@ -782,6 +796,74 @@ mod tests {
                 ..Default::default()
             }),
         }
+    }
+
+    #[tokio::test]
+    async fn replicaset_cannot_replenish_terminating_namespace() {
+        use rusternetes_common::resources::Namespace;
+
+        let storage = Arc::new(MemoryStorage::new());
+        let controller = ReplicaSetController::new(storage.clone(), 10);
+        let rs = make_replicaset("test", make_labels(&[("app", "test")]), 1);
+        let key = "/registry/namespaces/default";
+        let mut ns = Namespace::new("default");
+
+        for mark_timestamp in [true, false] {
+            ns.metadata.deletion_timestamp = mark_timestamp.then(chrono::Utc::now);
+            ns.status.as_mut().unwrap().phase = Some(if mark_timestamp {
+                Phase::Active
+            } else {
+                Phase::Terminating
+            });
+            storage.create(key, &ns).await.unwrap();
+
+            controller.reconcile_replicaset(&rs).await.unwrap();
+
+            assert!(storage
+                .list::<Pod>("/registry/pods/default/")
+                .await
+                .unwrap()
+                .is_empty());
+            storage.delete(key).await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn registered_plugin_mutates_controller_created_pods() {
+        use rusternetes_common::admission::{PodAdmissionFuture, PodAdmissionPlugin};
+        struct Stamp;
+        impl PodAdmissionPlugin<MemoryStorage> for Stamp {
+            fn admit_pod<'a>(
+                &'a self,
+                _: &'a MemoryStorage,
+                pod: &'a mut Pod,
+            ) -> PodAdmissionFuture<'a> {
+                Box::pin(async move {
+                    pod.metadata
+                        .annotations
+                        .get_or_insert_with(Default::default)
+                        .insert("demo.example.io/reviewed".into(), "yes".into());
+                    Ok(())
+                })
+            }
+        }
+
+        let storage = Arc::new(MemoryStorage::new());
+        let controller = ReplicaSetController::new(storage.clone(), 10)
+            .with_admission_plugins(vec![Arc::new(Stamp)]);
+        let rs = make_replicaset("test", make_labels(&[("app", "test")]), 1);
+
+        controller.create_pod(&rs).await.unwrap();
+
+        let pods = storage
+            .list::<Pod>("/registry/pods/default/")
+            .await
+            .unwrap();
+        assert_eq!(pods.len(), 1);
+        assert_eq!(
+            pods[0].metadata.annotations.as_ref().unwrap()["demo.example.io/reviewed"],
+            "yes"
+        );
     }
 
     #[test]

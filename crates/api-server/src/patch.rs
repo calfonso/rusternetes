@@ -979,10 +979,14 @@ pub fn deep_merge_objects(target: &mut serde_json::Value, patch: &serde_json::Va
             if v.is_null() {
                 target_obj.remove(k);
             } else if v.is_object() {
-                let existing = target_obj
-                    .entry(k.clone())
-                    .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
-                deep_merge_objects(existing, v);
+                if v.as_object().is_some_and(|o| o.is_empty()) {
+                    target_obj.insert(k.clone(), v.clone());
+                } else {
+                    let existing = target_obj
+                        .entry(k.clone())
+                        .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+                    deep_merge_objects(existing, v);
+                }
             } else {
                 target_obj.insert(k.clone(), v.clone());
             }

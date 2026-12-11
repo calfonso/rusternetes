@@ -63,6 +63,13 @@ pub async fn create(
     // Check if this is a dry-run request
     let is_dry_run = crate::handlers::dryrun::is_dry_run(&params);
 
+    // Save user info for admission before auth_ctx.user is moved into RequestAttributes
+    let user_info = rusternetes_common::admission::UserInfo {
+        username: auth_ctx.user.username.clone(),
+        uid: auth_ctx.user.uid.clone(),
+        groups: auth_ctx.user.groups.clone(),
+    };
+
     // Check authorization
     let attrs = RequestAttributes::new(auth_ctx.user, "create", "deployments")
         .with_namespace(&namespace)
@@ -76,14 +83,72 @@ pub async fn create(
     }
 
     deployment.metadata.namespace = Some(namespace.clone());
+    deployment.metadata.ensure_name();
+    if deployment.type_meta.kind.is_empty() {
+        deployment.type_meta.kind = "Deployment".to_string();
+    }
+    if deployment.type_meta.api_version.is_empty() {
+        deployment.type_meta.api_version = "apps/v1".to_string();
+    }
 
-    // Run ValidatingAdmissionPolicy checks
-    let deploy_value = serde_json::to_value(&deployment).ok();
+    // Apply K8s defaults before admission (SetDefaults_Deployment + SetDefaults_PodSpec + SetDefaults_Container)
+    crate::handlers::defaults::apply_deployment_defaults(&mut deployment);
+
     let gvk = rusternetes_common::admission::GroupVersionKind {
         group: "apps".to_string(),
         version: "v1".to_string(),
         kind: "Deployment".to_string(),
     };
+    let gvr = rusternetes_common::admission::GroupVersionResource {
+        group: "apps".to_string(),
+        version: "v1".to_string(),
+        resource: "deployments".to_string(),
+    };
+
+    // Run MutatingAdmissionPolicies and MutatingWebhookConfigurations
+    let deploy_value = serde_json::to_value(&deployment)
+        .map_err(|e| rusternetes_common::Error::Internal(e.to_string()))?;
+    let (mutation_response, mutated_value) = state
+        .webhook_manager
+        .run_mutating_webhooks_with_dryrun(
+            &rusternetes_common::admission::Operation::Create,
+            &gvk,
+            &gvr,
+            Some(&namespace),
+            &deployment.metadata.name,
+            Some(deploy_value),
+            None,
+            &user_info,
+            is_dry_run,
+        )
+        .await?;
+
+    match mutation_response {
+        rusternetes_common::admission::AdmissionResponse::Deny(reason) => {
+            return Err(rusternetes_common::Error::Forbidden(reason));
+        }
+        rusternetes_common::admission::AdmissionResponse::Allow
+        | rusternetes_common::admission::AdmissionResponse::AllowWithPatch(_) => {
+            if let Some(mutated) = mutated_value {
+                deployment = serde_json::from_value(mutated).map_err(|e| {
+                    rusternetes_common::Error::InvalidResource(format!(
+                        "Mutated deployment is invalid: {}",
+                        e
+                    ))
+                })?;
+                deployment.metadata.namespace = Some(namespace.clone());
+                if deployment.type_meta.kind.is_empty() {
+                    deployment.type_meta.kind = "Deployment".to_string();
+                }
+                if deployment.type_meta.api_version.is_empty() {
+                    deployment.type_meta.api_version = "apps/v1".to_string();
+                }
+            }
+        }
+    }
+
+    // Run ValidatingAdmissionPolicy checks on the (possibly mutated) deployment
+    let deploy_value = serde_json::to_value(&deployment).ok();
     state
         .webhook_manager
         .run_validating_admission_policies_ext(
@@ -99,9 +164,6 @@ pub async fn create(
     deployment.metadata.ensure_uid();
     deployment.metadata.ensure_creation_timestamp();
     crate::handlers::lifecycle::set_initial_generation(&mut deployment.metadata);
-
-    // Apply K8s defaults (SetDefaults_Deployment + SetDefaults_PodSpec + SetDefaults_Container)
-    crate::handlers::defaults::apply_deployment_defaults(&mut deployment);
 
     // Set initial revision annotation if not already present
     let annotations = deployment
@@ -183,6 +245,13 @@ pub async fn update(
     // Check if this is a dry-run request
     let is_dry_run = crate::handlers::dryrun::is_dry_run(&params);
 
+    // Save user info for admission before auth_ctx.user is moved into RequestAttributes
+    let user_info = rusternetes_common::admission::UserInfo {
+        username: auth_ctx.user.username.clone(),
+        uid: auth_ctx.user.uid.clone(),
+        groups: auth_ctx.user.groups.clone(),
+    };
+
     // Check authorization
     let attrs = RequestAttributes::new(auth_ctx.user, "update", "deployments")
         .with_namespace(&namespace)
@@ -221,11 +290,80 @@ pub async fn update(
         &name,
     )?;
 
-    // Increment generation if spec changed
     let old_value = serde_json::to_value(&old_deployment)
         .map_err(|e| rusternetes_common::Error::Internal(e.to_string()))?;
-    let new_value = serde_json::to_value(&deployment)
+    let mut new_value = serde_json::to_value(&deployment)
         .map_err(|e| rusternetes_common::Error::Internal(e.to_string()))?;
+
+    let gvk = rusternetes_common::admission::GroupVersionKind {
+        group: "apps".to_string(),
+        version: "v1".to_string(),
+        kind: "Deployment".to_string(),
+    };
+    let gvr = rusternetes_common::admission::GroupVersionResource {
+        group: "apps".to_string(),
+        version: "v1".to_string(),
+        resource: "deployments".to_string(),
+    };
+
+    // Run MutatingAdmissionPolicies and MutatingWebhookConfigurations
+    let (mutation_response, mutated_value) = state
+        .webhook_manager
+        .run_mutating_webhooks_with_dryrun(
+            &rusternetes_common::admission::Operation::Update,
+            &gvk,
+            &gvr,
+            Some(&namespace),
+            &name,
+            Some(new_value),
+            Some(old_value.clone()),
+            &user_info,
+            is_dry_run,
+        )
+        .await?;
+
+    match mutation_response {
+        rusternetes_common::admission::AdmissionResponse::Deny(reason) => {
+            return Err(rusternetes_common::Error::Forbidden(reason));
+        }
+        rusternetes_common::admission::AdmissionResponse::Allow
+        | rusternetes_common::admission::AdmissionResponse::AllowWithPatch(_) => {
+            if let Some(mutated) = mutated_value {
+                deployment = serde_json::from_value(mutated).map_err(|e| {
+                    rusternetes_common::Error::InvalidResource(format!(
+                        "Mutated deployment is invalid: {}",
+                        e
+                    ))
+                })?;
+                deployment.metadata.name = name.clone();
+                deployment.metadata.namespace = Some(namespace.clone());
+                if deployment.type_meta.kind.is_empty() {
+                    deployment.type_meta.kind = "Deployment".to_string();
+                }
+                if deployment.type_meta.api_version.is_empty() {
+                    deployment.type_meta.api_version = "apps/v1".to_string();
+                }
+            }
+        }
+    }
+
+    new_value = serde_json::to_value(&deployment)
+        .map_err(|e| rusternetes_common::Error::Internal(e.to_string()))?;
+
+    // Run ValidatingAdmissionPolicy checks on the (possibly mutated) deployment
+    state
+        .webhook_manager
+        .run_validating_admission_policies_ext(
+            &rusternetes_common::admission::Operation::Update,
+            &gvk,
+            Some(&new_value),
+            Some(&old_value),
+            Some("deployments"),
+            Some(&namespace),
+        )
+        .await?;
+
+    // Increment generation if spec changed
     crate::handlers::lifecycle::maybe_increment_generation(
         &old_value,
         &new_value,

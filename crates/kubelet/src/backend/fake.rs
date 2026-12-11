@@ -25,6 +25,8 @@ pub(crate) struct FakeState {
     pub containers: BTreeMap<String, FakeContainer>,
     /// Every mutating call, e.g. `"stop web_app"`.
     pub calls: Vec<String>,
+    pub image_ids: BTreeMap<String, String>,
+    pub pulls: Vec<String>,
     next_id: u64,
 }
 
@@ -100,15 +102,23 @@ fn name_matches(name: &str, pattern: &str) -> bool {
 
 #[async_trait]
 impl ContainerBackend for FakeBackend {
+    fn manages_pod_network(&self) -> bool {
+        self.identity.starts_with("cri-o://")
+    }
+
     async fn version_identity(&self) -> Result<String> {
         Ok(self.identity.clone())
     }
 
-    async fn inspect_image(&self, _image: &str) -> Result<ImageInspect> {
-        Ok(ImageInspect::default())
+    async fn inspect_image(&self, image: &str) -> Result<ImageInspect> {
+        Ok(ImageInspect {
+            id: self.state.lock().unwrap().image_ids.get(image).cloned(),
+            ..Default::default()
+        })
     }
 
-    fn pull_image<'a>(&'a self, _image: &'a str) -> BackendStream<'a, PullProgress> {
+    fn pull_image<'a>(&'a self, image: &'a str) -> BackendStream<'a, PullProgress> {
+        self.state.lock().unwrap().pulls.push(image.into());
         futures::stream::empty().boxed()
     }
 

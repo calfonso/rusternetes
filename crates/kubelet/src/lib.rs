@@ -2,9 +2,12 @@
 pub mod backend;
 pub mod cni;
 pub mod config;
+pub mod csi;
 #[allow(dead_code)]
 pub mod eviction;
 pub mod kubelet;
+pub mod netns;
+mod pod_dns;
 pub mod runtime;
 
 pub use kubelet::PodWorkerState;
@@ -15,7 +18,9 @@ use std::sync::Arc;
 use tracing::info;
 
 /// Configuration for the kubelet component.
+#[derive(Clone)]
 pub struct KubeletConfig {
+    pub runtime: backend::RuntimeOptions,
     pub node_name: String,
     pub volume_dir: String,
     pub cluster_dns: String,
@@ -25,11 +30,16 @@ pub struct KubeletConfig {
     pub metrics_port: u16,
     pub kubernetes_service_host: String,
     pub pod_prefer_cluster_dns: bool,
+    pub api_server_url: Option<String>,
+    pub ca_cert_file: Option<String>,
+    pub client_cert_file: Option<String>,
+    pub client_key_file: Option<String>,
 }
 
 impl Default for KubeletConfig {
     fn default() -> Self {
         Self {
+            runtime: Default::default(),
             node_name: "node-1".to_string(),
             volume_dir: "./volumes".to_string(),
             cluster_dns: "10.96.0.10".to_string(),
@@ -39,6 +49,10 @@ impl Default for KubeletConfig {
             metrics_port: 10250,
             kubernetes_service_host: "127.0.0.1".to_string(),
             pod_prefer_cluster_dns: false,
+            api_server_url: None,
+            ca_cert_file: None,
+            client_cert_file: None,
+            client_key_file: None,
         }
     }
 }
@@ -48,12 +62,24 @@ impl Default for KubeletConfig {
 /// This is the main entry point for embedding the kubelet in the all-in-one binary.
 /// Starts the kubelet sync loop and metrics server, blocks until shutdown.
 pub async fn run(storage: Arc<StorageBackend>, config: KubeletConfig) -> anyhow::Result<()> {
+    let backend = config.runtime.connect(&config.network).await?;
+    run_with_backend(storage, config, backend).await
+}
+
+/// Run with a backend shared with another component of the embedded binary.
+pub async fn run_with_backend(
+    storage: Arc<StorageBackend>,
+    config: KubeletConfig,
+    backend: Arc<dyn backend::ContainerBackend>,
+) -> anyhow::Result<()> {
     info!(
         "Starting Rusternetes Kubelet for node: {}",
         config.node_name
     );
 
     // Discover cluster DNS if not hardcoded
+    KubeletConfiguration::check_cgroup_version(true, std::path::Path::new("/sys/fs/cgroup"))?;
+
     let cluster_dns = {
         use rusternetes_common::resources::Service;
         match storage
@@ -78,6 +104,7 @@ pub async fn run(storage: Arc<StorageBackend>, config: KubeletConfig) -> anyhow:
     let metrics_clone = metrics.clone();
 
     let kubelet_config = KubeletConfiguration {
+        fail_cgroup_v1: Some(true),
         api_version: "kubelet.config.k8s.io/v1beta1".to_string(),
         kind: "KubeletConfiguration".to_string(),
         root_dir: None,
@@ -97,9 +124,41 @@ pub async fn run(storage: Arc<StorageBackend>, config: KubeletConfig) -> anyhow:
         metrics_addr
     );
 
+    let token_requester = if let Some(ref api_url) = config.api_server_url {
+        Some(runtime::TokenRequester::new(
+            api_url.clone(),
+            config.ca_cert_file.as_deref(),
+            config.client_cert_file.as_deref(),
+            config.client_key_file.as_deref(),
+        )?)
+    } else {
+        None
+    };
+
+    let k = Arc::new(
+        kubelet::Kubelet::new_with_token_requester(
+            config.node_name,
+            storage,
+            backend,
+            config.sync_interval,
+            config.volume_dir,
+            cluster_dns,
+            config.cluster_domain,
+            config.network,
+            config.kubernetes_service_host,
+            config.pod_prefer_cluster_dns,
+            token_requester,
+        )
+        .await?,
+    );
+    let logs_backend = k.backend();
     tokio::spawn(async move {
         use axum::{routing::get, Json, Router};
         let app = Router::new()
+            .route(
+                "/containerLogs/:namespace/:pod/:container",
+                get(move |path, query| container_logs(logs_backend.clone(), path, query)),
+            )
             .route("/metrics", get(|| async move { metrics_clone.gather() }))
             .route(
                 "/configz",
@@ -109,21 +168,40 @@ pub async fn run(storage: Arc<StorageBackend>, config: KubeletConfig) -> anyhow:
         axum::serve(listener, app).await.unwrap();
     });
 
-    let k = Arc::new(
-        kubelet::Kubelet::new(
-            config.node_name,
-            storage,
-            config.sync_interval,
-            config.volume_dir,
-            cluster_dns,
-            config.cluster_domain,
-            config.network,
-            config.kubernetes_service_host,
-            config.pod_prefer_cluster_dns,
-        )
-        .await?,
-    );
     k.run().await?;
 
     Ok(())
+}
+
+/// `GET /containerLogs/{namespace}/{pod}/{container}[?tailLines=N]` — a
+/// container's output from this node's backend, so the API server can serve
+/// `pods/log` for pods on any node.
+async fn container_logs(
+    backend: Arc<dyn backend::ContainerBackend>,
+    axum::extract::Path((_namespace, pod, container)): axum::extract::Path<(
+        String,
+        String,
+        String,
+    )>,
+    axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>,
+) -> std::result::Result<String, (axum::http::StatusCode, String)> {
+    use futures::StreamExt;
+    let name = format!("{}_{}", pod, container);
+    let opts = backend::LogsOptions {
+        stdout: true,
+        stderr: true,
+        tail: q
+            .get("tailLines")
+            .cloned()
+            .unwrap_or_else(|| "all".to_string()),
+    };
+    let mut out = String::new();
+    let mut stream = backend.logs(&name, opts);
+    while let Some(chunk) = stream.next().await {
+        match chunk {
+            Ok(c) => out.push_str(&c.to_string()),
+            Err(e) => return Err((axum::http::StatusCode::NOT_FOUND, e.to_string())),
+        }
+    }
+    Ok(out)
 }

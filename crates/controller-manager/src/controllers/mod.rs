@@ -27,11 +27,14 @@ pub mod resourceclaim;
 pub mod service;
 pub mod serviceaccount;
 pub mod statefulset;
+pub mod storage_version_migration;
 pub mod taint_eviction;
 pub mod ttl_controller;
 pub mod volume_expansion;
 pub mod volume_snapshot;
 pub mod vpa;
+
+use rusternetes_common::admission::{admit_pod, PodAdmissionPlugins};
 
 /// Check ResourceQuota before creating a pod in a namespace.
 /// Returns Ok(()) if quota allows, Err with quota exceeded message otherwise.

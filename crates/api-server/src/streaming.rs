@@ -8,6 +8,49 @@ use futures::{SinkExt, StreamExt};
 use rusternetes_common::resources::Pod;
 use tracing::{debug, error, info};
 
+/// Send the buffered result from a noninteractive local runtime (CRI ExecSync).
+pub(crate) async fn send_local_exec_output(
+    mut socket: WebSocket,
+    result: anyhow::Result<crate::state::ExecOutput>,
+    stdout: bool,
+    stderr: bool,
+) {
+    let status = match result {
+        Ok(output) => {
+            for (channel, enabled, data) in [(1, stdout, output.stdout), (2, stderr, output.stderr)]
+            {
+                if enabled && !data.is_empty() {
+                    let mut frame = vec![channel];
+                    frame.extend(data);
+                    if socket.send(Message::Binary(frame)).await.is_err() {
+                        return;
+                    }
+                }
+            }
+            if output.exit_code == 0 {
+                serde_json::json!({"status": "Success"})
+            } else {
+                serde_json::json!({
+                    "status": "Failure",
+                    "message": format!("command terminated with exit code {}", output.exit_code),
+                    "reason": "NonZeroExitCode",
+                    "details": {"causes": [{"reason": "ExitCode", "message": output.exit_code.to_string()}]},
+                })
+            }
+        }
+        Err(error) => serde_json::json!({"status": "Failure", "message": error.to_string()}),
+    };
+    let mut frame = vec![3];
+    frame.extend(status.to_string().into_bytes());
+    let _ = socket.send(Message::Binary(frame)).await;
+    let _ = socket
+        .send(Message::Close(Some(axum::extract::ws::CloseFrame {
+            code: 1000,
+            reason: "".into(),
+        })))
+        .await;
+}
+
 /// Handle WebSocket exec by proxying to the kubelet
 ///
 /// Implements the Kubernetes `v5.channel.k8s.io` (and back-compat `v4`/`v1`)

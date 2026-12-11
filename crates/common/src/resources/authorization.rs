@@ -15,6 +15,7 @@ pub struct SubjectAccessReview {
     pub api_version: String,
     #[serde(default = "default_kind_subject_access_review")]
     pub kind: String,
+    #[serde(default)]
     pub metadata: ObjectMeta,
     pub spec: SubjectAccessReviewSpec,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -130,9 +131,11 @@ pub struct FieldSelectorAttributes {
 #[serde(rename_all = "camelCase")]
 pub struct FieldSelectorRequirement {
     /// Key is the field selector key that the requirement applies to.
+    #[serde(default)]
     pub key: String,
 
     /// Operator represents a key's relationship to a set of values.
+    #[serde(default)]
     pub operator: String,
 
     /// Values is an array of string values.
@@ -158,9 +161,11 @@ pub struct LabelSelectorAttributes {
 #[serde(rename_all = "camelCase")]
 pub struct LabelSelectorRequirement {
     /// Key is the label key that the selector applies to.
+    #[serde(default)]
     pub key: String,
 
     /// Operator represents a key's relationship to a set of values.
+    #[serde(default)]
     pub operator: String,
 
     /// Values is an array of string values.
@@ -200,6 +205,7 @@ pub struct SelfSubjectAccessReview {
     pub api_version: String,
     #[serde(default = "default_kind_self_subject_access_review")]
     pub kind: String,
+    #[serde(default)]
     pub metadata: ObjectMeta,
     pub spec: SelfSubjectAccessReviewSpec,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -239,6 +245,7 @@ pub struct LocalSubjectAccessReview {
     pub api_version: String,
     #[serde(default = "default_kind_local_subject_access_review")]
     pub kind: String,
+    #[serde(default)]
     pub metadata: ObjectMeta,
     pub spec: SubjectAccessReviewSpec,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -265,6 +272,7 @@ pub struct SelfSubjectRulesReview {
     pub api_version: String,
     #[serde(default = "default_kind_self_subject_rules_review")]
     pub kind: String,
+    #[serde(default)]
     pub metadata: ObjectMeta,
     pub spec: SelfSubjectRulesReviewSpec,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -284,6 +292,7 @@ fn default_kind_self_subject_rules_review() -> String {
 #[serde(rename_all = "camelCase")]
 pub struct SelfSubjectRulesReviewSpec {
     /// Namespace to evaluate rules for. Required.
+    #[serde(default)]
     pub namespace: String,
 }
 
@@ -340,6 +349,7 @@ pub struct ResourceRule {
     pub resources: Option<Vec<String>>,
 
     /// Verb is a list of kubernetes resource API verbs.
+    #[serde(default)]
     pub verbs: Vec<String>,
 }
 

@@ -1,8 +1,10 @@
 use anyhow::Result;
 use chrono::Utc;
 use futures::StreamExt;
-use rusternetes_common::resources::{Namespace, NamespaceCondition, NamespaceStatus, Pod};
-use rusternetes_common::types::Phase;
+use rusternetes_common::resources::{
+    ConfigMap, Namespace, NamespaceCondition, NamespaceStatus, Pod,
+};
+use rusternetes_common::types::{ObjectMeta, Phase, TypeMeta};
 use rusternetes_storage::{build_key, build_prefix, extract_key, Storage, WorkQueue};
 use std::sync::Arc;
 use std::time::Duration;
@@ -16,11 +18,52 @@ use tracing::{debug, error, info, warn};
 /// 4. Allows the namespace to be deleted
 pub struct NamespaceController<S: Storage> {
     storage: Arc<S>,
+    root_ca: Option<String>,
+    extra_namespaced_resources: Vec<String>,
+}
+
+pub(super) async fn namespace_is_terminating<S: Storage>(
+    storage: &S,
+    name: &str,
+) -> rusternetes_common::Result<bool> {
+    match storage
+        .get::<Namespace>(&build_key("namespaces", None, name))
+        .await
+    {
+        Ok(namespace) => Ok(is_terminating(&namespace)),
+        Err(rusternetes_common::Error::NotFound(_)) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+fn is_terminating(namespace: &Namespace) -> bool {
+    namespace.metadata.deletion_timestamp.is_some()
+        || namespace
+            .status
+            .as_ref()
+            .is_some_and(|status| status.phase == Some(Phase::Terminating))
 }
 
 impl<S: Storage + 'static> NamespaceController<S> {
     pub fn new(storage: Arc<S>) -> Self {
-        Self { storage }
+        Self {
+            storage,
+            root_ca: [
+                "/etc/rusternetes/pki/ca.crt",
+                "/etc/kubernetes/pki/ca.crt",
+                "/root/.rusternetes/certs/ca.crt",
+            ]
+            .into_iter()
+            .filter_map(|path| std::fs::read_to_string(path).ok())
+            .find(|pem| !pem.trim().is_empty()),
+            extra_namespaced_resources: Vec::new(),
+        }
+    }
+
+    /// Additional `/registry/<resource>/<namespace>/` collections to finalize.
+    pub fn with_extra_namespaced_resources(mut self, resources: Vec<String>) -> Self {
+        self.extra_namespaced_resources = resources;
+        self
     }
 
     /// Work-queue-based run loop. Watch events enqueue resource keys;
@@ -28,6 +71,20 @@ impl<S: Storage + 'static> NamespaceController<S> {
     /// and exponential backoff on failures.
     pub async fn run(self: Arc<Self>) -> Result<()> {
         let queue = WorkQueue::new();
+
+        if self.root_ca.is_some() {
+            let publisher = Arc::clone(&self);
+            tokio::spawn(async move {
+                let mut interval = tokio::time::interval(Duration::from_secs(1));
+                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                loop {
+                    interval.tick().await;
+                    if let Err(e) = publisher.publish_root_cas().await {
+                        warn!("Failed to reconcile root CA ConfigMaps: {e}");
+                    }
+                }
+            });
+        }
 
         // Spawn worker
         let worker_queue = queue.clone();
@@ -157,50 +214,71 @@ impl<S: Storage + 'static> NamespaceController<S> {
             return self.finalize_namespace(namespace).await;
         }
 
-        // Ensure kube-root-ca.crt ConfigMap exists with correct CA data.
-        // K8s rootcacertpublisher checks if the data matches and updates if not.
-        // See: pkg/controller/certificates/rootcacertpublisher/publisher.go:syncNamespace()
-        let cm_key = build_key("configmaps", Some(name), "kube-root-ca.crt");
-        let ca_cert = std::fs::read_to_string("/etc/kubernetes/pki/ca.crt")
-            .or_else(|_| std::fs::read_to_string("/root/.rusternetes/certs/ca.crt"))
-            .unwrap_or_else(|_| "".to_string());
-        if !ca_cert.is_empty() {
-            let expected_data = serde_json::json!({ "ca.crt": ca_cert });
-            match self.storage.get::<serde_json::Value>(&cm_key).await {
-                Ok(existing) => {
-                    // Check if data matches — update if not (handles manual modification)
-                    let current_data = existing.get("data");
-                    if current_data != Some(&expected_data) {
-                        let mut cm = existing.clone();
-                        if let Some(obj) = cm.as_object_mut() {
-                            obj.insert("data".to_string(), expected_data);
-                        }
-                        let _ = self.storage.update(&cm_key, &cm).await;
-                        debug!(
-                            "Updated kube-root-ca.crt in namespace {} (data mismatch)",
-                            name
-                        );
-                    }
-                }
-                Err(_) => {
-                    // ConfigMap doesn't exist — create it
-                    let cm = serde_json::json!({
-                        "apiVersion": "v1",
-                        "kind": "ConfigMap",
-                        "metadata": {
-                            "name": "kube-root-ca.crt",
-                            "namespace": name
-                        },
-                        "data": expected_data
-                    });
-                    if self.storage.create(&cm_key, &cm).await.is_ok() {
-                        info!("Created kube-root-ca.crt ConfigMap in namespace {}", name);
-                    }
-                }
+        debug!("Namespace {} is active", name);
+        Ok(())
+    }
+
+    async fn publish_root_cas(&self) -> Result<()> {
+        let Some(ca) = &self.root_ca else {
+            return Ok(());
+        };
+
+        for namespace in self
+            .storage
+            .list::<Namespace>("/registry/namespaces/")
+            .await?
+        {
+            if is_terminating(&namespace) {
+                continue;
+            }
+
+            let name = &namespace.metadata.name;
+            if let Err(e) = self.publish_root_ca(name, ca).await {
+                warn!("Failed to publish root CA in namespace {name}: {e}");
             }
         }
 
-        debug!("Namespace {} is active", name);
+        Ok(())
+    }
+
+    async fn publish_root_ca(&self, namespace: &str, cert: &str) -> rusternetes_common::Result<()> {
+        let key = build_key("configmaps", Some(namespace), "kube-root-ca.crt");
+        match self.storage.get::<ConfigMap>(&key).await {
+            Ok(mut cm) => {
+                if cm.metadata.deletion_timestamp.is_none()
+                    && cm
+                        .data
+                        .as_ref()
+                        .and_then(|data| data.get("ca.crt"))
+                        .map(String::as_str)
+                        != Some(cert)
+                {
+                    cm.data
+                        .get_or_insert_with(Default::default)
+                        .insert("ca.crt".into(), cert.into());
+                    self.storage.update(&key, &cm).await?;
+                }
+            }
+            Err(rusternetes_common::Error::NotFound(_)) => {
+                let mut metadata = ObjectMeta::new("kube-root-ca.crt").with_namespace(namespace);
+                metadata.ensure_uid();
+                metadata.ensure_creation_timestamp();
+
+                let cm = ConfigMap {
+                    type_meta: TypeMeta {
+                        kind: "ConfigMap".into(),
+                        api_version: "v1".into(),
+                    },
+                    metadata,
+                    data: Some([("ca.crt".into(), cert.into())].into()),
+                    binary_data: None,
+                    immutable: None,
+                };
+                self.storage.create(&key, &cm).await?;
+            }
+            Err(e) => return Err(e),
+        }
+
         Ok(())
     }
 
@@ -338,25 +416,24 @@ impl<S: Storage + 'static> NamespaceController<S> {
             "csistoragecapacities",
         ];
 
-        // Delete pods first and wait briefly for graceful termination.
-        // K8s deletes pods before other resources so pods can access configmaps/secrets
-        // during shutdown. We set deletionTimestamp on pods, wait, then delete everything.
+        // Delete pods first so they can access configmaps and secrets during shutdown.
         {
             let pod_prefix = build_prefix("pods", Some(name));
-            if let Ok(pods) = self.storage.list::<Pod>(&pod_prefix).await {
-                for pod in &pods {
-                    if pod.metadata.deletion_timestamp.is_none() {
-                        let pod_key = build_key("pods", Some(name), &pod.metadata.name);
-                        if let Ok(mut p) = self.storage.get::<Pod>(&pod_key).await {
-                            p.metadata.deletion_timestamp = Some(chrono::Utc::now());
-                            let _ = self.storage.update(&pod_key, &p).await;
-                        }
+            let pods: Vec<Pod> = self.storage.list(&pod_prefix).await?;
+            let mut marked_for_deletion = false;
+            for mut pod in pods {
+                if pod.metadata.deletion_timestamp.is_none() {
+                    let key = build_key("pods", Some(name), &pod.metadata.name);
+                    pod.metadata.deletion_timestamp = Some(chrono::Utc::now());
+                    match self.storage.update(&key, &pod).await {
+                        Ok(_) => marked_for_deletion = true,
+                        Err(rusternetes_common::Error::NotFound(_)) => {}
+                        Err(e) => return Err(e.into()),
                     }
                 }
-                if !pods.is_empty() {
-                    // Brief wait for kubelet to process termination
-                    tokio::time::sleep(tokio::time::Duration::from_secs(2)).await;
-                }
+            }
+            if marked_for_deletion {
+                tokio::time::sleep(tokio::time::Duration::from_secs(2)).await;
             }
         }
 
@@ -375,10 +452,7 @@ impl<S: Storage + 'static> NamespaceController<S> {
             Err(e) => warn!("Failed to delete pods in namespace {}: {}", name, e),
         }
 
-        // If pods have finalizers AND conditions haven't been set yet, stop here.
-        // This gives the test time to observe pods with deletionTimestamp while
-        // configmaps/secrets still exist (K8s ordering requirement).
-        // On subsequent reconciles (conditions already set), proceed to phase 2.
+        // Keep the rest of the namespace available until the last pod is gone.
         let conditions_already_set = namespace
             .status
             .as_ref()
@@ -388,27 +462,30 @@ impl<S: Storage + 'static> NamespaceController<S> {
                     .any(|cond| cond.condition_type == "NamespaceDeletionContentFailure")
             })
             .unwrap_or(false);
-        if any_finalizers_remaining && !conditions_already_set {
-            let remaining_count = self.count_remaining_resources(name).await?;
-            let conditions = Self::build_deletion_conditions(remaining_count > 0, true);
-            let key = build_key("namespaces", None, name);
-            if let Ok(mut ns) = self.storage.get::<Namespace>(&key).await {
+        let pod_prefix = build_prefix("pods", Some(name));
+        let pods_remaining = !self.storage.list::<Pod>(&pod_prefix).await?.is_empty();
+        if pods_remaining {
+            if !conditions_already_set {
+                let key = build_key("namespaces", None, name);
+                let mut ns: Namespace = self.storage.get(&key).await?;
                 ns.status = Some(NamespaceStatus {
                     phase: Some(Phase::Terminating),
-                    conditions: Some(conditions),
+                    conditions: Some(Self::build_deletion_conditions(
+                        true,
+                        any_finalizers_remaining,
+                    )),
                 });
-                let _ = self.storage.update(&key, &ns).await;
-                info!(
-                    "Namespace {} has pods with finalizers, conditions set (will delete other resources next cycle)",
-                    name
-                );
+                self.storage.update(&key, &ns).await?;
             }
             return Ok(());
         }
 
         // Phase 2: Delete remaining resources (configmaps, secrets, etc.)
-        for resource_type in &resource_types {
-            if *resource_type == "pods" {
+        for resource_type in resource_types
+            .into_iter()
+            .chain(self.extra_namespaced_resources.iter().map(String::as_str))
+        {
+            if resource_type == "pods" {
                 continue; // Already processed
             }
             match self.delete_all_resources(name, resource_type).await {
@@ -525,43 +602,34 @@ impl<S: Storage + 'static> NamespaceController<S> {
             return Ok(());
         }
 
-        // All resources deleted — remove the "kubernetes" finalizer
-        if let Some(finalizers) = &namespace.metadata.finalizers {
-            if finalizers.contains(&"kubernetes".to_string()) {
-                info!("Removing kubernetes finalizer from namespace {}", name);
-                let key = build_key("namespaces", None, name);
-                let mut ns: Namespace = self.storage.get(&key).await?;
-                if let Some(ref mut fins) = ns.metadata.finalizers {
-                    fins.retain(|f| f != "kubernetes");
-                }
-
-                // If no finalizers remain, the namespace can be fully deleted
-                let no_finalizers = ns.metadata.finalizers.as_ref().is_none_or(|f| f.is_empty());
-
-                if no_finalizers {
-                    // Delete the namespace from storage
-                    info!(
-                        "All finalizers removed, deleting namespace {} from storage",
-                        name
-                    );
-                    match self.storage.delete(&key).await {
-                        Ok(_) => {
-                            info!("Namespace {} fully deleted", name);
-                            return Ok(());
-                        }
-                        Err(e) => {
-                            warn!("Failed to delete namespace {}: {}", name, e);
-                            // Fall through to just update
-                        }
-                    }
-                }
-
-                // Update with finalizer removed
-                let _ = self.storage.update(&key, &ns).await;
-            }
+        let key = build_key("namespaces", None, name);
+        let mut ns: Namespace = self.storage.get(&key).await?;
+        let spec_finalizers = ns.spec.as_mut().and_then(|s| s.finalizers.as_mut());
+        let mut changed = false;
+        if let Some(finalizers) = spec_finalizers {
+            let before = finalizers.len();
+            finalizers.retain(|f| f != "kubernetes");
+            changed |= finalizers.len() != before;
+        }
+        // Migrate namespaces created by older servers that used metadata.
+        if let Some(finalizers) = ns.metadata.finalizers.as_mut() {
+            let before = finalizers.len();
+            finalizers.retain(|f| f != "kubernetes");
+            changed |= finalizers.len() != before;
         }
 
-        info!("Namespace {} finalization complete", name);
+        if changed {
+            ns = self.storage.update(&key, &ns).await?;
+        }
+        let spec_empty = ns
+            .spec
+            .as_ref()
+            .and_then(|s| s.finalizers.as_ref())
+            .is_none_or(Vec::is_empty);
+        if spec_empty && !ns.metadata.has_finalizers() {
+            self.storage.delete(&key).await?;
+            info!("Namespace {} finalization complete", name);
+        }
         Ok(())
     }
 
@@ -635,8 +703,7 @@ impl<S: Storage + 'static> NamespaceController<S> {
         let prefix = build_prefix(resource_type, Some(namespace));
 
         // List all resources
-        let resources: Vec<serde_json::Value> =
-            self.storage.list(&prefix).await.unwrap_or_default();
+        let resources: Vec<serde_json::Value> = self.storage.list(&prefix).await?;
 
         if resources.is_empty() {
             return Ok(false);
@@ -656,34 +723,6 @@ impl<S: Storage + 'static> NamespaceController<S> {
             if let Some(metadata) = resource.get("metadata") {
                 if let Some(name) = metadata.get("name").and_then(|n| n.as_str()) {
                     let key = build_key(resource_type, Some(namespace), name);
-
-                    // For pods: terminal pods (Succeeded/Failed) should be hard-deleted
-                    // from storage regardless of finalizers. They are already done
-                    // executing and will never process their finalizers. Leaving them
-                    // in storage blocks namespace deletion indefinitely.
-                    if resource_type == "pods" {
-                        let phase = resource.pointer("/status/phase").and_then(|p| p.as_str());
-                        if matches!(phase, Some("Succeeded") | Some("Failed")) {
-                            match self.storage.delete(&key).await {
-                                Ok(_) => {
-                                    debug!(
-                                        "Hard-deleted terminal pod {}/{} (phase: {})",
-                                        namespace,
-                                        name,
-                                        phase.unwrap_or("unknown")
-                                    );
-                                }
-                                Err(rusternetes_common::Error::NotFound(_)) => {}
-                                Err(e) => {
-                                    warn!(
-                                        "Failed to delete terminal pod {}/{}: {}",
-                                        namespace, name, e
-                                    );
-                                }
-                            }
-                            continue;
-                        }
-                    }
 
                     // Check if the resource has finalizers
                     let has_finalizers = metadata
@@ -769,15 +808,20 @@ impl<S: Storage + 'static> NamespaceController<S> {
             "events",
             "horizontalpodautoscalers",
             "leases",
+            "resourceclaims",
+            "resourceclaimtemplates",
             "controllerrevisions",
             "podtemplates",
+            "csistoragecapacities",
         ];
         let mut total = 0;
 
-        for resource_type in resource_types {
+        for resource_type in resource_types
+            .into_iter()
+            .chain(self.extra_namespaced_resources.iter().map(String::as_str))
+        {
             let prefix = build_prefix(resource_type, Some(namespace));
-            let resources: Vec<serde_json::Value> =
-                self.storage.list(&prefix).await.unwrap_or_default();
+            let resources: Vec<serde_json::Value> = self.storage.list(&prefix).await?;
             total += resources.len();
         }
 
@@ -806,6 +850,48 @@ impl<S: Storage + 'static> NamespaceController<S> {
 mod tests {
     use super::*;
     use rusternetes_storage::memory::MemoryStorage;
+
+    #[tokio::test]
+    async fn publisher_restores_malformed_and_deleted_maps_in_active_namespaces() {
+        let storage = Arc::new(MemoryStorage::new());
+        let mut controller = NamespaceController::new(storage.clone());
+        controller.root_ca = Some("configured CA".into());
+        let active = Namespace::new("active");
+        let mut terminating = Namespace::new("terminating");
+        terminating.status.as_mut().unwrap().phase = Some(Phase::Terminating);
+        storage
+            .create("/registry/namespaces/active", &active)
+            .await
+            .unwrap();
+        storage
+            .create("/registry/namespaces/terminating", &terminating)
+            .await
+            .unwrap();
+
+        controller.publish_root_cas().await.unwrap();
+
+        let key = "/registry/configmaps/active/kube-root-ca.crt";
+        let mut cm = storage.get::<ConfigMap>(key).await.unwrap();
+        assert_eq!(cm.data.as_ref().unwrap()["ca.crt"], "configured CA");
+
+        cm.data.as_mut().unwrap().insert("ca.crt".into(), "".into());
+        storage.update(key, &cm).await.unwrap();
+        controller.publish_root_cas().await.unwrap();
+        assert_eq!(
+            storage.get::<ConfigMap>(key).await.unwrap().data.unwrap()["ca.crt"],
+            "configured CA"
+        );
+
+        storage.delete(key).await.unwrap();
+        controller.publish_root_cas().await.unwrap();
+        let recreated = storage.get::<ConfigMap>(key).await.unwrap();
+        assert_ne!(cm.metadata.uid, recreated.metadata.uid);
+        assert_eq!(recreated.data.unwrap()["ca.crt"], "configured CA");
+        assert!(storage
+            .get::<ConfigMap>("/registry/configmaps/terminating/kube-root-ca.crt")
+            .await
+            .is_err());
+    }
 
     #[test]
     fn test_namespace_resource_types() {
@@ -901,6 +987,46 @@ mod tests {
             "ContentFailure should be False when no finalizers"
         );
         assert_eq!(content_failure.reason.as_deref(), Some("ContentDeleted"));
+    }
+
+    #[tokio::test]
+    async fn finalization_includes_registered_collections() {
+        let storage = Arc::new(MemoryStorage::new());
+        let controller = NamespaceController::new(storage.clone())
+            .with_extra_namespaced_resources(vec!["widgets".into()]);
+        let mut ns = Namespace::new("demo");
+        ns.metadata.deletion_timestamp = Some(Utc::now());
+        ns.metadata.finalizers = Some(vec!["kubernetes".into()]);
+        storage
+            .create("/registry/namespaces/demo", &ns)
+            .await
+            .unwrap();
+        let key = "/registry/widgets/demo/one";
+        let widget =
+            serde_json::json!({"metadata":{"name":"one","finalizers":["example.io/cleanup"]}});
+        storage.create(key, &widget).await.unwrap();
+
+        controller.finalize_namespace(&ns).await.unwrap();
+        let pending: serde_json::Value = storage.get(key).await.unwrap();
+        assert!(pending["metadata"]["deletionTimestamp"].is_string());
+        assert_eq!(
+            controller.count_remaining_resources("demo").await.unwrap(),
+            1
+        );
+        assert!(storage
+            .get::<Namespace>("/registry/namespaces/demo")
+            .await
+            .is_ok());
+
+        storage
+            .update(key, &serde_json::json!({"metadata":{"name":"one"}}))
+            .await
+            .unwrap();
+        controller.finalize_namespace(&ns).await.unwrap();
+        assert!(matches!(
+            storage.get::<serde_json::Value>(key).await,
+            Err(rusternetes_common::Error::NotFound(_))
+        ));
     }
 
     #[tokio::test]
@@ -1079,40 +1205,64 @@ mod tests {
             "ConfigMap should still exist after first reconcile (pods processed first)"
         );
 
-        // Second reconcile should delete the configmap
+        // Repeated reconciliation must not bypass the Pod's finalizer.
         let ns_for_second = storage.get::<Namespace>(&ns_key).await.unwrap();
         controller.finalize_namespace(&ns_for_second).await.unwrap();
+        assert!(storage.get::<serde_json::Value>(&cm_key).await.is_ok());
+        let conditions = ns_for_second.status.unwrap().conditions.unwrap();
+        for condition in [
+            "NamespaceDeletionContentFailure",
+            "NamespaceFinalizersRemaining",
+        ] {
+            assert!(conditions
+                .iter()
+                .any(|c| c.condition_type == condition && c.status == "True"));
+        }
+
+        let mut pod_after = pod_after;
+        pod_after["metadata"]["finalizers"] = serde_json::json!([]);
+        storage.update(&pod_key, &pod_after).await.unwrap();
+        let ns_for_third = storage.get::<Namespace>(&ns_key).await.unwrap();
+        controller.finalize_namespace(&ns_for_third).await.unwrap();
         let cm_result = storage.get::<serde_json::Value>(&cm_key).await;
         assert!(
             cm_result.is_err(),
-            "ConfigMap without finalizer should be deleted after second reconcile"
+            "ConfigMap should be deleted after the Pod finalizer is removed"
         );
+        assert!(storage.get::<Namespace>(&ns_key).await.is_err());
+    }
 
-        // The namespace should have NamespaceDeletionContentFailure condition set to True
-        // because the pod's finalizer prevents full cleanup
-        let updated_ns: Namespace = storage.get(&ns_key).await.unwrap();
-        let conditions = updated_ns
-            .status
-            .as_ref()
-            .and_then(|s| s.conditions.as_ref())
-            .expect("Namespace should have conditions");
+    #[tokio::test]
+    async fn namespace_keeps_custom_spec_and_metadata_finalizers_after_cleanup() {
+        let storage = Arc::new(MemoryStorage::new());
+        let controller = NamespaceController::new(storage.clone());
+        let key = "/registry/namespaces/keep-finalizers";
+        let mut ns = Namespace::new("keep-finalizers");
+        ns.metadata.deletion_timestamp = Some(Utc::now());
+        ns.metadata.finalizers = Some(vec!["test.example.com/metadata".into()]);
+        ns.spec = Some(rusternetes_common::resources::namespace::NamespaceSpec {
+            finalizers: Some(vec!["kubernetes".into(), "test.example.com/spec".into()]),
+        });
+        storage.create(key, &ns).await.unwrap();
 
-        let content_failure = conditions
-            .iter()
-            .find(|c| c.condition_type == "NamespaceDeletionContentFailure")
-            .expect("Should have NamespaceDeletionContentFailure condition");
+        controller.finalize_namespace(&ns).await.unwrap();
+        let ns: Namespace = storage.get(key).await.unwrap();
+        controller.finalize_namespace(&ns).await.unwrap();
+        let mut ns: Namespace = storage.get(key).await.unwrap();
+
         assert_eq!(
-            content_failure.status, "True",
-            "NamespaceDeletionContentFailure should be True when pod has finalizer"
+            ns.spec.as_ref().unwrap().finalizers.as_ref().unwrap(),
+            &["test.example.com/spec"]
+        );
+        assert_eq!(
+            ns.metadata.finalizers.as_ref().unwrap(),
+            &["test.example.com/metadata"]
         );
 
-        let finalizers_remaining = conditions
-            .iter()
-            .find(|c| c.condition_type == "NamespaceFinalizersRemaining")
-            .expect("Should have NamespaceFinalizersRemaining condition");
-        assert_eq!(
-            finalizers_remaining.status, "True",
-            "NamespaceFinalizersRemaining should be True when pod has finalizer"
-        );
+        ns.spec = None;
+        ns.metadata.finalizers = None;
+        let ns = storage.update(key, &ns).await.unwrap();
+        controller.finalize_namespace(&ns).await.unwrap();
+        assert!(storage.get::<Namespace>(key).await.is_err());
     }
 }

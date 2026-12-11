@@ -187,6 +187,10 @@ impl<S: Storage + 'static> EndpointsController<S> {
                         queue.requeue_rate_limited(key.clone()).await;
                     }
                 },
+                Err(rusternetes_common::Error::NotFound(_)) => {
+                    self.cleanup_deleted_service_endpoints(ns, name).await;
+                    queue.forget(&key).await;
+                }
                 Err(_) => {
                     queue.forget(&key).await;
                 }
@@ -315,6 +319,20 @@ impl<S: Storage + 'static> EndpointsController<S> {
             subsets,
         };
 
+        let service_key = build_key("services", Some(namespace), service_name);
+        match self.storage.get::<Service>(&service_key).await {
+            Ok(current_svc)
+                if current_svc.metadata.uid == service.metadata.uid
+                    && current_svc.metadata.deletion_timestamp.is_none() => {}
+            _ => {
+                debug!(
+                    "Service {}/{} was deleted or replaced during reconcile, skipping endpoints write",
+                    namespace, service_name
+                );
+                return Ok(());
+            }
+        }
+
         let endpoints_key = build_key("endpoints", Some(namespace), service_name);
         // Check if existing endpoints match — skip write if nothing changed
         if let Ok(existing) = self.storage.get::<Endpoints>(&endpoints_key).await {
@@ -346,6 +364,24 @@ impl<S: Storage + 'static> EndpointsController<S> {
         );
 
         Ok(())
+    }
+
+    async fn cleanup_deleted_service_endpoints(&self, ns: &str, name: &str) {
+        let endpoints_key = build_key("endpoints", Some(ns), name);
+        if let Ok(existing) = self.storage.get::<Endpoints>(&endpoints_key).await {
+            let owned_by_service = existing
+                .metadata
+                .owner_references
+                .as_ref()
+                .is_some_and(|refs| refs.iter().any(|r| r.kind == "Service"));
+            if owned_by_service {
+                let _ = self.storage.delete(&endpoints_key).await;
+                debug!(
+                    "Deleted Service-owned Endpoints {}/{} after Service deletion",
+                    ns, name
+                );
+            }
+        }
     }
 
     /// Check if a pod matches the service selector
@@ -1284,6 +1320,88 @@ mod tests {
         assert_eq!(
             addr_no_subdomain.hostname, None,
             "EndpointAddress should NOT have hostname when pod has no subdomain"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_cleanup_deleted_service_endpoints_deletes_service_owned_and_preserves_manual() {
+        use rusternetes_common::resources::{Service, ServicePort, ServiceSpec};
+
+        let storage = Arc::new(MemoryStorage::new());
+        let controller = EndpointsController::new(storage.clone());
+
+        let mut svc_meta = rusternetes_common::types::ObjectMeta::new("example-empty-selector")
+            .with_namespace("default");
+        svc_meta.uid = "svc-uid-1".to_string();
+        let service = Service {
+            type_meta: rusternetes_common::types::TypeMeta {
+                kind: "Service".to_string(),
+                api_version: "v1".to_string(),
+            },
+            metadata: svc_meta,
+            spec: ServiceSpec {
+                selector: Some(HashMap::from([(
+                    "does-not-match-anything".to_string(),
+                    "true".to_string(),
+                )])),
+                ports: vec![ServicePort {
+                    name: Some("example".to_string()),
+                    port: 80,
+                    target_port: None,
+                    protocol: Some("TCP".to_string()),
+                    node_port: None,
+                    app_protocol: None,
+                }],
+                ..Default::default()
+            },
+            status: None,
+        };
+
+        let svc_key = build_key("services", Some("default"), "example-empty-selector");
+        storage.create(&svc_key, &service).await.unwrap();
+        controller.reconcile_service(&service).await.unwrap();
+
+        let ep_key = build_key("endpoints", Some("default"), "example-empty-selector");
+        assert!(storage.get::<Endpoints>(&ep_key).await.is_ok());
+
+        // Delete the Service and trigger cleanup as worker does on NotFound.
+        storage.delete(&svc_key).await.unwrap();
+        controller
+            .cleanup_deleted_service_endpoints("default", "example-empty-selector")
+            .await;
+
+        assert!(
+            storage.get::<Endpoints>(&ep_key).await.is_err(),
+            "Service-owned Endpoints should be deleted immediately when Service is deleted"
+        );
+
+        // Concurrent reconcile for the already-deleted Service must NOT recreate Endpoints.
+        controller.reconcile_service(&service).await.unwrap();
+        assert!(
+            storage.get::<Endpoints>(&ep_key).await.is_err(),
+            "In-flight reconcile must not recreate Endpoints for a deleted Service"
+        );
+
+        // Manually created unowned Endpoints must NOT be deleted by cleanup.
+        let manual_ep = Endpoints {
+            type_meta: rusternetes_common::types::TypeMeta {
+                kind: "Endpoints".to_string(),
+                api_version: "v1".to_string(),
+            },
+            metadata: rusternetes_common::types::ObjectMeta::new("manual-ep")
+                .with_namespace("default"),
+            subsets: vec![],
+        };
+        let manual_key = build_key("endpoints", Some("default"), "manual-ep");
+        storage.create(&manual_key, &manual_ep).await.unwrap();
+
+        controller
+            .cleanup_deleted_service_endpoints("default", "manual-ep")
+            .await;
+
+        assert!(
+            storage.get::<Endpoints>(&manual_key).await.is_ok(),
+            "Manually created Endpoints without Service ownerReference must be preserved"
         );
     }
 }

@@ -37,6 +37,9 @@ redb = [
     "rusternetes-kube-proxy/redb",
     "dep:tunnr-etcd",
 ]
+# Daemonless youki container backend for the embedded kubelet (Linux, root,
+# cgroup v2).
+youki = ["rusternetes-kubelet/youki"]
 
 [dependencies]
 rusternetes-api-server = { path = "../api-server" }
@@ -51,5 +54,22 @@ clap.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml.workspace = true
+reqwest.workspace = true
+base64.workspace = true
+axum.workspace = true
+axum-server = { version = "0.7", features = ["tls-rustls"] }
+rustls.workspace = true
+rustls-pemfile = "2.1"
+sha2 = "0.11"
+tempfile = "3"
+async-trait.workspace = true
+futures.workspace = true
 # With `redb`: serve the embedded store to other nodes as etcd v3 (--serve-etcd).
 tunnr-etcd = { version = "0.2", optional = true, features = ["server"] }
+
+[dev-dependencies]
+rcgen.workspace = true
+tempfile = "3"

@@ -11,7 +11,39 @@ use std::time::Duration;
 use tokio::time;
 use tracing::{debug, error, info, warn};
 
+fn rolling_update_limit(value: Option<&str>, replicas: i32) -> i32 {
+    let count = value.and_then(|value| {
+        if let Some(percent) = value.strip_suffix('%') {
+            let percent: i64 = percent.parse().ok()?;
+            let rounded = (i64::from(replicas) * percent.clamp(0, 100) + 99) / 100;
+            Some(rounded as i32)
+        } else {
+            value.parse().ok()
+        }
+    });
+    count.unwrap_or(1).max(1)
+}
+
+fn pod_available(pod: &Pod, min_ready_seconds: i32, now: chrono::DateTime<chrono::Utc>) -> bool {
+    if pod.metadata.deletion_timestamp.is_some() {
+        return false;
+    }
+    pod.status.as_ref().is_some_and(|status| {
+        status.phase == Some(Phase::Running)
+            && status.conditions.iter().flatten().any(|condition| {
+                condition.condition_type == "Ready"
+                    && condition.status == "True"
+                    && (min_ready_seconds <= 0
+                        || condition.last_transition_time.is_some_and(|t| {
+                            now.signed_duration_since(t).num_seconds()
+                                >= i64::from(min_ready_seconds)
+                        }))
+            })
+    })
+}
+
 pub struct StatefulSetController<S: Storage> {
+    admission: super::PodAdmissionPlugins<S>,
     storage: Arc<S>,
 }
 
@@ -55,7 +87,16 @@ fn with_claim_volumes(statefulset: &StatefulSet, ordinal: i32, mut spec: PodSpec
 
 impl<S: Storage + 'static> StatefulSetController<S> {
     pub fn new(storage: Arc<S>) -> Self {
-        Self { storage }
+        Self {
+            storage,
+            admission: Vec::new(),
+        }
+    }
+
+    pub fn with_admission_plugins(mut self, mut plugins: super::PodAdmissionPlugins<S>) -> Self {
+        plugins.append(&mut self.admission);
+        self.admission = plugins;
+        self
     }
 
     /// Re-read the pod, apply `mutate`, and write it back. On a resource-version
@@ -295,6 +336,10 @@ impl<S: Storage + 'static> StatefulSetController<S> {
 
         // Skip reconciliation for StatefulSets being deleted — GC handles pod cleanup
         if statefulset.metadata.is_being_deleted() {
+            return Ok(());
+        }
+
+        if super::namespace::namespace_is_terminating(self.storage.as_ref(), namespace).await? {
             return Ok(());
         }
 
@@ -655,7 +700,7 @@ impl<S: Storage + 'static> StatefulSetController<S> {
             }
         }
 
-        // Rolling update: if replica count matches but pods have old revision, delete one at a time.
+        // Rolling update: replace old revisions without spending more than the disruption budget.
         // The controller will recreate them with the new template on the next reconcile.
         // Skip if updateStrategy is OnDelete (user must manually delete pods to trigger update).
         let update_strategy = statefulset
@@ -675,83 +720,64 @@ impl<S: Storage + 'static> StatefulSetController<S> {
                 namespace, name, update_revision
             );
 
-            // Check pods in reverse order for rolling update.
-            // Only update pods with ordinal >= partition.
-            // For each pod: if it has a stale revision AND is Ready (or at least Running),
-            // delete it so it gets recreated with the new template.
-            // If the most recently deleted pod's replacement is not yet Ready, wait before
-            // deleting the next one.
-            let mut deleted_one = false;
-            for pod in statefulset_pods.iter().rev() {
-                let ordinal = pod
-                    .metadata
-                    .name
-                    .rsplit_once('-')
-                    .and_then(|(_, idx)| idx.parse::<i32>().ok())
-                    .unwrap_or(0);
-
-                // Only update pods with ordinal >= partition
-                if ordinal < partition {
-                    continue;
-                }
-
-                let pod_revision = pod
+            let configured_limit = statefulset
+                .spec
+                .update_strategy
+                .as_ref()
+                .and_then(|s| s.rolling_update.as_ref())
+                .and_then(|r| r.max_unavailable.as_deref());
+            let limit = rolling_update_limit(configured_limit, desired_replicas);
+            let now = chrono::Utc::now();
+            let min_ready = statefulset.spec.min_ready_seconds.unwrap_or_default();
+            let targets: Vec<_> = statefulset_pods
+                .iter()
+                .rev()
+                .filter_map(|pod| {
+                    let ordinal: i32 = pod.metadata.name.rsplit_once('-')?.1.parse().ok()?;
+                    (partition..desired_replicas)
+                        .contains(&ordinal)
+                        .then(|| (pod, pod_available(pod, min_ready, now)))
+                })
+                .collect();
+            let unavailable = targets.iter().filter(|(_, available)| !available).count() as i32;
+            let mut remaining = (limit - unavailable).max(0);
+            let mut update = Vec::new();
+            for (pod, available) in targets {
+                let stale = pod
                     .metadata
                     .labels
                     .as_ref()
-                    .and_then(|l| l.get("controller-revision-hash"))
-                    .map(|s| s.as_str())
-                    .unwrap_or("");
-                debug!(
-                    "StatefulSet {}/{}: pod {} revision={} vs update_revision={}",
-                    namespace, name, pod.metadata.name, pod_revision, update_revision
-                );
-                if pod_revision != update_revision {
-                    // Check if this pod is at least Running or Ready — don't delete pods
-                    // that haven't even started yet (prevents cascading deletions during initial creation)
-                    let pod_phase = pod.status.as_ref().and_then(|s| s.phase.as_ref());
-                    let pod_is_active =
-                        matches!(pod_phase, Some(Phase::Running) | Some(Phase::Pending));
-                    let pod_is_ready = pod
-                        .status
-                        .as_ref()
-                        .and_then(|s| s.conditions.as_ref())
-                        .map(|c| {
-                            c.iter()
-                                .any(|cond| cond.condition_type == "Ready" && cond.status == "True")
-                        })
-                        .unwrap_or(false);
-
-                    // Delete pods with stale revision using graceful termination
-                    // (set deletionTimestamp instead of direct delete, so the kubelet
-                    // can perform cleanup and the pod gets properly recreated).
-                    // Empty revision means newly created — skip those.
-                    if !pod_revision.is_empty() && (pod_is_ready || pod_is_active) {
-                        let pod_key = format!("/registry/pods/{}/{}", namespace, pod.metadata.name);
-                        if pod.metadata.deletion_timestamp.is_none() {
-                            self.update_pod_with_retry(&pod_key, |p| {
-                                if p.metadata.deletion_timestamp.is_some() {
-                                    return;
-                                }
-                                p.metadata.deletion_timestamp = Some(chrono::Utc::now());
-                                p.metadata.deletion_grace_period_seconds = p
-                                    .spec
-                                    .as_ref()
-                                    .and_then(|s| s.termination_grace_period_seconds)
-                                    .or(Some(30));
-                            })
-                            .await;
-                            info!(
-                                "Rolling update: set deletionTimestamp on pod {} (old revision {}, update revision {})",
-                                pod.metadata.name, pod_revision, update_revision
-                            );
-                        }
-                        deleted_one = true;
-                        break; // Delete one at a time for OrderedReady rolling updates
-                    }
+                    .and_then(|labels| labels.get("controller-revision-hash"))
+                    .is_some_and(|revision| revision != &update_revision);
+                if !stale || pod.metadata.deletion_timestamp.is_some() {
+                    continue;
+                }
+                if !available && !is_ordered_ready {
+                    // Replacing an already unavailable pod does not cause another outage.
+                    update.push((false, pod));
+                } else if remaining > 0 {
+                    update.push((true, pod));
+                    remaining -= 1;
                 }
             }
-            let _ = deleted_one;
+
+            update.sort_by_key(|(spends_budget, _)| *spends_budget);
+            for (_, pod) in update {
+                let key = build_key("pods", Some(namespace), &pod.metadata.name);
+                self.update_pod_with_retry(&key, |current| {
+                    if current.metadata.uid == pod.metadata.uid
+                        && current.metadata.deletion_timestamp.is_none()
+                    {
+                        current.metadata.deletion_timestamp = Some(now);
+                        current.metadata.deletion_grace_period_seconds = current
+                            .spec
+                            .as_ref()
+                            .and_then(|s| s.termination_grace_period_seconds)
+                            .or(Some(30));
+                    }
+                })
+                .await;
+            }
         }
 
         // Re-fetch and recount pods after create/delete operations to get accurate status
@@ -832,8 +858,12 @@ impl<S: Storage + 'static> StatefulSetController<S> {
             .iter()
             .filter(|p| is_ready(p))
             .count() as i32;
-        // availableReplicas = same as ready for now (minReadySeconds=0 default)
-        let final_available_pods = final_ready_pods;
+        let now = chrono::Utc::now();
+        let min_ready = statefulset.spec.min_ready_seconds.unwrap_or_default();
+        let final_available_pods = statefulset_pods_after
+            .iter()
+            .filter(|p| pod_available(p, min_ready, now))
+            .count() as i32;
 
         // Generate a revision hash from the current pod template spec
         let update_revision = Self::compute_revision(&statefulset.spec.template);
@@ -1153,7 +1183,7 @@ impl<S: Storage + 'static> StatefulSetController<S> {
             }
         }
 
-        let pod = Pod {
+        let mut pod = Pod {
             type_meta: rusternetes_common::types::TypeMeta {
                 kind: "Pod".to_string(),
                 api_version: "v1".to_string(),
@@ -1184,6 +1214,8 @@ impl<S: Storage + 'static> StatefulSetController<S> {
                 start_time: None,
             }),
         };
+
+        super::admit_pod(&self.admission, &*self.storage, &mut pod).await?;
 
         // Check ResourceQuota before creating pod
         super::check_resource_quota(&*self.storage, namespace).await?;
@@ -1242,7 +1274,7 @@ impl<S: Storage + 'static> StatefulSetController<S> {
             }
         }
 
-        let pod = Pod {
+        let mut pod = Pod {
             type_meta: rusternetes_common::types::TypeMeta {
                 kind: "Pod".to_string(),
                 api_version: "v1".to_string(),
@@ -1274,6 +1306,7 @@ impl<S: Storage + 'static> StatefulSetController<S> {
             }),
         };
 
+        super::admit_pod(&self.admission, &*self.storage, &mut pod).await?;
         super::check_resource_quota(&*self.storage, namespace).await?;
 
         let key = format!("/registry/pods/{}/{}", namespace, pod_name);
@@ -1492,6 +1525,44 @@ mod tests {
                 let _ = storage.delete(&key).await;
             }
         }
+    }
+
+    #[tokio::test]
+    async fn parallel_rolling_update_replaces_stuck_old_pod_without_spending_budget() {
+        use rusternetes_common::resources::workloads::{
+            RollingUpdateStatefulSetStrategy, StatefulSetUpdateStrategy,
+        };
+
+        let storage = Arc::new(MemoryStorage::new());
+        let controller = StatefulSetController::new(storage.clone());
+        let key = "/registry/statefulsets/default/web";
+        let mut set = make_statefulset("web", "default", 3, "old");
+        set.spec.update_strategy = Some(StatefulSetUpdateStrategy {
+            strategy_type: Some("RollingUpdate".into()),
+            rolling_update: Some(RollingUpdateStatefulSetStrategy {
+                partition: None,
+                max_unavailable: Some("33%".into()),
+            }),
+        });
+        storage.create(key, &set).await.unwrap();
+
+        controller.reconcile_all().await.unwrap();
+        make_pod_ready(&storage, "default", "web-1").await;
+        make_pod_ready(&storage, "default", "web-2").await;
+
+        let mut set: StatefulSet = storage.get(key).await.unwrap();
+        set.spec.template.spec.containers[0].image = "new".into();
+        storage.update(key, &set).await.unwrap();
+        controller.reconcile_all().await.unwrap();
+
+        let pods: Vec<Pod> = storage.list("/registry/pods/default/").await.unwrap();
+        let updating: Vec<_> = pods
+            .iter()
+            .filter(|p| p.metadata.deletion_timestamp.is_some())
+            .map(|p| p.metadata.name.as_str())
+            .collect();
+        assert_eq!(updating, ["web-0"]);
+        assert_eq!(rolling_update_limit(Some("50%"), 3), 2);
     }
 
     /// During a rolling update, currentRevision != updateRevision.

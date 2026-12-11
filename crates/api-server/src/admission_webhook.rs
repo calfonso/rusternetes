@@ -223,55 +223,61 @@ impl AdmissionWebhookClient {
             rusternetes_common::Error::Network(format!("Failed to create HTTP client: {}", e))
         })?;
 
-        let response = client.post(url).json(review).send().await.map_err(|e| {
-            // Build full error cause chain for diagnostics
-            let mut causes = Vec::new();
-            let mut source: Option<&dyn StdError> = StdError::source(&e);
-            while let Some(cause) = source {
-                causes.push(format!("{}", cause));
-                source = cause.source();
-            }
-            let detail = if e.is_connect() {
-                "connection refused/failed"
-            } else if e.is_timeout() {
-                "timeout"
-            } else if e.is_request() {
-                "request error"
-            } else {
-                "unknown"
-            };
-            let cause_chain = if causes.is_empty() {
-                String::new()
-            } else {
-                format!(" causes=[{}]", causes.join(" -> "))
-            };
-            error!(
-                "Webhook call to {} failed: {} ({}){}",
-                url, e, detail, cause_chain
-            );
-            // Include cause chain so errors like "deadline has elapsed" are visible to clients.
-            // K8s Go context timeout produces "context deadline exceeded" — tests check for
-            // the word "deadline". Reqwest produces "operation timed out" for timeouts and
-            // "deadline has elapsed" for connect timeouts. Normalize to include "deadline".
-            let cause_str = causes.join(": ");
-            let normalized_causes = if e.is_timeout() || cause_str.contains("timed out") {
-                if cause_str.contains("deadline") {
-                    cause_str
-                } else {
-                    format!("{}: context deadline exceeded", cause_str)
+        let response = client
+            .post(url)
+            .header(reqwest::header::ACCEPT, "application/json")
+            .json(review)
+            .send()
+            .await
+            .map_err(|e| {
+                // Build full error cause chain for diagnostics
+                let mut causes = Vec::new();
+                let mut source: Option<&dyn StdError> = StdError::source(&e);
+                while let Some(cause) = source {
+                    causes.push(format!("{}", cause));
+                    source = cause.source();
                 }
-            } else {
-                cause_str
-            };
-            let full_error = if causes.is_empty() && !e.is_timeout() {
-                format!("failed to call webhook: {}", e)
-            } else if causes.is_empty() {
-                format!("failed to call webhook: {}: context deadline exceeded", e)
-            } else {
-                format!("failed to call webhook: {} ({})", e, normalized_causes)
-            };
-            rusternetes_common::Error::Internal(full_error)
-        })?;
+                let detail = if e.is_connect() {
+                    "connection refused/failed"
+                } else if e.is_timeout() {
+                    "timeout"
+                } else if e.is_request() {
+                    "request error"
+                } else {
+                    "unknown"
+                };
+                let cause_chain = if causes.is_empty() {
+                    String::new()
+                } else {
+                    format!(" causes=[{}]", causes.join(" -> "))
+                };
+                error!(
+                    "Webhook call to {} failed: {} ({}){}",
+                    url, e, detail, cause_chain
+                );
+                // Include cause chain so errors like "deadline has elapsed" are visible to clients.
+                // K8s Go context timeout produces "context deadline exceeded" — tests check for
+                // the word "deadline". Reqwest produces "operation timed out" for timeouts and
+                // "deadline has elapsed" for connect timeouts. Normalize to include "deadline".
+                let cause_str = causes.join(": ");
+                let normalized_causes = if e.is_timeout() || cause_str.contains("timed out") {
+                    if cause_str.contains("deadline") {
+                        cause_str
+                    } else {
+                        format!("{}: context deadline exceeded", cause_str)
+                    }
+                } else {
+                    cause_str
+                };
+                let full_error = if causes.is_empty() && !e.is_timeout() {
+                    format!("failed to call webhook: {}", e)
+                } else if causes.is_empty() {
+                    format!("failed to call webhook: {}: context deadline exceeded", e)
+                } else {
+                    format!("failed to call webhook: {} ({})", e, normalized_causes)
+                };
+                rusternetes_common::Error::Internal(full_error)
+            })?;
 
         if !response.status().is_success() {
             return Err(rusternetes_common::Error::Network(format!(
@@ -383,7 +389,7 @@ impl AdmissionWebhookClient {
     /// Resolve a K8s service URL to an endpoint IP.
     /// The API server can't resolve .svc DNS names — look up the service's
     /// endpoint IPs from storage instead.
-    async fn resolve_service_url<S2: Storage>(url: &str, storage: &Arc<S2>) -> String {
+    pub(crate) async fn resolve_service_url<S2: Storage>(url: &str, storage: &Arc<S2>) -> String {
         // Parse service name and namespace from URL like https://name.ns.svc:port/path
         let url_without_scheme = url
             .strip_prefix("https://")
@@ -992,13 +998,35 @@ impl<S: Storage> AdmissionWebhookManager<S> {
         user_info: &UserInfo,
         dry_run: bool,
     ) -> Result<(AdmissionResponse, Option<Value>)> {
-        // K8s exempts webhook configuration objects from admission webhooks.
+        // K8s exempts webhook and policy configuration objects from admission mutations.
         // K8s ref: staging/src/k8s.io/apiserver/pkg/admission/plugin/webhook/predicates/rules/rules.go
         if gvr.resource == "validatingwebhookconfigurations"
             || gvr.resource == "mutatingwebhookconfigurations"
+            || gvr.resource == "validatingadmissionpolicies"
+            || gvr.resource == "validatingadmissionpolicybindings"
+            || gvr.resource == "mutatingadmissionpolicies"
+            || gvr.resource == "mutatingadmissionpolicybindings"
         {
             return Ok((AdmissionResponse::Allow, object));
         }
+
+        // Run MutatingAdmissionPolicy CEL mutations first (K8s 1.37 GA, KEP-3962).
+        let (map_response, mutated_by_policy) = self
+            .run_mutating_admission_policies(
+                operation,
+                gvk,
+                gvr,
+                namespace,
+                name,
+                object,
+                old_object.as_ref(),
+                user_info,
+            )
+            .await?;
+        if let AdmissionResponse::Deny(reason) = map_response {
+            return Ok((AdmissionResponse::Deny(reason), mutated_by_policy));
+        }
+        object = mutated_by_policy;
 
         // Load all MutatingWebhookConfigurations
         let configs: Vec<MutatingWebhookConfiguration> = self
@@ -1641,12 +1669,129 @@ impl<S: Storage> AdmissionWebhookManager<S> {
             res_match && sub_match
         });
 
-        if !resource_matched {
-            return false;
-        }
-
-        true
+        resource_matched
     }
+}
+
+/// Extract `/metadata/labels` from a JSON object as a String->String map.
+fn extract_labels_map(obj: &Value) -> std::collections::HashMap<String, String> {
+    obj.pointer("/metadata/labels")
+        .and_then(|l| l.as_object())
+        .map(|labels_obj| {
+            labels_obj
+                .iter()
+                .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Evaluate a JSON LabelSelector (`matchLabels` + `matchExpressions`) against a label map.
+fn label_selector_json_matches(
+    selector: &Value,
+    labels: &std::collections::HashMap<String, String>,
+) -> bool {
+    if let Some(match_labels) = selector.get("matchLabels").and_then(|m| m.as_object()) {
+        for (k, v) in match_labels {
+            if labels.get(k).map(|s| s.as_str()) != v.as_str() {
+                return false;
+            }
+        }
+    }
+
+    if let Some(match_exprs) = selector.get("matchExpressions").and_then(|m| m.as_array()) {
+        for expr in match_exprs {
+            let key = expr.get("key").and_then(|k| k.as_str()).unwrap_or("");
+            let op = expr.get("operator").and_then(|o| o.as_str()).unwrap_or("");
+            let values: Vec<&str> = expr
+                .get("values")
+                .and_then(|vs| vs.as_array())
+                .map(|arr| arr.iter().filter_map(|v| v.as_str()).collect())
+                .unwrap_or_default();
+            let val = labels.get(key).map(|s| s.as_str());
+            let ok = match op {
+                "In" => val.is_some_and(|v| values.contains(&v)),
+                "NotIn" => val.is_none_or(|v| !values.contains(&v)),
+                "Exists" => val.is_some(),
+                "DoesNotExist" => val.is_none(),
+                _ => true,
+            };
+            if !ok {
+                return false;
+            }
+        }
+    }
+
+    true
+}
+
+/// Return the K8s strategic/SSA list-map merge key for well-known array fields.
+fn list_map_merge_key(field_name: &str) -> Option<&'static str> {
+    match field_name {
+        "containers"
+        | "initContainers"
+        | "ephemeralContainers"
+        | "volumes"
+        | "env"
+        | "imagePullSecrets" => Some("name"),
+        "volumeMounts" => Some("mountPath"),
+        "volumeDevices" => Some("devicePath"),
+        "ports" => Some("containerPort"),
+        "conditions" => Some("type"),
+        _ => None,
+    }
+}
+
+/// Deep-merge an ApplyConfiguration JSON patch into the target object.
+/// Objects merge recursively; K8s associative lists (containers, initContainers,
+/// volumes, env, volumeMounts, ports, conditions, etc.) merge by key; other
+/// arrays and scalar values replace the target field.
+fn deep_merge_apply_configuration(target: &mut Value, patch: &Value) {
+    match (target, patch) {
+        (Value::Object(target_map), Value::Object(patch_map)) => {
+            for (k, v) in patch_map {
+                if v.is_null() {
+                    target_map.remove(k);
+                } else if let Some(existing) = target_map.get_mut(k) {
+                    if let (Some(merge_key), Some(target_arr), Some(patch_arr)) =
+                        (list_map_merge_key(k), existing.as_array_mut(), v.as_array())
+                    {
+                        merge_associative_list(target_arr, patch_arr, merge_key);
+                    } else {
+                        deep_merge_apply_configuration(existing, v);
+                    }
+                } else {
+                    target_map.insert(k.clone(), v.clone());
+                }
+            }
+        }
+        (target_slot, patch_val) => {
+            *target_slot = patch_val.clone();
+        }
+    }
+}
+
+fn merge_associative_list(target_arr: &mut Vec<Value>, patch_arr: &[Value], merge_key: &str) {
+    for patch_item in patch_arr {
+        let Some(patch_key_val) = patch_item.get(merge_key) else {
+            target_arr.push(patch_item.clone());
+            continue;
+        };
+
+        if let Some(existing_item) = target_arr
+            .iter_mut()
+            .find(|item| item.get(merge_key) == Some(patch_key_val))
+        {
+            deep_merge_apply_configuration(existing_item, patch_item);
+        } else {
+            target_arr.push(patch_item.clone());
+        }
+    }
+}
+
+/// Unescape an RFC 6901 JSON Pointer reference token (`~1` -> `/`, `~0` -> `~`).
+fn unescape_json_pointer_token(token: &str) -> String {
+    token.replace("~1", "/").replace("~0", "~")
 }
 
 /// Apply a single JSON patch operation to an object
@@ -1676,61 +1821,138 @@ fn apply_json_patch(object: &mut Value, patch: &PatchOperation) -> Result<()> {
     Ok(())
 }
 
-/// Apply JSON pointer add operation
-fn apply_json_pointer_add(object: &mut Value, path: &str, value: Value) -> Result<()> {
-    let parts: Vec<&str> = path.trim_start_matches('/').split('/').collect();
+/// Navigate to the parent container referenced by an RFC 6901 JSON Pointer.
+fn descend_json_pointer<'a>(
+    mut current: &'a mut Value,
+    parts: &[String],
+    full_path: &str,
+) -> Result<&'a mut Value> {
+    for part in parts {
+        current = match current {
+            Value::Object(obj) => obj.get_mut(part.as_str()).ok_or_else(|| {
+                rusternetes_common::Error::InvalidResource(format!("Path not found: {}", full_path))
+            })?,
+            Value::Array(arr) => {
+                let idx = part.parse::<usize>().map_err(|_| {
+                    rusternetes_common::Error::InvalidResource(format!(
+                        "Invalid array index '{}' in path: {}",
+                        part, full_path
+                    ))
+                })?;
+                arr.get_mut(idx).ok_or_else(|| {
+                    rusternetes_common::Error::InvalidResource(format!(
+                        "Array index out of bounds in path: {}",
+                        full_path
+                    ))
+                })?
+            }
+            _ => {
+                return Err(rusternetes_common::Error::InvalidResource(format!(
+                    "Path not found: {}",
+                    full_path
+                )));
+            }
+        };
+    }
 
-    if parts.is_empty() || parts[0].is_empty() {
+    Ok(current)
+}
+
+/// Apply JSON pointer add operation (RFC 6902 + RFC 6901 unescaping + array indexing)
+fn apply_json_pointer_add(object: &mut Value, path: &str, value: Value) -> Result<()> {
+    if path.is_empty() || path == "/" {
         *object = value;
         return Ok(());
     }
 
-    let mut current = object;
-    for (i, part) in parts.iter().enumerate() {
-        if i == parts.len() - 1 {
-            // Last part - add the value
-            if let Some(obj) = current.as_object_mut() {
-                obj.insert(part.to_string(), value.clone());
-            }
-        } else {
-            // Navigate to the next level
-            current = current
-                .as_object_mut()
-                .and_then(|obj| obj.get_mut(*part))
-                .ok_or_else(|| {
-                    rusternetes_common::Error::InvalidResource(format!("Path not found: {}", path))
+    let parts: Vec<String> = path
+        .trim_start_matches('/')
+        .split('/')
+        .map(unescape_json_pointer_token)
+        .collect();
+
+    let (last, parent_parts) = parts.split_last().ok_or_else(|| {
+        rusternetes_common::Error::InvalidResource(format!("Invalid path: {}", path))
+    })?;
+    let parent = descend_json_pointer(object, parent_parts, path)?;
+
+    match parent {
+        Value::Object(obj) => {
+            obj.insert(last.clone(), value);
+        }
+        Value::Array(arr) => {
+            if last == "-" {
+                arr.push(value);
+            } else {
+                let idx = last.parse::<usize>().map_err(|_| {
+                    rusternetes_common::Error::InvalidResource(format!(
+                        "Invalid array index '{}' in path: {}",
+                        last, path
+                    ))
                 })?;
+                if idx > arr.len() {
+                    return Err(rusternetes_common::Error::InvalidResource(format!(
+                        "Array index out of bounds in path: {}",
+                        path
+                    )));
+                }
+                arr.insert(idx, value);
+            }
+        }
+        _ => {
+            return Err(rusternetes_common::Error::InvalidResource(format!(
+                "Cannot add at non-container path: {}",
+                path
+            )));
         }
     }
 
     Ok(())
 }
 
-/// Apply JSON pointer remove operation
+/// Apply JSON pointer remove operation (RFC 6902 + RFC 6901 unescaping + array indexing)
 fn apply_json_pointer_remove(object: &mut Value, path: &str) -> Result<()> {
-    let parts: Vec<&str> = path.trim_start_matches('/').split('/').collect();
-
-    if parts.is_empty() || parts[0].is_empty() {
+    if path.is_empty() || path == "/" {
         return Err(rusternetes_common::Error::InvalidResource(
             "Cannot remove root".to_string(),
         ));
     }
 
-    let mut current = object;
-    for (i, part) in parts.iter().enumerate() {
-        if i == parts.len() - 1 {
-            // Last part - remove the value
-            if let Some(obj) = current.as_object_mut() {
-                obj.remove(*part);
+    let parts: Vec<String> = path
+        .trim_start_matches('/')
+        .split('/')
+        .map(unescape_json_pointer_token)
+        .collect();
+
+    let (last, parent_parts) = parts.split_last().ok_or_else(|| {
+        rusternetes_common::Error::InvalidResource(format!("Invalid path: {}", path))
+    })?;
+    let parent = descend_json_pointer(object, parent_parts, path)?;
+
+    match parent {
+        Value::Object(obj) => {
+            obj.remove(last.as_str());
+        }
+        Value::Array(arr) => {
+            let idx = last.parse::<usize>().map_err(|_| {
+                rusternetes_common::Error::InvalidResource(format!(
+                    "Invalid array index '{}' in path: {}",
+                    last, path
+                ))
+            })?;
+            if idx >= arr.len() {
+                return Err(rusternetes_common::Error::InvalidResource(format!(
+                    "Array index out of bounds in path: {}",
+                    path
+                )));
             }
-        } else {
-            // Navigate to the next level
-            current = current
-                .as_object_mut()
-                .and_then(|obj| obj.get_mut(*part))
-                .ok_or_else(|| {
-                    rusternetes_common::Error::InvalidResource(format!("Path not found: {}", path))
-                })?;
+            arr.remove(idx);
+        }
+        _ => {
+            return Err(rusternetes_common::Error::InvalidResource(format!(
+                "Cannot remove from non-container path: {}",
+                path
+            )));
         }
     }
 
@@ -1858,15 +2080,17 @@ impl<S: Storage> AdmissionWebhookManager<S> {
             }
 
             // Check matchConditions from the policy spec
-            let match_conditions_pass = self.evaluate_match_conditions(
-                policy,
-                object,
-                old_object,
-                operation,
-                gvk,
-                namespace,
-                &mut evaluator,
-            );
+            let match_conditions_pass = self
+                .evaluate_match_conditions(
+                    policy,
+                    object,
+                    old_object,
+                    operation,
+                    gvk,
+                    namespace,
+                    &mut evaluator,
+                )
+                .await;
             if !match_conditions_pass {
                 continue;
             }
@@ -2128,9 +2352,588 @@ impl<S: Storage> AdmissionWebhookManager<S> {
         Ok(())
     }
 
+    /// Run MutatingAdmissionPolicy evaluations for an admission request (KEP-3962 GA).
+    /// Supports both `patchType: "ApplyConfiguration"` (deep merge) and `patchType: "JSONPatch"`
+    /// (RFC 6902 patch array), `matchConstraints`, `matchConditions`, `variables`, `paramRef`,
+    /// `failurePolicy`, and `reinvocationPolicy: IfNeeded`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run_mutating_admission_policies(
+        &self,
+        operation: &Operation,
+        gvk: &GroupVersionKind,
+        gvr: &GroupVersionResource,
+        namespace: Option<&str>,
+        name: &str,
+        mut object: Option<Value>,
+        old_object: Option<&Value>,
+        user_info: &UserInfo,
+    ) -> Result<(AdmissionResponse, Option<Value>)> {
+        use rusternetes_common::CELEvaluator;
+
+        let Some(ref mut current_obj) = object else {
+            return Ok((AdmissionResponse::Allow, object));
+        };
+
+        let mut policies: Vec<Value> = self
+            .storage
+            .list("/registry/mutatingadmissionpolicies/")
+            .await
+            .unwrap_or_default();
+        if policies.is_empty() {
+            return Ok((AdmissionResponse::Allow, object));
+        }
+
+        // Deterministic evaluation order by policy name (K8s orders alphabetically)
+        policies.sort_by(|a, b| {
+            let na = a
+                .pointer("/metadata/name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let nb = b
+                .pointer("/metadata/name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            na.cmp(nb)
+        });
+
+        let bindings: Vec<Value> = self
+            .storage
+            .list("/registry/mutatingadmissionpolicybindings/")
+            .await
+            .unwrap_or_default();
+        if bindings.is_empty() {
+            return Ok((AdmissionResponse::Allow, object));
+        }
+
+        let op_str = match operation {
+            Operation::Create => "CREATE",
+            Operation::Update => "UPDATE",
+            Operation::Delete => "DELETE",
+            Operation::Connect => "CONNECT",
+        };
+        let mut evaluator = CELEvaluator::new();
+        let mut reinvoke_candidates: Vec<(Value, Value, Value)> = Vec::new();
+
+        for policy in &policies {
+            let policy_name = policy
+                .pointer("/metadata/name")
+                .and_then(|n| n.as_str())
+                .unwrap_or("");
+
+            // Find all bindings referencing this policy
+            let policy_bindings: Vec<&Value> = bindings
+                .iter()
+                .filter(|b| {
+                    b.pointer("/spec/policyName").and_then(|n| n.as_str()) == Some(policy_name)
+                })
+                .collect();
+            if policy_bindings.is_empty() {
+                continue;
+            }
+
+            let failure_policy = policy
+                .pointer("/spec/failurePolicy")
+                .and_then(|f| f.as_str())
+                .unwrap_or("Fail");
+            let reinvocation_policy = policy
+                .pointer("/spec/reinvocationPolicy")
+                .and_then(|r| r.as_str())
+                .unwrap_or("Never");
+
+            for binding in policy_bindings {
+                let matched = self
+                    .mutating_policy_matches(
+                        policy,
+                        binding,
+                        op_str,
+                        gvk,
+                        gvr,
+                        namespace,
+                        current_obj,
+                        old_object,
+                        operation,
+                        &mut evaluator,
+                    )
+                    .await;
+                if !matched {
+                    continue;
+                }
+
+                match self
+                    .apply_mutating_policy_once(
+                        policy,
+                        binding,
+                        policy_name,
+                        op_str,
+                        gvk,
+                        gvr,
+                        namespace,
+                        name,
+                        current_obj,
+                        old_object,
+                        user_info,
+                        &mut evaluator,
+                    )
+                    .await
+                {
+                    Ok(()) => {
+                        if reinvocation_policy == "IfNeeded" {
+                            reinvoke_candidates.push((
+                                policy.clone(),
+                                binding.clone(),
+                                current_obj.clone(),
+                            ));
+                        }
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            "MutatingAdmissionPolicy {} evaluation error: {}",
+                            policy_name,
+                            e
+                        );
+                        if failure_policy == "Fail" {
+                            return Ok((
+                                AdmissionResponse::Deny(format!(
+                                    "MutatingAdmissionPolicy {} failed: {}",
+                                    policy_name, e
+                                )),
+                                object,
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+
+        // Second pass for IfNeeded policies whose snapshot diverged after a later policy mutated the object
+        for (policy, binding, snapshot) in reinvoke_candidates {
+            if *current_obj == snapshot {
+                continue;
+            }
+            let policy_name = policy
+                .pointer("/metadata/name")
+                .and_then(|n| n.as_str())
+                .unwrap_or("");
+            let failure_policy = policy
+                .pointer("/spec/failurePolicy")
+                .and_then(|f| f.as_str())
+                .unwrap_or("Fail");
+
+            let matched = self
+                .mutating_policy_matches(
+                    &policy,
+                    &binding,
+                    op_str,
+                    gvk,
+                    gvr,
+                    namespace,
+                    current_obj,
+                    old_object,
+                    operation,
+                    &mut evaluator,
+                )
+                .await;
+            if !matched {
+                continue;
+            }
+
+            if let Err(e) = self
+                .apply_mutating_policy_once(
+                    &policy,
+                    &binding,
+                    policy_name,
+                    op_str,
+                    gvk,
+                    gvr,
+                    namespace,
+                    name,
+                    current_obj,
+                    old_object,
+                    user_info,
+                    &mut evaluator,
+                )
+                .await
+            {
+                tracing::warn!(
+                    "MutatingAdmissionPolicy {} reinvocation error: {}",
+                    policy_name,
+                    e
+                );
+                if failure_policy == "Fail" {
+                    return Ok((
+                        AdmissionResponse::Deny(format!(
+                            "MutatingAdmissionPolicy {} failed on reinvocation: {}",
+                            policy_name, e
+                        )),
+                        object,
+                    ));
+                }
+            }
+        }
+
+        Ok((AdmissionResponse::Allow, object))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn mutating_policy_matches(
+        &self,
+        policy: &Value,
+        binding: &Value,
+        op_str: &str,
+        gvk: &GroupVersionKind,
+        gvr: &GroupVersionResource,
+        namespace: Option<&str>,
+        object: &Value,
+        old_object: Option<&Value>,
+        operation: &Operation,
+        evaluator: &mut rusternetes_common::CELEvaluator,
+    ) -> bool {
+        // Check policy.spec.matchConstraints and binding.spec.matchResources
+        for constraint_opt in [
+            policy.pointer("/spec/matchConstraints"),
+            binding.pointer("/spec/matchResources"),
+        ] {
+            let Some(constraint) = constraint_opt else {
+                continue;
+            };
+            if !self
+                .match_resources_constraint(constraint, op_str, gvk, gvr, namespace, object)
+                .await
+            {
+                return false;
+            }
+        }
+
+        self.evaluate_match_conditions(
+            policy,
+            Some(object),
+            old_object,
+            operation,
+            gvk,
+            namespace,
+            evaluator,
+        )
+        .await
+    }
+
+    async fn match_resources_constraint(
+        &self,
+        constraint: &Value,
+        op_str: &str,
+        gvk: &GroupVersionKind,
+        gvr: &GroupVersionResource,
+        namespace: Option<&str>,
+        object: &Value,
+    ) -> bool {
+        let rule_matches = |rule: &Value| -> bool {
+            let api_groups = rule.get("apiGroups").and_then(|g| g.as_array());
+            let api_versions = rule.get("apiVersions").and_then(|v| v.as_array());
+            let resources = rule.get("resources").and_then(|r| r.as_array());
+            let ops = rule.get("operations").and_then(|o| o.as_array());
+            let scope = rule.get("scope").and_then(|s| s.as_str()).unwrap_or("*");
+
+            let scope_match = match scope {
+                "Namespaced" => namespace.is_some(),
+                "Cluster" => namespace.is_none(),
+                _ => true,
+            };
+            let group_match = api_groups.is_none_or(|groups| {
+                groups.iter().any(|g| {
+                    let gs = g.as_str().unwrap_or("");
+                    gs == "*" || gs == gvk.group
+                })
+            });
+            let version_match = api_versions.is_none_or(|versions| {
+                versions.iter().any(|v| {
+                    let vs = v.as_str().unwrap_or("");
+                    vs == "*" || vs == gvk.version
+                })
+            });
+            let resource_match = resources.is_none_or(|res| {
+                res.iter().any(|r| {
+                    let rs = r.as_str().unwrap_or("");
+                    rs == "*" || rs == "*/*" || rs == gvr.resource
+                })
+            });
+            let op_match = ops.is_none_or(|operations| {
+                operations.iter().any(|o| {
+                    let os = o.as_str().unwrap_or("");
+                    os == "*" || os == op_str
+                })
+            });
+            scope_match && group_match && version_match && resource_match && op_match
+        };
+
+        if let Some(rules) = constraint.get("resourceRules").and_then(|r| r.as_array()) {
+            if !rules.is_empty() && !rules.iter().any(rule_matches) {
+                return false;
+            }
+        }
+
+        if let Some(excl) = constraint
+            .get("excludeResourceRules")
+            .and_then(|r| r.as_array())
+        {
+            if excl.iter().any(rule_matches) {
+                return false;
+            }
+        }
+
+        if let Some(obj_sel) = constraint.get("objectSelector") {
+            let labels = extract_labels_map(object);
+            if !label_selector_json_matches(obj_sel, &labels) {
+                return false;
+            }
+        }
+
+        if let Some(ns_sel) = constraint.get("namespaceSelector") {
+            if let Some(ns_name) = namespace {
+                let ns_key = rusternetes_storage::build_key("namespaces", None, ns_name);
+                let mut ns_labels = self
+                    .storage
+                    .get::<Value>(&ns_key)
+                    .await
+                    .ok()
+                    .map(|ns| extract_labels_map(&ns))
+                    .unwrap_or_default();
+                // K8s always populates kubernetes.io/metadata.name on namespaces.
+                ns_labels
+                    .entry("kubernetes.io/metadata.name".to_string())
+                    .or_insert_with(|| ns_name.to_string());
+                if !label_selector_json_matches(ns_sel, &ns_labels) {
+                    return false;
+                }
+            }
+        }
+
+        true
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn apply_mutating_policy_once(
+        &self,
+        policy: &Value,
+        binding: &Value,
+        policy_name: &str,
+        op_str: &str,
+        gvk: &GroupVersionKind,
+        gvr: &GroupVersionResource,
+        namespace: Option<&str>,
+        name: &str,
+        current_obj: &mut Value,
+        old_object: Option<&Value>,
+        user_info: &UserInfo,
+        evaluator: &mut rusternetes_common::CELEvaluator,
+    ) -> Result<()> {
+        let Some(mutations) = policy.pointer("/spec/mutations").and_then(|m| m.as_array()) else {
+            return Ok(());
+        };
+        if mutations.is_empty() {
+            return Ok(());
+        }
+
+        let mut context = rusternetes_common::CELContext::new();
+        let _ = context.add_json_variable("object", current_obj);
+        if let Some(old) = old_object {
+            let _ = context.add_json_variable("oldObject", old);
+        } else {
+            let _ = context.add_json_variable("oldObject", &Value::Null);
+        }
+
+        let request_val = serde_json::json!({
+            "operation": op_str,
+            "kind": { "group": gvk.group, "version": gvk.version, "kind": gvk.kind },
+            "resource": { "group": gvr.group, "version": gvr.version, "resource": gvr.resource },
+            "namespace": namespace.unwrap_or(""),
+            "name": name,
+            "userInfo": {
+                "username": user_info.username,
+                "uid": user_info.uid,
+                "groups": user_info.groups,
+            },
+        });
+        let _ = context.add_json_variable("request", &request_val);
+
+        // Load params from binding.spec.paramRef if present
+        if let Some(param_ref) = binding.pointer("/spec/paramRef") {
+            let param_ns = param_ref
+                .get("namespace")
+                .and_then(|n| n.as_str())
+                .or(namespace);
+            let param_name = param_ref.get("name").and_then(|n| n.as_str()).unwrap_or("");
+            let param_kind = policy
+                .pointer("/spec/paramKind/kind")
+                .and_then(|k| k.as_str())
+                .unwrap_or("ConfigMap");
+            let resource_type = format!("{}s", param_kind.to_lowercase());
+
+            if !param_name.is_empty() {
+                let param_key = if let Some(ns) = param_ns {
+                    format!("/registry/{}/{}/{}", resource_type, ns, param_name)
+                } else {
+                    format!("/registry/{}/{}", resource_type, param_name)
+                };
+                if let Ok(param_val) = self.storage.get::<Value>(&param_key).await {
+                    let _ = context.add_json_variable("params", &param_val);
+                } else {
+                    let _ = context.add_json_variable("params", &Value::Null);
+                }
+            } else if let Some(selector) = param_ref.get("selector") {
+                let prefix = if let Some(ns) = param_ns {
+                    format!("/registry/{}/{}/", resource_type, ns)
+                } else {
+                    format!("/registry/{}/", resource_type)
+                };
+                let matched_param = self
+                    .storage
+                    .list::<Value>(&prefix)
+                    .await
+                    .unwrap_or_default()
+                    .into_iter()
+                    .find(|item| label_selector_json_matches(selector, &extract_labels_map(item)));
+                if let Some(param_val) = matched_param {
+                    let _ = context.add_json_variable("params", &param_val);
+                } else {
+                    let _ = context.add_json_variable("params", &Value::Null);
+                }
+            } else {
+                let _ = context.add_json_variable("params", &Value::Null);
+            }
+        } else {
+            let _ = context.add_json_variable("params", &Value::Null);
+        }
+
+        // Add namespaceObject if namespaced
+        if let Some(ns) = namespace {
+            if !ns.is_empty() {
+                let ns_key = format!("/registry/namespaces/{}", ns);
+                let mut ns_val = self
+                    .storage
+                    .get::<Value>(&ns_key)
+                    .await
+                    .unwrap_or_else(|_| {
+                        serde_json::json!({
+                            "apiVersion": "v1",
+                            "kind": "Namespace",
+                            "metadata": { "name": ns }
+                        })
+                    });
+                if let Some(meta) = ns_val.get_mut("metadata").and_then(|m| m.as_object_mut()) {
+                    let labels = meta
+                        .entry("labels")
+                        .or_insert_with(|| serde_json::json!({}));
+                    if let Some(labels_obj) = labels.as_object_mut() {
+                        labels_obj
+                            .entry("kubernetes.io/metadata.name".to_string())
+                            .or_insert_with(|| Value::String(ns.to_string()));
+                    }
+                }
+                let _ = context.add_json_variable("namespaceObject", &ns_val);
+            }
+        }
+
+        // Evaluate policy.spec.variables sequentially
+        if let Some(vars) = policy.pointer("/spec/variables").and_then(|v| v.as_array()) {
+            let mut var_map: std::collections::HashMap<cel::objects::Key, cel::objects::Value> =
+                std::collections::HashMap::new();
+            for var_def in vars {
+                let var_name = var_def.get("name").and_then(|n| n.as_str()).unwrap_or("");
+                let var_expr = var_def
+                    .get("expression")
+                    .and_then(|e| e.as_str())
+                    .unwrap_or("");
+                if var_name.is_empty() || var_expr.is_empty() {
+                    continue;
+                }
+                let val = evaluator
+                    .evaluate_to_value(var_expr, &context)
+                    .map_err(|e| {
+                        rusternetes_common::Error::InvalidResource(format!(
+                            "variable '{}' failed: {}",
+                            var_name, e
+                        ))
+                    })?;
+                var_map.insert(
+                    cel::objects::Key::String(std::sync::Arc::new(var_name.to_string())),
+                    val,
+                );
+                context.add_variable(
+                    "variables".to_string(),
+                    cel::objects::Value::Map(cel::objects::Map {
+                        map: std::sync::Arc::new(var_map.clone()),
+                    }),
+                );
+            }
+        }
+
+        // Apply each mutation in order
+        for mutation in mutations {
+            let patch_type = mutation
+                .get("patchType")
+                .and_then(|p| p.as_str())
+                .unwrap_or("");
+            match patch_type {
+                "ApplyConfiguration" => {
+                    let expr = mutation
+                        .pointer("/applyConfiguration/expression")
+                        .and_then(|e| e.as_str())
+                        .unwrap_or("");
+                    if expr.is_empty() {
+                        continue;
+                    }
+                    let patch_val = evaluator.evaluate_to_json(expr, &context).map_err(|e| {
+                        rusternetes_common::Error::InvalidResource(format!(
+                            "ApplyConfiguration expression failed in {}: {}",
+                            policy_name, e
+                        ))
+                    })?;
+                    if !patch_val.is_null() {
+                        deep_merge_apply_configuration(current_obj, &patch_val);
+                        // Refresh `object` in CEL context for subsequent mutations in the same policy
+                        let _ = context.add_json_variable("object", current_obj);
+                    }
+                }
+                "JSONPatch" => {
+                    let expr = mutation
+                        .pointer("/jsonPatch/expression")
+                        .and_then(|e| e.as_str())
+                        .unwrap_or("");
+                    if expr.is_empty() {
+                        continue;
+                    }
+                    let patch_val = evaluator.evaluate_to_json(expr, &context).map_err(|e| {
+                        rusternetes_common::Error::InvalidResource(format!(
+                            "JSONPatch expression failed in {}: {}",
+                            policy_name, e
+                        ))
+                    })?;
+                    let ops: Vec<PatchOperation> =
+                        serde_json::from_value(patch_val).map_err(|e| {
+                            rusternetes_common::Error::InvalidResource(format!(
+                                "JSONPatch expression did not produce valid RFC 6902 patch array in {}: {}",
+                                policy_name, e
+                            ))
+                        })?;
+                    for op in &ops {
+                        apply_json_patch(current_obj, op)?;
+                    }
+                    let _ = context.add_json_variable("object", current_obj);
+                }
+                other => {
+                    return Err(rusternetes_common::Error::InvalidResource(format!(
+                        "Unsupported mutation patchType '{}' in MutatingAdmissionPolicy {}",
+                        other, policy_name
+                    )));
+                }
+            }
+        }
+
+        Ok(())
+    }
+
     /// Evaluate matchConditions for a policy. Returns true if all conditions pass (or none exist).
     #[allow(clippy::too_many_arguments)]
-    fn evaluate_match_conditions(
+    async fn evaluate_match_conditions(
         &self,
         policy: &Value,
         object: Option<&Value>,
@@ -2165,6 +2968,10 @@ impl<S: Storage> AdmissionWebhookManager<S> {
         } else {
             let _ = context.add_json_variable("oldObject", &serde_json::Value::Null);
         }
+        let obj_name = object
+            .and_then(|o| o.pointer("/metadata/name"))
+            .and_then(|n| n.as_str())
+            .unwrap_or("");
         let request_val = serde_json::json!({
             "operation": op_str,
             "kind": {
@@ -2173,8 +2980,37 @@ impl<S: Storage> AdmissionWebhookManager<S> {
                 "kind": gvk.kind,
             },
             "namespace": namespace.unwrap_or(""),
+            "name": obj_name,
         });
         let _ = context.add_json_variable("request", &request_val);
+
+        if let Some(ns) = namespace {
+            if !ns.is_empty() {
+                let ns_key = format!("/registry/namespaces/{}", ns);
+                let mut ns_val = self
+                    .storage
+                    .get::<Value>(&ns_key)
+                    .await
+                    .unwrap_or_else(|_| {
+                        serde_json::json!({
+                            "apiVersion": "v1",
+                            "kind": "Namespace",
+                            "metadata": { "name": ns }
+                        })
+                    });
+                if let Some(meta) = ns_val.get_mut("metadata").and_then(|m| m.as_object_mut()) {
+                    let labels = meta
+                        .entry("labels")
+                        .or_insert_with(|| serde_json::json!({}));
+                    if let Some(labels_obj) = labels.as_object_mut() {
+                        labels_obj
+                            .entry("kubernetes.io/metadata.name".to_string())
+                            .or_insert_with(|| Value::String(ns.to_string()));
+                    }
+                }
+                let _ = context.add_json_variable("namespaceObject", &ns_val);
+            }
+        }
 
         for cond in conditions {
             let expr = cond
@@ -2194,30 +3030,48 @@ impl<S: Storage> AdmissionWebhookManager<S> {
     }
 }
 
-/// Apply JSON pointer replace operation
+/// Apply JSON pointer replace operation (RFC 6902 + RFC 6901 unescaping + array indexing)
 fn apply_json_pointer_replace(object: &mut Value, path: &str, value: Value) -> Result<()> {
-    let parts: Vec<&str> = path.trim_start_matches('/').split('/').collect();
-
-    if parts.is_empty() || parts[0].is_empty() {
+    if path.is_empty() || path == "/" {
         *object = value;
         return Ok(());
     }
 
-    let mut current = object;
-    for (i, part) in parts.iter().enumerate() {
-        if i == parts.len() - 1 {
-            // Last part - replace the value
-            if let Some(obj) = current.as_object_mut() {
-                obj.insert(part.to_string(), value.clone());
+    let parts: Vec<String> = path
+        .trim_start_matches('/')
+        .split('/')
+        .map(unescape_json_pointer_token)
+        .collect();
+
+    let (last, parent_parts) = parts.split_last().ok_or_else(|| {
+        rusternetes_common::Error::InvalidResource(format!("Invalid path: {}", path))
+    })?;
+    let parent = descend_json_pointer(object, parent_parts, path)?;
+
+    match parent {
+        Value::Object(obj) => {
+            obj.insert(last.clone(), value);
+        }
+        Value::Array(arr) => {
+            let idx = last.parse::<usize>().map_err(|_| {
+                rusternetes_common::Error::InvalidResource(format!(
+                    "Invalid array index '{}' in path: {}",
+                    last, path
+                ))
+            })?;
+            if idx >= arr.len() {
+                return Err(rusternetes_common::Error::InvalidResource(format!(
+                    "Array index out of bounds in path: {}",
+                    path
+                )));
             }
-        } else {
-            // Navigate to the next level
-            current = current
-                .as_object_mut()
-                .and_then(|obj| obj.get_mut(*part))
-                .ok_or_else(|| {
-                    rusternetes_common::Error::InvalidResource(format!("Path not found: {}", path))
-                })?;
+            arr[idx] = value;
+        }
+        _ => {
+            return Err(rusternetes_common::Error::InvalidResource(format!(
+                "Cannot replace at non-container path: {}",
+                path
+            )));
         }
     }
 
@@ -2390,6 +3244,109 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("Cannot remove root"));
+    }
+
+    #[test]
+    fn test_apply_json_patch_unescapes_pointer_and_handles_arrays() {
+        let mut obj = json!({
+            "metadata": {
+                "annotations": {}
+            },
+            "spec": {
+                "containers": [
+                    { "name": "main", "image": "nginx:1.25" }
+                ]
+            }
+        });
+
+        let add_ann = PatchOperation {
+            op: rusternetes_common::admission::PatchOp::Add,
+            path: "/metadata/annotations/example.com~1foo~0bar".to_string(),
+            value: Some(json!("ok")),
+            from: None,
+        };
+        apply_json_patch(&mut obj, &add_ann).unwrap();
+        assert_eq!(obj["metadata"]["annotations"]["example.com/foo~bar"], "ok");
+
+        let append_container = PatchOperation {
+            op: rusternetes_common::admission::PatchOp::Add,
+            path: "/spec/containers/-".to_string(),
+            value: Some(json!({ "name": "sidecar", "image": "busybox" })),
+            from: None,
+        };
+        apply_json_patch(&mut obj, &append_container).unwrap();
+        assert_eq!(obj["spec"]["containers"].as_array().unwrap().len(), 2);
+        assert_eq!(obj["spec"]["containers"][1]["name"], "sidecar");
+
+        let replace_image = PatchOperation {
+            op: rusternetes_common::admission::PatchOp::Replace,
+            path: "/spec/containers/0/image".to_string(),
+            value: Some(json!("nginx:1.27")),
+            from: None,
+        };
+        apply_json_patch(&mut obj, &replace_image).unwrap();
+        assert_eq!(obj["spec"]["containers"][0]["image"], "nginx:1.27");
+
+        let remove_sidecar = PatchOperation {
+            op: rusternetes_common::admission::PatchOp::Remove,
+            path: "/spec/containers/1".to_string(),
+            value: None,
+            from: None,
+        };
+        apply_json_patch(&mut obj, &remove_sidecar).unwrap();
+        assert_eq!(obj["spec"]["containers"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn test_deep_merge_apply_configuration_merges_associative_lists() {
+        let mut deploy = json!({
+            "spec": {
+                "template": {
+                    "spec": {
+                        "containers": [
+                            {
+                                "name": "main",
+                                "image": "nginx",
+                                "env": [{ "name": "A", "value": "1" }]
+                            }
+                        ]
+                    }
+                }
+            }
+        });
+
+        let patch = json!({
+            "spec": {
+                "template": {
+                    "spec": {
+                        "containers": [
+                            {
+                                "name": "main",
+                                "env": [{ "name": "B", "value": "2" }]
+                            },
+                            {
+                                "name": "sidecar",
+                                "image": "busybox"
+                            }
+                        ]
+                    }
+                }
+            }
+        });
+
+        deep_merge_apply_configuration(&mut deploy, &patch);
+
+        let containers = deploy["spec"]["template"]["spec"]["containers"]
+            .as_array()
+            .unwrap();
+        assert_eq!(containers.len(), 2);
+        assert_eq!(containers[0]["name"], "main");
+        assert_eq!(containers[0]["image"], "nginx");
+        let env = containers[0]["env"].as_array().unwrap();
+        assert_eq!(env.len(), 2);
+        assert_eq!(env[0]["name"], "A");
+        assert_eq!(env[1]["name"], "B");
+        assert_eq!(containers[1]["name"], "sidecar");
     }
 
     // ===== Webhook Matching Tests =====

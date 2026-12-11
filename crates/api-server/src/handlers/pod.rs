@@ -5,7 +5,7 @@ use crate::{
 };
 use axum::{
     body::Bytes,
-    extract::{Path, State},
+    extract::{OriginalUri, Path, State},
     http::{HeaderMap, StatusCode},
     response::IntoResponse,
     Extension, Json,
@@ -71,6 +71,11 @@ pub async fn create(
 
     info!("Creating pod: {}/{}", namespace, pod.metadata.name);
 
+    reject_git_repo_volume(
+        &serde_json::from_slice(&body)
+            .map_err(|e| rusternetes_common::Error::BadRequest(format!("failed to decode: {e}")))?,
+    )?;
+
     // Strict field validation: reject unknown fields when requested. Warn
     // mode returns one warning string per unknown field; the handler turns
     // those into `Warning: 299 - "..."` response headers below.
@@ -110,6 +115,7 @@ pub async fn create(
         ));
     }
     if let Some(ref spec) = pod.spec {
+        validate_hostname(spec.hostname.as_deref(), spec.subdomain.as_deref())?;
         if spec.containers.is_empty() {
             return Err(rusternetes_common::Error::InvalidResource(
                 "spec.containers: Required value: must have at least one container".to_string(),
@@ -349,15 +355,12 @@ pub async fn create(
     }
 
     // Inject service account token (built-in admission controller)
-    if let Err(e) =
-        crate::admission::inject_service_account_token(&state.storage, &namespace, &mut pod).await
-    {
-        warn!(
-            "Error injecting service account token for pod {}/{}: {}",
-            namespace, pod.metadata.name, e
-        );
-        // Continue anyway - don't fail pod creation if SA injection fails
-    }
+    crate::admission::inject_service_account_token(state.storage.as_ref(), &namespace, &mut pod)
+        .await;
+
+    pod.metadata.namespace = Some(namespace.clone());
+    state.admit_pod(&mut pod).await?;
+    validate_certificate_projections(&mut pod)?;
 
     // Apply LimitRange defaults and validate constraints (reuse already-fetched list)
     match crate::admission::apply_limit_range_with(&mut pod, &limit_ranges) {
@@ -659,14 +662,18 @@ pub async fn get(
     State(state): State<Arc<ApiServerState>>,
     Extension(auth_ctx): Extension<AuthContext>,
     Path((namespace, name)): Path<(String, String)>,
+    OriginalUri(uri): OriginalUri,
 ) -> Result<Json<Pod>> {
     debug!("Getting pod: {}/{}", namespace, name);
 
     // Check authorization
-    let attrs = RequestAttributes::new(auth_ctx.user, "get", "pods")
+    let mut attrs = RequestAttributes::new(auth_ctx.user, "get", "pods")
         .with_namespace(&namespace)
         .with_api_group("")
         .with_name(&name);
+    if let Some(subresource) = PodSpecSubresource::from_uri(&uri) {
+        attrs = attrs.with_subresource(subresource.name());
+    }
 
     match state.authorizer.authorize(&attrs).await? {
         Decision::Allow => {}
@@ -681,10 +688,134 @@ pub async fn get(
     Ok(Json(pod))
 }
 
+#[derive(Clone, Copy)]
+enum PodSpecSubresource {
+    EphemeralContainers,
+    Resize,
+}
+
+impl PodSpecSubresource {
+    fn from_uri(uri: &axum::http::Uri) -> Option<Self> {
+        let mut parts = uri.path().split('/');
+        match parts.nth(7) {
+            Some("ephemeralcontainers") => Some(Self::EphemeralContainers),
+            Some("resize") => Some(Self::Resize),
+            _ => None,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::EphemeralContainers => "ephemeralcontainers",
+            Self::Resize => "resize",
+        }
+    }
+
+    fn prepare(self, old: &Pod, pod: &mut Pod) -> Result<()> {
+        use rusternetes_common::Error::InvalidResource;
+
+        let invalid = || InvalidResource(format!("invalid pod /{} update", self.name()));
+        let old_spec = old.spec.as_ref().ok_or_else(invalid)?;
+        let spec = pod.spec.as_ref().ok_or_else(invalid)?;
+        let mut allowed = old_spec.clone();
+
+        match self {
+            Self::EphemeralContainers => {
+                let previous = old_spec.ephemeral_containers.as_deref().unwrap_or_default();
+                let proposed = spec.ephemeral_containers.as_deref().unwrap_or_default();
+                let prefix = proposed.get(..previous.len());
+                if prefix.and_then(|items| serde_json::to_value(items).ok())
+                    != serde_json::to_value(previous).ok()
+                {
+                    return Err(InvalidResource(
+                        "existing ephemeral containers may not be removed or changed".into(),
+                    ));
+                }
+                let mut names: std::collections::HashSet<_> = spec
+                    .containers
+                    .iter()
+                    .chain(spec.init_containers.iter().flatten())
+                    .map(|c| c.name.as_str())
+                    .collect();
+                for c in proposed {
+                    if c.name.is_empty() || c.image.is_empty() || !names.insert(&c.name) {
+                        return Err(InvalidResource(
+                            "ephemeral containers require a unique name and an image".into(),
+                        ));
+                    }
+                }
+                allowed.ephemeral_containers = spec.ephemeral_containers.clone();
+            }
+            Self::Resize => {
+                for (target, requested) in allowed.containers.iter_mut().zip(&spec.containers) {
+                    target.resources = requested.resources.clone();
+                }
+                if let (Some(targets), Some(requests)) =
+                    (&mut allowed.init_containers, &spec.init_containers)
+                {
+                    for (target, requested) in targets.iter_mut().zip(requests) {
+                        if target.restart_policy.as_deref() == Some("Always") {
+                            target.resources = requested.resources.clone();
+                        }
+                    }
+                }
+            }
+        }
+
+        if serde_json::to_value(&allowed).ok() != serde_json::to_value(spec).ok() {
+            return Err(invalid());
+        }
+
+        pod.metadata = old.metadata.clone();
+        pod.status = old.status.clone();
+        pod.type_meta = old.type_meta.clone();
+        Ok(())
+    }
+}
+
+pub(crate) fn valid_dns_label(name: &str) -> bool {
+    let alnum = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit();
+    let bytes = name.as_bytes();
+    bytes.len() <= 63
+        && bytes.first().copied().is_some_and(alnum)
+        && bytes.last().copied().is_some_and(alnum)
+        && name.bytes().all(|b| alnum(b) || b == b'-')
+}
+
+fn validate_hostname(hostname: Option<&str>, subdomain: Option<&str>) -> Result<()> {
+    if let Some(hostname) = hostname.filter(|value| !value.is_empty()) {
+        let valid = if subdomain.is_none_or(str::is_empty) {
+            hostname.len() <= 253 && hostname.split('.').all(valid_dns_label)
+        } else {
+            valid_dns_label(hostname)
+        };
+        if !valid {
+            return Err(rusternetes_common::Error::InvalidResource(
+                "spec.hostname: must be a DNS name (a single label when subdomain is set)".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn reject_git_repo_volume(pod: &serde_json::Value) -> Result<()> {
+    if let Some(volumes) = pod.pointer("/spec/volumes").and_then(|v| v.as_array()) {
+        for (i, volume) in volumes.iter().enumerate() {
+            if volume.get("gitRepo").is_some_and(|v| !v.is_null()) {
+                return Err(rusternetes_common::Error::InvalidResource(format!(
+                    "spec.volumes[{i}].gitRepo: this volume source has been removed"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 pub async fn update(
     State(state): State<Arc<ApiServerState>>,
     Extension(auth_ctx): Extension<AuthContext>,
     Path((namespace, name)): Path<(String, String)>,
+    OriginalUri(uri): OriginalUri,
     axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
     body: Bytes,
 ) -> Result<Json<Pod>> {
@@ -708,10 +839,14 @@ pub async fn update(
     };
 
     // Check authorization
-    let attrs = RequestAttributes::new(auth_ctx.user, "update", "pods")
+    let subresource = PodSpecSubresource::from_uri(&uri);
+    let mut attrs = RequestAttributes::new(auth_ctx.user, "update", "pods")
         .with_namespace(&namespace)
         .with_api_group("")
         .with_name(&name);
+    if let Some(subresource) = subresource {
+        attrs = attrs.with_subresource(subresource.name());
+    }
 
     match state.authorizer.authorize(&attrs).await? {
         Decision::Allow => {}
@@ -745,7 +880,9 @@ pub async fn update(
     //   - spec.schedulingGates (deletions only)
     // All other spec fields are immutable after creation.
     // K8s ref: pkg/apis/core/validation/validation.go:5701 — ValidatePodUpdate
-    if let (Some(old_spec), Some(new_spec)) = (&old_pod.spec, &pod.spec) {
+    if let Some(subresource) = subresource {
+        subresource.prepare(&old_pod, &mut pod)?;
+    } else if let (Some(old_spec), Some(new_spec)) = (&old_pod.spec, &pod.spec) {
         // Check container count hasn't changed
         if old_spec.containers.len() != new_spec.containers.len() {
             return Err(rusternetes_common::Error::InvalidResource(
@@ -836,6 +973,10 @@ pub async fn update(
             }
         }
     }
+
+    pod.metadata.namespace = Some(namespace.clone());
+    state.admit_pod(&mut pod).await?;
+    validate_certificate_projections(&mut pod)?;
 
     // Run validating webhooks
     let final_pod_value = serde_json::to_value(&pod)
@@ -938,87 +1079,62 @@ pub async fn delete_pod(
 
     let key = build_key("pods", Some(&namespace), &name);
 
-    // Get the pod to check for finalizers
-    let pod: Pod = state.storage.get(&key).await?;
-
-    // If dry-run, skip delete operation
-    if is_dry_run {
-        info!(
-            "Dry-run: Pod {}/{} validated successfully (not deleted)",
-            namespace, name
-        );
-        return Ok(Json(pod));
-    }
-
-    // Parse DeleteOptions from request body (gracePeriodSeconds, propagationPolicy, etc.)
-    let body_delete_options: Option<serde_json::Value> = if !body.is_empty() {
-        serde_json::from_slice(&body).ok()
-    } else {
-        None
-    };
-
-    // Kubernetes pod deletion: set deletionTimestamp and let the kubelet
-    // handle graceful shutdown. The pod remains in storage until the kubelet
-    // confirms termination. This is different from other resources where
-    // immediate deletion is acceptable.
-    let mut updated_pod = pod.clone();
-
-    // Set deletionTimestamp if not already set
-    if updated_pod.metadata.deletion_timestamp.is_none() {
-        updated_pod.metadata.deletion_timestamp = Some(chrono::Utc::now());
-    }
-
-    // Parse gracePeriodSeconds from query params, request body (DeleteOptions), or pod spec
-    let body_grace_period = body_delete_options
-        .as_ref()
-        .and_then(|v| v.get("gracePeriodSeconds"))
-        .and_then(|v| v.as_i64());
-    let grace_period = params
+    let options = crate::router::delete_options(&body)?;
+    let is_dry_run = is_dry_run
+        || options
+            .dry_run
+            .as_ref()
+            .is_some_and(|v| v.iter().any(|s| s == "All"));
+    let requested_grace = params
         .get("gracePeriodSeconds")
         .and_then(|v| v.parse::<i64>().ok())
-        .or(body_grace_period)
-        .or(updated_pod
-            .spec
-            .as_ref()
-            .and_then(|s| s.termination_grace_period_seconds))
-        .unwrap_or(30);
-    updated_pod.metadata.deletion_grace_period_seconds = Some(grace_period);
+        .or(options.grace_period_seconds)
+        .filter(|v| *v >= 0);
+    let mut pod: Pod = state.storage.get(&key).await?;
+    let original_uid = pod.metadata.uid.clone();
 
-    // If grace period is 0, delete immediately (force delete)
-    if grace_period == 0 {
-        state.storage.delete(&key).await?;
-        return Ok(Json(updated_pod));
-    }
-
-    // Update the pod in storage with deletionTimestamp set.
-    // Re-read for fresh resourceVersion to avoid CAS conflict.
-    // K8s doesn't use CAS for deletion — it reads the latest, sets
-    // deletionTimestamp, and writes. If there's a conflict, retry.
-    // K8s ref: staging/src/k8s.io/apiserver/pkg/registry/generic/registry/store.go
-    let mut fresh_pod: Pod = state.storage.get(&key).await?;
-    if fresh_pod.metadata.deletion_timestamp.is_none() {
-        fresh_pod.metadata.deletion_timestamp = Some(chrono::Utc::now());
-    }
-    fresh_pod.metadata.deletion_grace_period_seconds = Some(grace_period);
-    let current_gen = fresh_pod.metadata.generation.unwrap_or(1);
-    fresh_pod.metadata.generation = Some(current_gen + 1);
-
-    match state.storage.update(&key, &fresh_pod).await {
-        Ok(saved) => Ok(Json(saved)),
-        Err(rusternetes_common::Error::Conflict(_)) => {
-            // CAS conflict — retry once with latest version
-            let mut retry_pod: Pod = state.storage.get(&key).await?;
-            if retry_pod.metadata.deletion_timestamp.is_none() {
-                retry_pod.metadata.deletion_timestamp = Some(chrono::Utc::now());
-            }
-            retry_pod.metadata.deletion_grace_period_seconds = Some(grace_period);
-            let gen = retry_pod.metadata.generation.unwrap_or(1);
-            retry_pod.metadata.generation = Some(gen + 1);
-            let saved: Pod = state.storage.update(&key, &retry_pod).await?;
-            Ok(Json(saved))
+    for attempt in 0..5 {
+        crate::router::check_delete_preconditions(&pod.metadata, &options)?;
+        if pod.metadata.uid != original_uid {
+            return Err(rusternetes_common::Error::Conflict(format!(
+                "pod {name} was replaced"
+            )));
         }
-        Err(e) => Err(e),
+        if is_dry_run {
+            return Ok(Json(pod));
+        }
+
+        let grace = requested_grace
+            .or(pod
+                .spec
+                .as_ref()
+                .and_then(|s| s.termination_grace_period_seconds))
+            .unwrap_or(30);
+        let existing_grace = pod.metadata.deletion_grace_period_seconds;
+        let grace = existing_grace.map_or(grace, |current| current.min(grace));
+        if grace == 0 && !pod.metadata.has_finalizers() {
+            state.storage.delete(&key).await?;
+            return Ok(Json(pod));
+        }
+
+        if pod.metadata.deletion_timestamp.is_some() && existing_grace == Some(grace) {
+            return Ok(Json(pod));
+        }
+        if pod.metadata.deletion_timestamp.is_none() {
+            pod.metadata.deletion_timestamp = Some(chrono::Utc::now());
+            pod.metadata.generation = Some(pod.metadata.generation.unwrap_or(1) + 1);
+        }
+        pod.metadata.deletion_grace_period_seconds = Some(grace);
+
+        match state.storage.update(&key, &pod).await {
+            Ok(saved) => return Ok(Json(saved)),
+            Err(rusternetes_common::Error::Conflict(_)) if attempt < 4 => {
+                pod = state.storage.get(&key).await?;
+            }
+            Err(e) => return Err(e),
+        }
     }
+    unreachable!()
 }
 
 pub async fn list(
@@ -1029,11 +1145,26 @@ pub async fn list(
     axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
 ) -> Result<axum::response::Response> {
     // Check if this is a watch request
-    if params
-        .get("watch")
-        .and_then(|v| v.parse::<bool>().ok())
-        .unwrap_or(false)
+    let watch = crate::handlers::watch::is_watch_request(&params);
+    let attrs = RequestAttributes::new(
+        auth_ctx.user.clone(),
+        if watch { "watch" } else { "list" },
+        "pods",
+    )
+    .with_namespace(&namespace)
+    .with_api_group("");
+    if let Decision::Deny(reason) = state.authorizer.authorize(&attrs).await? {
+        return Err(rusternetes_common::Error::Forbidden(reason));
+    }
+    if let Some(response) = state
+        .watch_cache
+        .retry_after_for_future_revision(params.get("resourceVersion").map(String::as_str))
+        .await?
     {
+        return Ok(response);
+    }
+
+    if watch {
         info!("Starting watch for pods in namespace: {}", namespace);
         // Parse WatchParams from the query parameters
         let watch_params = crate::handlers::watch::WatchParams {
@@ -1066,18 +1197,6 @@ pub async fn list(
     }
 
     debug!("Listing pods in namespace: {}", namespace);
-
-    // Check authorization
-    let attrs = RequestAttributes::new(auth_ctx.user, "list", "pods")
-        .with_namespace(&namespace)
-        .with_api_group("");
-
-    match state.authorizer.authorize(&attrs).await? {
-        Decision::Allow => {}
-        Decision::Deny(reason) => {
-            return Err(rusternetes_common::Error::Forbidden(reason));
-        }
-    }
 
     let prefix = build_prefix("pods", Some(&namespace));
     let mut pods: Vec<Pod> = state.storage.list(&prefix).await?;
@@ -1146,11 +1265,25 @@ pub async fn list_all_pods(
     axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
 ) -> Result<axum::response::Response> {
     // Check if this is a watch request
-    if params
-        .get("watch")
-        .and_then(|v| v.parse::<bool>().ok())
-        .unwrap_or(false)
+    let watch = crate::handlers::watch::is_watch_request(&params);
+    let attrs = RequestAttributes::new(
+        auth_ctx.user.clone(),
+        if watch { "watch" } else { "list" },
+        "pods",
+    )
+    .with_api_group("");
+    if let Decision::Deny(reason) = state.authorizer.authorize(&attrs).await? {
+        return Err(rusternetes_common::Error::Forbidden(reason));
+    }
+    if let Some(response) = state
+        .watch_cache
+        .retry_after_for_future_revision(params.get("resourceVersion").map(String::as_str))
+        .await?
     {
+        return Ok(response);
+    }
+
+    if watch {
         info!("Watch request for all pods");
         // Parse WatchParams from the query parameters
         let watch_params = crate::handlers::watch::WatchParams {
@@ -1182,16 +1315,6 @@ pub async fn list_all_pods(
     }
 
     debug!("Listing all pods");
-
-    // Check authorization (cluster-wide list)
-    let attrs = RequestAttributes::new(auth_ctx.user, "list", "pods").with_api_group("");
-
-    match state.authorizer.authorize(&attrs).await? {
-        Decision::Allow => {}
-        Decision::Deny(reason) => {
-            return Err(rusternetes_common::Error::Forbidden(reason));
-        }
-    }
 
     let prefix = build_prefix("pods", None);
     let mut pods = state.storage.list::<Pod>(&prefix).await?;
@@ -1253,6 +1376,7 @@ pub async fn patch(
     State(state): State<Arc<ApiServerState>>,
     Extension(auth_ctx): Extension<AuthContext>,
     Path((namespace, name)): Path<(String, String)>,
+    OriginalUri(uri): OriginalUri,
     axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
     headers: HeaderMap,
     body: Bytes,
@@ -1260,10 +1384,14 @@ pub async fn patch(
     info!("Patching pod: {}/{}", namespace, name);
 
     // Check authorization - use 'patch' verb for RBAC
-    let attrs = RequestAttributes::new(auth_ctx.user, "patch", "pods")
+    let subresource = PodSpecSubresource::from_uri(&uri);
+    let mut attrs = RequestAttributes::new(auth_ctx.user, "patch", "pods")
         .with_namespace(&namespace)
         .with_api_group("")
         .with_name(&name);
+    if let Some(subresource) = subresource {
+        attrs = attrs.with_subresource(subresource.name());
+    }
 
     match state.authorizer.authorize(&attrs).await? {
         Decision::Allow => {}
@@ -1286,7 +1414,7 @@ pub async fn patch(
     // fieldManager are NOT server-side apply — they just track field ownership.
     // K8s ref: staging/src/k8s.io/apiserver/pkg/endpoints/handlers/patch.go
     let is_apply = content_type.contains("apply-patch");
-    if is_apply {
+    if is_apply && subresource.is_none() {
         if let Some(field_manager) = params.get("fieldManager") {
             use rusternetes_common::server_side_apply::{
                 server_side_apply, ApplyParams, ApplyResult,
@@ -1312,6 +1440,9 @@ pub async fn patch(
             let desired_json: serde_json::Value = serde_json::from_slice(&body).map_err(|e| {
                 rusternetes_common::Error::InvalidResource(format!("Invalid resource: {}", e))
             })?;
+            if current_json.is_none() {
+                reject_git_repo_volume(&desired_json)?;
+            }
 
             // Apply with server-side apply semantics
             let force = params
@@ -1342,6 +1473,9 @@ pub async fn patch(
                     // Ensure metadata matches URL
                     applied_pod.metadata.name = name.clone();
                     applied_pod.metadata.namespace = Some(namespace.clone());
+                    state.admit_pod(&mut applied_pod).await?;
+
+                    validate_certificate_projections(&mut applied_pod)?;
 
                     // Detect in-place pod resize for server-side apply
                     if let Some(ref current) = current_json {
@@ -1437,6 +1571,17 @@ pub async fn patch(
     // Ensure metadata matches URL (prevent changing name/namespace via patch)
     patched_pod.metadata.name = name.clone();
     patched_pod.metadata.namespace = Some(namespace.clone());
+    if let Some(subresource) = subresource {
+        crate::handlers::lifecycle::check_resource_version(
+            current_pod.metadata.resource_version.as_deref(),
+            patched_pod.metadata.resource_version.as_deref(),
+            &name,
+        )?;
+        subresource.prepare(&current_pod, &mut patched_pod)?;
+    }
+    state.admit_pod(&mut patched_pod).await?;
+
+    validate_certificate_projections(&mut patched_pod)?;
 
     // Detect in-place pod resize: if spec.containers[].resources changed,
     // set status.resize = "Proposed" so the kubelet picks it up (KEP-1287).
@@ -1477,7 +1622,9 @@ pub async fn patch(
     // PATCH is a read-modify-write operation, and between our read and write the
     // kubelet may update the pod status (incrementing resourceVersion). The patch
     // semantics merge fields, so this is safe.
-    patched_pod.metadata.resource_version = None;
+    if subresource.is_none() {
+        patched_pod.metadata.resource_version = None;
+    }
 
     // Update in storage
     let updated = state.storage.update(&key, &patched_pod).await?;
@@ -1602,10 +1749,174 @@ fn detect_container_resource_change(old_pod: &Pod, new_pod: &Pod) -> bool {
     }
 }
 
+fn validate_certificate_projections(pod: &mut Pod) -> Result<()> {
+    use rusternetes_common::resources::pod::{valid_projection_path, PodCertificateProjection};
+
+    for (volume_index, volume) in pod
+        .spec
+        .iter_mut()
+        .flat_map(|spec| spec.volumes.iter_mut().flatten())
+        .enumerate()
+    {
+        let mut paths = std::collections::HashSet::new();
+        for (source_index, source) in volume
+            .projected
+            .iter_mut()
+            .flat_map(|projected| projected.sources.iter_mut().flatten())
+            .enumerate()
+        {
+            let path = format!("spec.volumes[{volume_index}].projected.sources[{source_index}]");
+            let invalid = |field: &str, message: &str| {
+                rusternetes_common::Error::InvalidResource(format!(
+                    "Pod {:?} is invalid: {path}.{field}: {message}",
+                    pod.metadata.name
+                ))
+            };
+
+            if let Some(bundle) = &source.cluster_trust_bundle {
+                let named = bundle.name.as_deref().is_some_and(|s| !s.is_empty());
+                let by_signer = bundle.signer_name.as_deref().is_some_and(|s| !s.is_empty());
+                if named == by_signer || (named && bundle.label_selector.is_some()) {
+                    return Err(invalid(
+                        "clusterTrustBundle",
+                        "specify either name or signerName; labelSelector requires signerName",
+                    ));
+                }
+
+                if !valid_projection_path(&bundle.path) || !paths.insert(bundle.path.clone()) {
+                    return Err(invalid(
+                        "clusterTrustBundle.path",
+                        "invalid or duplicate path",
+                    ));
+                }
+            }
+
+            if let Some(cert) = &mut source.pod_certificate {
+                let min = PodCertificateProjection::MIN_EXPIRATION_SECONDS;
+                let max = PodCertificateProjection::MAX_EXPIRATION_SECONDS;
+                if let Some(seconds) = cert.max_expiration_seconds {
+                    let bound = if seconds < min {
+                        Some(format!(">= {min}"))
+                    } else if seconds > max {
+                        Some(format!("<= {max}"))
+                    } else {
+                        None
+                    };
+                    if let Some(bound) = bound {
+                        return Err(invalid(
+                            "podCertificate.maxExpirationSeconds",
+                            &format!(
+                                "Invalid value: {seconds}: if provided, maxExpirationSeconds must be {bound}"
+                            ),
+                        ));
+                    }
+                }
+
+                if !matches!(cert.signer_name.split_once('/'), Some((domain, name)) if !domain.is_empty() && !name.is_empty())
+                {
+                    return Err(invalid(
+                        "podCertificate.signerName",
+                        "must be a qualified signer name",
+                    ));
+                }
+
+                if !matches!(
+                    cert.key_type.as_str(),
+                    "RSA3072" | "RSA4096" | "ECDSAP256" | "ECDSAP384" | "ECDSAP521" | "ED25519"
+                ) {
+                    return Err(invalid("podCertificate.keyType", "unsupported key type"));
+                }
+
+                let cert_paths = cert.paths();
+                if cert_paths.iter().all(Option::is_none) {
+                    return Err(invalid(
+                        "podCertificate",
+                        "specify at least one of credentialBundlePath, keyPath, and certificateChainPath",
+                    ));
+                }
+
+                for (name, file) in ["credentialBundlePath", "keyPath", "certificateChainPath"]
+                    .into_iter()
+                    .zip(cert_paths)
+                {
+                    if let Some(file) = file {
+                        if !valid_projection_path(file) || !paths.insert(file.into()) {
+                            return Err(invalid(
+                                &format!("podCertificate.{name}"),
+                                "invalid or duplicate path",
+                            ));
+                        }
+                    }
+                }
+
+                cert.max_expiration_seconds
+                    .get_or_insert(PodCertificateProjection::DEFAULT_EXPIRATION_SECONDS);
+            }
+        }
+    }
+
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::collections::HashMap;
+
+    #[test]
+    fn pod_certificate_expiration_bounds_and_default_match_kubernetes() {
+        for (explicit, expected) in [
+            (None, Ok(86_400)),
+            (Some(3_600), Ok(3_600)),
+            (Some(7_862_400), Ok(7_862_400)),
+            (Some(3_599), Err(">= 3600")),
+            (Some(7_862_401), Err("<= 7862400")),
+        ] {
+            let mut pod: Pod = serde_json::from_value(serde_json::json!({
+                "apiVersion": "v1",
+                "kind": "Pod",
+                "metadata": {"name": "test"},
+                "spec": {
+                    "containers": [{"name": "app", "image": "example"}],
+                    "volumes": [{"name": "cert", "projected": {"sources": [{"podCertificate": {
+                        "signerName": "example.test/signer",
+                        "keyType": "ECDSAP256",
+                        "credentialBundlePath": "bundle.pem",
+                        "maxExpirationSeconds": explicit
+                    }}]}}]
+                }
+            }))
+            .unwrap();
+
+            let result = validate_certificate_projections(&mut pod);
+
+            match expected {
+                Ok(seconds) => {
+                    result.unwrap();
+                    let serialized = serde_json::to_value(&pod).unwrap();
+                    assert_eq!(
+                        serialized["spec"]["volumes"][0]["projected"]["sources"][0]
+                            ["podCertificate"]["maxExpirationSeconds"],
+                        seconds
+                    );
+                }
+                Err(bound) => {
+                    let error = result.unwrap_err();
+                    assert_eq!(
+                        error.to_string(),
+                        format!(
+                            "Invalid resource: Pod \"test\" is invalid: spec.volumes[0].projected.sources[0].podCertificate.maxExpirationSeconds: Invalid value: {}: if provided, maxExpirationSeconds must be {bound}",
+                            explicit.unwrap()
+                        )
+                    );
+                    assert_eq!(
+                        error.into_response().status(),
+                        StatusCode::UNPROCESSABLE_ENTITY
+                    );
+                }
+            }
+        }
+    }
 
     fn make_container_with_resources(
         name: &str,

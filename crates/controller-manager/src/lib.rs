@@ -15,16 +15,21 @@ use controllers::{
     replicaset::ReplicaSetController, replicationcontroller::ReplicationControllerController,
     resource_quota::ResourceQuotaController, service::ServiceController,
     serviceaccount::ServiceAccountController, statefulset::StatefulSetController,
-    ttl_controller::TTLController, volume_expansion::VolumeExpansionController,
-    volume_snapshot::VolumeSnapshotController, vpa::VerticalPodAutoscalerController,
+    storage_version_migration::StorageVersionMigrationController, ttl_controller::TTLController,
+    volume_expansion::VolumeExpansionController, volume_snapshot::VolumeSnapshotController,
+    vpa::VerticalPodAutoscalerController,
 };
 use rusternetes_storage::StorageBackend;
 use std::sync::Arc;
 use tracing::{error, info};
 
 /// Configuration for the controller-manager component.
+#[derive(Clone)]
 pub struct ControllerManagerConfig {
     pub sync_interval: u64,
+    pub admission_plugins: rusternetes_common::admission::PodAdmissionPlugins<StorageBackend>,
+    pub extra_local_provisioners: Vec<String>,
+    pub extra_namespaced_resources: Vec<String>,
 }
 
 /// Run the controller-manager component.
@@ -64,40 +69,47 @@ pub async fn run(
     });
 
     let s = storage.clone();
+    let plugins = config.admission_plugins.clone();
     tokio::spawn(async move {
-        let c = Arc::new(ReplicationControllerController::new(s, interval));
+        let c = Arc::new(
+            ReplicationControllerController::new(s, interval).with_admission_plugins(plugins),
+        );
         if let Err(e) = c.run().await {
             error!("ReplicationController controller error: {}", e);
         }
     });
 
     let s = storage.clone();
+    let plugins = config.admission_plugins.clone();
     tokio::spawn(async move {
-        let c = Arc::new(ReplicaSetController::new(s, interval));
+        let c = Arc::new(ReplicaSetController::new(s, interval).with_admission_plugins(plugins));
         if let Err(e) = c.run().await {
             error!("ReplicaSet controller error: {}", e);
         }
     });
 
     let s = storage.clone();
+    let plugins = config.admission_plugins.clone();
     tokio::spawn(async move {
-        let c = Arc::new(StatefulSetController::new(s));
+        let c = Arc::new(StatefulSetController::new(s).with_admission_plugins(plugins));
         if let Err(e) = c.run().await {
             error!("StatefulSet controller error: {}", e);
         }
     });
 
     let s = storage.clone();
+    let plugins = config.admission_plugins.clone();
     tokio::spawn(async move {
-        let c = Arc::new(DaemonSetController::new(s));
+        let c = Arc::new(DaemonSetController::new(s).with_admission_plugins(plugins));
         if let Err(e) = c.run().await {
             error!("DaemonSet controller error: {}", e);
         }
     });
 
     let s = storage.clone();
+    let plugins = config.admission_plugins;
     tokio::spawn(async move {
-        let c = Arc::new(JobController::new(s));
+        let c = Arc::new(JobController::new(s).with_admission_plugins(plugins));
         if let Err(e) = c.run().await {
             error!("Job controller error: {}", e);
         }
@@ -121,7 +133,10 @@ pub async fn run(
 
     let s = storage.clone();
     tokio::spawn(async move {
-        let c = Arc::new(DynamicProvisionerController::new(s));
+        let c = Arc::new(
+            DynamicProvisionerController::new(s)
+                .with_extra_local_provisioners(config.extra_local_provisioners),
+        );
         if let Err(e) = c.run().await {
             error!("Dynamic Provisioner controller error: {}", e);
         }
@@ -241,7 +256,10 @@ pub async fn run(
 
     let s = storage.clone();
     tokio::spawn(async move {
-        let c = Arc::new(NamespaceController::new(s));
+        let c = Arc::new(
+            NamespaceController::new(s)
+                .with_extra_namespaced_resources(config.extra_namespaced_resources),
+        );
         if let Err(e) = c.run().await {
             error!("Namespace controller error: {}", e);
         }
@@ -284,6 +302,14 @@ pub async fn run(
         let c = Arc::new(APIServiceAvailabilityController::new(s));
         if let Err(e) = c.run().await {
             error!("APIService availability controller error: {}", e);
+        }
+    });
+
+    let s = storage.clone();
+    tokio::spawn(async move {
+        let c = Arc::new(StorageVersionMigrationController::new(s));
+        if let Err(e) = c.run().await {
+            error!("StorageVersionMigration controller error: {}", e);
         }
     });
 

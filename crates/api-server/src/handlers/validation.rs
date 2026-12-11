@@ -8,8 +8,8 @@ use rusternetes_common::Error;
 use std::collections::{HashMap, HashSet};
 
 /// Find duplicate JSON keys at any nesting level of a JSON object string.
-/// Returns the first duplicate key found (just the key name, not dotted path), or None.
-/// This scans each `{...}` object at every depth for duplicate keys within that object.
+/// Returns the dotted path of the first duplicate key, if any.
+#[cfg(test)]
 fn find_duplicate_json_key(json_str: &str) -> Option<String> {
     let dups = find_all_duplicate_json_keys(json_str);
     dups.into_iter().next()
@@ -103,12 +103,7 @@ fn find_duplicates_in_object(
 
         // Now we need to skip the value, but also recurse into objects/arrays
         // to check for nested duplicates
-        match collect_value_duplicates(bytes, pos, &dotted_path, results) {
-            Some(end) => {
-                pos = end;
-            }
-            None => return None,
-        }
+        pos = collect_value_duplicates(bytes, pos, &dotted_path, results)?;
     }
 }
 
@@ -148,13 +143,8 @@ fn collect_value_duplicates(
                 }
 
                 let elem_prefix = format!("{}[{}]", prefix, idx);
-                match collect_value_duplicates(bytes, p, &elem_prefix, results) {
-                    Some(end) => {
-                        p = end;
-                        idx += 1;
-                    }
-                    None => return None,
-                }
+                p = collect_value_duplicates(bytes, p, &elem_prefix, results)?;
+                idx += 1;
             }
         }
         _ => {
@@ -175,26 +165,9 @@ fn skip_whitespace(bytes: &[u8], mut pos: usize) -> usize {
 /// Extract a JSON string starting at `pos` (which should point to '"').
 /// Returns (string_content, position_after_closing_quote).
 fn extract_string(bytes: &[u8], pos: usize) -> Option<(String, usize)> {
-    if pos >= bytes.len() || bytes[pos] != b'"' {
-        return None;
-    }
-    let mut i = pos + 1;
-    let mut s = String::new();
-    while i < bytes.len() {
-        if bytes[i] == b'\\' {
-            i += 1;
-            if i < bytes.len() {
-                s.push(bytes[i] as char);
-            }
-            i += 1;
-        } else if bytes[i] == b'"' {
-            return Some((s, i + 1));
-        } else {
-            s.push(bytes[i] as char);
-            i += 1;
-        }
-    }
-    None
+    let end = skip_json_value(bytes, pos)?;
+    let key = serde_json::from_slice(&bytes[pos..end]).ok()?;
+    Some((key, end))
 }
 
 /// Skip an entire JSON value (string, number, object, array, bool, null)
@@ -321,12 +294,6 @@ fn skip_json_value(bytes: &[u8], pos: usize) -> Option<usize> {
     }
 }
 
-/// Public wrapper for `find_duplicate_json_key` so handlers can call it directly
-/// (e.g. for CRD creation where serde silently merges duplicate keys).
-pub fn find_duplicate_json_key_public(json_str: &str) -> Option<String> {
-    find_duplicate_json_key(json_str)
-}
-
 /// Recursively find fields in `original` that are not present in `canonical`.
 /// Returns a list of dotted field paths for unknown fields.
 fn find_unknown_fields_recursive(
@@ -334,6 +301,7 @@ fn find_unknown_fields_recursive(
     canonical: &serde_json::Value,
     prefix: &str,
     unknown: &mut Vec<String>,
+    is_crd: bool,
 ) {
     match (original, canonical) {
         (serde_json::Value::Object(orig_map), serde_json::Value::Object(canon_map)) => {
@@ -343,10 +311,28 @@ fn find_unknown_fields_recursive(
                 } else {
                     format!("{}.{}", prefix, key)
                 };
-                if let Some(canon_val) = canon_map.get(key) {
+                if is_crd
+                    && key == "openAPIV3Schema"
+                    && prefix.starts_with("spec.versions[")
+                    && prefix.ends_with("].schema")
+                {
+                    find_unknown_schema_fields(orig_val, &field_path, unknown);
+                } else if let Some(canon_val) = canon_map.get(key) {
                     // Recurse into nested objects
-                    find_unknown_fields_recursive(orig_val, canon_val, &field_path, unknown);
-                } else if !orig_val.is_null() {
+                    find_unknown_fields_recursive(
+                        orig_val,
+                        canon_val,
+                        &field_path,
+                        unknown,
+                        is_crd,
+                    );
+                } else if !orig_val.is_null()
+                    // ObjectMeta skips serializing empty UIDs, including in pod templates.
+                    && !(key == "uid"
+                        && orig_val.as_str() == Some("")
+                        && prefix.rsplit('.').next() == Some("metadata")
+                        && canon_map.contains_key("name"))
+                {
                     // A field present in the original but missing from the
                     // canonical (re-serialized) JSON is unknown — unless its
                     // value is `null`.  Optional fields annotated with
@@ -363,12 +349,150 @@ fn find_unknown_fields_recursive(
             // For arrays, check element-by-element if both have the same length
             for (i, (orig_elem, canon_elem)) in orig_arr.iter().zip(canon_arr.iter()).enumerate() {
                 let field_path = format!("{}[{}]", prefix, i);
-                find_unknown_fields_recursive(orig_elem, canon_elem, &field_path, unknown);
+                find_unknown_fields_recursive(orig_elem, canon_elem, &field_path, unknown, is_crd);
             }
         }
         _ => {
             // Scalar values — nothing to check
         }
+    }
+}
+
+/// CRD schema serialization omits Go zero values. Strict decoding must check
+/// field names instead, including inside the protobuf decoder's schema unions.
+fn find_unknown_schema_fields(schema: &serde_json::Value, path: &str, unknown: &mut Vec<String>) {
+    use serde_json::Value;
+
+    match schema {
+        Value::Object(fields) => {
+            for (key, value) in fields {
+                let field = format!("{path}.{key}");
+
+                match key.as_str() {
+                    "properties" | "patternProperties" | "definitions" | "$defs"
+                    | "dependencies" => {
+                        if let Some(entries) = value.as_object() {
+                            for (name, child) in entries {
+                                find_unknown_schema_fields(
+                                    child,
+                                    &format!("{field}.{name}"),
+                                    unknown,
+                                );
+                            }
+                        }
+                    }
+                    "allOf" | "anyOf" | "oneOf" | "not" => {
+                        find_unknown_schema_fields(value, &field, unknown);
+                    }
+                    "items" | "additionalProperties" | "additionalItems" => {
+                        if let Some(wrapper) = value.as_object().filter(|wrapper| {
+                            wrapper.contains_key("schema")
+                                || (key == "items" && wrapper.contains_key("jsonSchemas"))
+                                || (key != "items" && wrapper.contains_key("allows"))
+                        }) {
+                            for (member, child) in wrapper {
+                                let member_path = format!("{field}.{member}");
+
+                                match member.as_str() {
+                                    "schema" => {
+                                        find_unknown_schema_fields(child, &member_path, unknown)
+                                    }
+                                    "jsonSchemas" if key == "items" => {
+                                        find_unknown_schema_fields(child, &member_path, unknown);
+                                    }
+                                    "allows" if key != "items" => {}
+                                    _ => unknown.push(member_path),
+                                }
+                            }
+                        } else {
+                            find_unknown_schema_fields(value, &field, unknown);
+                        }
+                    }
+                    "externalDocs" => {
+                        find_unknown_fields_in_object(
+                            value,
+                            &field,
+                            &["description", "url"],
+                            unknown,
+                        );
+                    }
+                    "x-kubernetes-validations" => {
+                        if let Some(rules) = value.as_array() {
+                            for (index, rule) in rules.iter().enumerate() {
+                                find_unknown_fields_in_object(
+                                    rule,
+                                    &format!("{field}[{index}]"),
+                                    &[
+                                        "rule",
+                                        "message",
+                                        "messageExpression",
+                                        "reason",
+                                        "fieldPath",
+                                        "optionalOldSelf",
+                                    ],
+                                    unknown,
+                                );
+                            }
+                        }
+                    }
+                    "id"
+                    | "$schema"
+                    | "$ref"
+                    | "description"
+                    | "type"
+                    | "format"
+                    | "title"
+                    | "default"
+                    | "maximum"
+                    | "exclusiveMaximum"
+                    | "minimum"
+                    | "exclusiveMinimum"
+                    | "maxLength"
+                    | "minLength"
+                    | "pattern"
+                    | "maxItems"
+                    | "minItems"
+                    | "uniqueItems"
+                    | "multipleOf"
+                    | "enum"
+                    | "maxProperties"
+                    | "minProperties"
+                    | "required"
+                    | "example"
+                    | "nullable"
+                    | "x-kubernetes-preserve-unknown-fields"
+                    | "x-kubernetes-embedded-resource"
+                    | "x-kubernetes-int-or-string"
+                    | "x-kubernetes-list-map-keys"
+                    | "x-kubernetes-list-type"
+                    | "x-kubernetes-map-type"
+                    | "x-kubernetes-unions" => {}
+                    _ => unknown.push(field),
+                }
+            }
+        }
+        Value::Array(items) => {
+            for (index, item) in items.iter().enumerate() {
+                find_unknown_schema_fields(item, &format!("{path}[{index}]"), unknown);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn find_unknown_fields_in_object(
+    value: &serde_json::Value,
+    path: &str,
+    known: &[&str],
+    unknown: &mut Vec<String>,
+) {
+    if let Some(fields) = value.as_object() {
+        unknown.extend(
+            fields
+                .keys()
+                .filter(|key| !known.contains(&key.as_str()))
+                .map(|key| format!("{path}.{key}")),
+        );
     }
 }
 
@@ -391,15 +515,17 @@ pub enum FieldValidationMode {
 }
 
 impl FieldValidationMode {
-    /// Resolve the mode from the query param map, defaulting to `Strict` when
-    /// the param is absent. Unknown values fall back to `Strict` to match
-    /// upstream's conservative behaviour.
+    /// Resolve the mode from the query param map, defaulting to `Warn` when
+    /// the param is absent (the upstream default since 1.23). Unknown values
+    /// fall back to `Strict`.
     pub fn from_query(params: &HashMap<String, String>) -> Self {
         match params.get("fieldValidation").map(|v| v.as_str()) {
-            Some("Warn") => Self::Warn,
+            Some("Strict") => Self::Strict,
             Some("Ignore") => Self::Ignore,
-            // Strict, missing, or unknown values: default to Strict per
-            // K8s 1.25+ server-side default.
+            // Missing: Warn, the API server's default since 1.23
+            // (KEP-2885; kubectl asks Strict explicitly, client-go asks
+            // nothing). Unknown values: Strict, the conservative reading.
+            None | Some("Warn") => Self::Warn,
             _ => Self::Strict,
         }
     }
@@ -416,6 +542,21 @@ fn build_strict_decoding_message(unknown: &[String], duplicates: &[String]) -> S
         parts.push(format!("duplicate field \"{}\"", field));
     }
     format!("strict decoding error: {}", parts.join(", "))
+}
+
+/// Report duplicates when typed deserialization fails before strict field
+/// validation can run (e.g. a repeated field recognized by Serde).
+pub(crate) fn strict_duplicate_error(
+    params: &HashMap<String, String>,
+    body: &[u8],
+) -> Option<Error> {
+    if FieldValidationMode::from_query(params) != FieldValidationMode::Strict {
+        return None;
+    }
+
+    let duplicates = find_all_duplicate_json_keys(std::str::from_utf8(body).ok()?);
+    (!duplicates.is_empty())
+        .then(|| Error::BadRequest(build_strict_decoding_message(&[], &duplicates)))
 }
 
 /// Validate the request body against the parsed resource per the
@@ -467,7 +608,9 @@ pub fn validate_strict_fields(
 
     // Collect unknown field paths.
     let mut unknown = Vec::new();
-    find_unknown_fields_recursive(&original, &canonical, "", &mut unknown);
+    let is_crd = canonical.get("kind").and_then(|v| v.as_str()) == Some("CustomResourceDefinition")
+        && canonical.get("apiVersion").and_then(|v| v.as_str()) == Some("apiextensions.k8s.io/v1");
+    find_unknown_fields_recursive(&original, &canonical, "", &mut unknown, is_crd);
 
     // Collect duplicate field paths from the raw bytes (serde_json silently
     // takes the last duplicate so we must rescan).
@@ -655,6 +798,81 @@ mod tests {
     }
 
     #[test]
+    fn duplicate_detection_decodes_escaped_keys() {
+        let json = r#"{"fields": [{"format": "one", "\u0066ormat": "two"}]}"#;
+
+        assert_eq!(find_all_duplicate_json_keys(json), ["fields[0].format"]);
+    }
+
+    #[test]
+    fn strict_crd_validation_checks_schema_keys_not_serialized_defaults() {
+        let mut body: serde_json::Value = serde_json::from_str(
+            r#"{
+            "apiVersion": "apiextensions.k8s.io/v1",
+            "kind": "CustomResourceDefinition",
+            "metadata": {"name": "examples.example.com"},
+            "spec": {
+                "group": "example.com",
+                "scope": "Cluster",
+                "names": {"kind": "Example", "plural": "examples"},
+                "versions": [{
+                    "name": "v1", "served": true, "storage": true,
+                    "schema": {"openAPIV3Schema": {
+                        "id": "", "$schema": "", "$ref": "", "type": "object",
+                        "description": "", "title": "", "format": "", "pattern": "",
+                        "exclusiveMaximum": false, "exclusiveMinimum": false, "uniqueItems": false,
+                        "minimum": 0, "maximum": 5, "multipleOf": 0.5,
+                        "minLength": 0, "maxLength": 5, "minItems": 0, "maxItems": 5,
+                        "minProperties": 0, "maxProperties": 5, "nullable": false,
+                        "required": [], "enum": [], "default": {"userKey": true}, "example": null,
+                        "items": {"jsonSchemas": [{"description": ""}]},
+                        "additionalItems": {"allows": false},
+                        "additionalProperties": {"allows": true, "schema": {"title": ""}},
+                        "allOf": [{"not": {"format": ""}}], "anyOf": [], "oneOf": [],
+                        "patternProperties": {"^x": {"pattern": ""}},
+                        "definitions": {"A": {"description": ""}},
+                        "$defs": {"B": {"description": ""}},
+                        "dependencies": {"key1": ["key2"], "key2": {"required": []}},
+                        "externalDocs": {"url": "https://example.com", "description": ""},
+                        "x-kubernetes-preserve-unknown-fields": true,
+                        "x-kubernetes-embedded-resource": false, "x-kubernetes-int-or-string": false,
+                        "x-kubernetes-list-map-keys": [], "x-kubernetes-list-type": "",
+                        "x-kubernetes-map-type": "", "x-kubernetes-unions": [],
+                        "x-kubernetes-validations": [{"rule": "true", "messageExpression": ""}]
+                    }}
+                }]
+            }
+        }"#,
+        )
+        .unwrap();
+        let params = HashMap::from([("fieldValidation".to_string(), "Strict".to_string())]);
+        let schema_path = "/spec/versions/0/schema/openAPIV3Schema";
+        let parsed: rusternetes_common::resources::CustomResourceDefinition =
+            serde_json::from_value(body.clone()).unwrap();
+
+        validate_strict_fields(&params, body.to_string().as_bytes(), &parsed).unwrap();
+
+        let schema = body.pointer_mut(schema_path).unwrap();
+        schema["$defs"]["B"]["typo"] = serde_json::Value::Null;
+        schema["items"]["jsonSchemas"][0]["typo"] = serde_json::json!(false);
+        schema["additionalProperties"]["schema"]["typo"] = serde_json::json!("");
+        schema["allOf"][0]["not"]["typo"] = serde_json::json!(1);
+
+        let error = validate_strict_fields(&params, body.to_string().as_bytes(), &parsed)
+            .unwrap_err()
+            .to_string();
+
+        for path in [
+            "$defs.B.typo",
+            "items.jsonSchemas[0].typo",
+            "additionalProperties.schema.typo",
+            "allOf[0].not.typo",
+        ] {
+            assert!(error.contains(path), "{error}");
+        }
+    }
+
+    #[test]
     fn test_empty_object() {
         assert_eq!(find_duplicate_json_key("{}"), None);
     }
@@ -741,9 +959,9 @@ mod tests {
     }
 
     #[test]
-    fn test_strict_validation_default_is_strict() {
-        // K8s 1.25+ default: missing ?fieldValidation= behaves like
-        // ?fieldValidation=Strict, so unknown fields must be rejected.
+    fn test_strict_validation_default_is_warn() {
+        // The API server's default since 1.23 (KEP-2885): a missing
+        // ?fieldValidation= warns about unknown fields and accepts the object.
         #[derive(serde::Serialize, serde::Deserialize)]
         struct Simple {
             name: String,
@@ -755,17 +973,9 @@ mod tests {
         };
         let params = HashMap::new(); // no fieldValidation param
 
-        let result = validate_strict_fields(&params, body, &parsed);
-        assert!(
-            result.is_err(),
-            "default mode must reject unknown fields (K8s 1.25+ default is Strict)"
-        );
-        let err_msg = format!("{}", result.unwrap_err());
-        assert!(
-            err_msg.contains("strict decoding error") && err_msg.contains("unknown field"),
-            "default rejection should match strict decoder format: {}",
-            err_msg
-        );
+        let warnings = validate_strict_fields(&params, body, &parsed)
+            .expect("default mode accepts unknown fields");
+        assert_eq!(warnings, vec!["unknown field \"extra\"".to_string()]);
     }
 
     #[test]
@@ -950,11 +1160,11 @@ mod tests {
     }
 
     #[test]
-    fn test_field_validation_mode_from_query_defaults_to_strict() {
+    fn test_field_validation_mode_from_query_defaults_to_warn() {
         let empty = HashMap::new();
         assert_eq!(
             FieldValidationMode::from_query(&empty),
-            FieldValidationMode::Strict
+            FieldValidationMode::Warn
         );
 
         let mut warn = HashMap::new();
@@ -977,5 +1187,51 @@ mod tests {
             FieldValidationMode::from_query(&strict),
             FieldValidationMode::Strict
         );
+    }
+
+    #[test]
+    fn strict_decode_accepts_certificate_projections_but_not_unknown_fields() {
+        use rusternetes_common::resources::Pod;
+
+        let mut body = serde_json::json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": {"name": "identity"},
+            "spec": {
+                "containers": [{"name": "app", "image": "example"}],
+                "volumes": [{"name": "tls", "projected": {"sources": [
+                    {"podCertificate": {
+                        "signerName": "example.test/signer",
+                        "keyType": "ED25519",
+                        "maxExpirationSeconds": 3600,
+                        "credentialBundlePath": "bundle.pem",
+                        "keyPath": "key.pem",
+                        "certificateChainPath": "chain.pem",
+                        "userAnnotations": {"example.test/policy": "strict"}
+                    }},
+                    {"clusterTrustBundle": {
+                        "signerName": "example.test/signer",
+                        "labelSelector": {},
+                        "optional": true,
+                        "path": "ca.pem"
+                    }}
+                ]}}]
+            }
+        });
+        let mut params = HashMap::new();
+        params.insert("fieldValidation".to_string(), "Strict".to_string());
+        let typed: Pod = serde_json::from_value(body.clone()).unwrap();
+
+        assert!(
+            validate_strict_fields(&params, &serde_json::to_vec(&body).unwrap(), &typed)
+                .unwrap()
+                .is_empty()
+        );
+
+        body["spec"]["volumes"][0]["projected"]["sources"][0]["podCertificate"]["maxExpiry"] =
+            3600.into();
+        let error = validate_strict_fields(&params, &serde_json::to_vec(&body).unwrap(), &typed)
+            .unwrap_err();
+        assert!(error.to_string().contains("podCertificate.maxExpiry"));
     }
 }

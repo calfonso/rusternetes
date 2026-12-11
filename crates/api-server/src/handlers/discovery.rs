@@ -4,6 +4,7 @@ use axum::{
     response::{IntoResponse, Response},
     Json,
 };
+use rusternetes_common::kubernetes_version;
 use serde::{Deserialize, Serialize};
 
 /// Version information
@@ -187,9 +188,27 @@ pub async fn get_api_groups(
     state: Option<axum::extract::State<std::sync::Arc<crate::state::ApiServerState>>>,
     headers: HeaderMap,
 ) -> Response {
-    if let Some(disc_version) = aggregated_discovery_version(&headers) {
+    let registered = match &state {
+        Some(axum::extract::State(state)) => {
+            crate::handlers::generic::list_registered_apiservice_groups(state).await
+        }
+        None => Vec::new(),
+    };
+    // The inline discovery document does not have resource lists from remote
+    // API servers. If the client also accepts legacy discovery, let it fetch
+    // each registered APIService's group/version document from its backend.
+    let accepts_legacy = headers
+        .get(header::ACCEPT)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|accept| {
+            accept
+                .split(',')
+                .any(|value| value.trim() == "application/json")
+        });
+    let use_inline = registered.is_empty() || !accepts_legacy;
+    if let Some(disc_version) = aggregated_discovery_version(&headers).filter(|_| use_inline) {
         // Return aggregated discovery format for /apis with inline resources
-        // Build groups, handling autoscaling specially (v1 + v2)
+        // Build groups, handling multi-version groups specially
         let mut groups: Vec<serde_json::Value> = Vec::new();
         let mut seen_groups: std::collections::HashSet<String> = std::collections::HashSet::new();
         for (name, version) in get_api_group_names() {
@@ -197,8 +216,8 @@ pub async fn get_api_groups(
                 continue;
             }
             seen_groups.insert(name.to_string());
-            let versions = if name == "autoscaling" {
-                vec![
+            let versions = match name {
+                "autoscaling" => vec![
                     serde_json::json!({
                         "version": "v2",
                         "resources": get_aggregated_resources_for_group("autoscaling", "v2"),
@@ -209,13 +228,60 @@ pub async fn get_api_groups(
                         "resources": get_aggregated_resources_for_group("autoscaling", "v1"),
                         "freshness": "Current"
                     }),
-                ]
-            } else {
-                vec![serde_json::json!({
+                ],
+                "admissionregistration.k8s.io" => vec![
+                    serde_json::json!({
+                        "version": "v1",
+                        "resources": get_aggregated_resources_for_group("admissionregistration.k8s.io", "v1"),
+                        "freshness": "Current"
+                    }),
+                    serde_json::json!({
+                        "version": "v1beta1",
+                        "resources": get_aggregated_resources_for_group("admissionregistration.k8s.io", "v1beta1"),
+                        "freshness": "Current"
+                    }),
+                ],
+                "metrics.k8s.io" => vec![
+                    serde_json::json!({
+                        "version": "v1",
+                        "resources": get_aggregated_resources_for_group("metrics.k8s.io", "v1"),
+                        "freshness": "Current"
+                    }),
+                    serde_json::json!({
+                        "version": "v1beta1",
+                        "resources": get_aggregated_resources_for_group("metrics.k8s.io", "v1beta1"),
+                        "freshness": "Current"
+                    }),
+                ],
+                "certificates.k8s.io" => vec![
+                    serde_json::json!({
+                        "version": "v1",
+                        "resources": get_aggregated_resources_for_group("certificates.k8s.io", "v1"),
+                        "freshness": "Current"
+                    }),
+                    serde_json::json!({
+                        "version": "v1beta1",
+                        "resources": get_aggregated_resources_for_group("certificates.k8s.io", "v1beta1"),
+                        "freshness": "Current"
+                    }),
+                ],
+                "resource.k8s.io" => vec![
+                    serde_json::json!({
+                        "version": "v1",
+                        "resources": get_aggregated_resources_for_group("resource.k8s.io", "v1"),
+                        "freshness": "Current"
+                    }),
+                    serde_json::json!({
+                        "version": "v1alpha3",
+                        "resources": get_aggregated_resources_for_group("resource.k8s.io", "v1alpha3"),
+                        "freshness": "Current"
+                    }),
+                ],
+                _ => vec![serde_json::json!({
                     "version": version,
                     "resources": get_aggregated_resources_for_group(name, version),
                     "freshness": "Current"
-                })]
+                })],
             };
             groups.push(serde_json::json!({
                 "metadata": { "name": name },
@@ -229,6 +295,8 @@ pub async fn get_api_groups(
         // K8s aggregated discovery returns one group entry with ALL resources nested
         // under their respective versions.
         if let Some(axum::extract::State(ref st)) = state {
+            seen_groups.extend(st.extensions.api_groups().map(|g| g.name));
+            groups.extend(st.extensions.aggregated_groups());
             use rusternetes_storage::Storage;
             let crd_prefix = rusternetes_storage::build_prefix("customresourcedefinitions", None);
             if let Ok(crds) = st.storage.list::<serde_json::Value>(&crd_prefix).await {
@@ -449,10 +517,16 @@ pub async fn get_api_groups(
         // admissionregistration.k8s.io API group
         APIGroup {
             name: "admissionregistration.k8s.io".to_string(),
-            versions: vec![GroupVersionForDiscovery {
-                group_version: "admissionregistration.k8s.io/v1".to_string(),
-                version: "v1".to_string(),
-            }],
+            versions: vec![
+                GroupVersionForDiscovery {
+                    group_version: "admissionregistration.k8s.io/v1".to_string(),
+                    version: "v1".to_string(),
+                },
+                GroupVersionForDiscovery {
+                    group_version: "admissionregistration.k8s.io/v1beta1".to_string(),
+                    version: "v1beta1".to_string(),
+                },
+            ],
             preferred_version: GroupVersionForDiscovery {
                 group_version: "admissionregistration.k8s.io/v1".to_string(),
                 version: "v1".to_string(),
@@ -485,10 +559,16 @@ pub async fn get_api_groups(
         // certificates.k8s.io API group
         APIGroup {
             name: "certificates.k8s.io".to_string(),
-            versions: vec![GroupVersionForDiscovery {
-                group_version: "certificates.k8s.io/v1".to_string(),
-                version: "v1".to_string(),
-            }],
+            versions: vec![
+                GroupVersionForDiscovery {
+                    group_version: "certificates.k8s.io/v1".to_string(),
+                    version: "v1".to_string(),
+                },
+                GroupVersionForDiscovery {
+                    group_version: "certificates.k8s.io/v1beta1".to_string(),
+                    version: "v1beta1".to_string(),
+                },
+            ],
             preferred_version: GroupVersionForDiscovery {
                 group_version: "certificates.k8s.io/v1".to_string(),
                 version: "v1".to_string(),
@@ -572,16 +652,22 @@ pub async fn get_api_groups(
                 version: "v1".to_string(),
             },
         },
-        // metrics.k8s.io API group
+        // metrics.k8s.io API group (KEP-5207 GA: v1 preferred alongside v1beta1)
         APIGroup {
             name: "metrics.k8s.io".to_string(),
-            versions: vec![GroupVersionForDiscovery {
-                group_version: "metrics.k8s.io/v1beta1".to_string(),
-                version: "v1beta1".to_string(),
-            }],
+            versions: vec![
+                GroupVersionForDiscovery {
+                    group_version: "metrics.k8s.io/v1".to_string(),
+                    version: "v1".to_string(),
+                },
+                GroupVersionForDiscovery {
+                    group_version: "metrics.k8s.io/v1beta1".to_string(),
+                    version: "v1beta1".to_string(),
+                },
+            ],
             preferred_version: GroupVersionForDiscovery {
-                group_version: "metrics.k8s.io/v1beta1".to_string(),
-                version: "v1beta1".to_string(),
+                group_version: "metrics.k8s.io/v1".to_string(),
+                version: "v1".to_string(),
             },
         },
         // custom.metrics.k8s.io API group
@@ -596,15 +682,33 @@ pub async fn get_api_groups(
                 version: "v1beta2".to_string(),
             },
         },
-        // resource.k8s.io API group
+        // resource.k8s.io API group (1.37 GA + v1alpha3 for DeviceTaintRule)
         APIGroup {
             name: "resource.k8s.io".to_string(),
-            versions: vec![GroupVersionForDiscovery {
+            versions: vec![
+                GroupVersionForDiscovery {
+                    group_version: "resource.k8s.io/v1".to_string(),
+                    version: "v1".to_string(),
+                },
+                GroupVersionForDiscovery {
+                    group_version: "resource.k8s.io/v1alpha3".to_string(),
+                    version: "v1alpha3".to_string(),
+                },
+            ],
+            preferred_version: GroupVersionForDiscovery {
                 group_version: "resource.k8s.io/v1".to_string(),
+                version: "v1".to_string(),
+            },
+        },
+        // storagemigration.k8s.io API group (KEP-4192 GA in 1.37)
+        APIGroup {
+            name: "storagemigration.k8s.io".to_string(),
+            versions: vec![GroupVersionForDiscovery {
+                group_version: "storagemigration.k8s.io/v1".to_string(),
                 version: "v1".to_string(),
             }],
             preferred_version: GroupVersionForDiscovery {
-                group_version: "resource.k8s.io/v1".to_string(),
+                group_version: "storagemigration.k8s.io/v1".to_string(),
                 version: "v1".to_string(),
             },
         },
@@ -639,11 +743,12 @@ pub async fn get_api_groups(
     // kubectl create/explain fails with "no matches for kind".
     // K8s ref: apiextensions-apiserver registers CRD API groups dynamically.
     if let Some(axum::extract::State(ref st)) = state {
+        groups.extend(st.extensions.api_groups());
         use rusternetes_storage::Storage;
         let crd_prefix = rusternetes_storage::build_prefix("customresourcedefinitions", None);
         if let Ok(crds) = st.storage.list::<serde_json::Value>(&crd_prefix).await {
             let mut seen_groups: std::collections::HashSet<String> =
-                std::collections::HashSet::new();
+                groups.iter().map(|g| g.name.clone()).collect();
             for crd in &crds {
                 let group = crd.pointer("/spec/group").and_then(|v| v.as_str());
                 let versions_arr = crd.pointer("/spec/versions").and_then(|v| v.as_array());
@@ -682,8 +787,7 @@ pub async fn get_api_groups(
 
     // Merge in groups registered via APIService (kube-aggregator).
     // Skip groups we already expose to avoid duplicates.
-    if let Some(axum::extract::State(ref st)) = state {
-        let registered = crate::handlers::generic::list_registered_apiservice_groups(st).await;
+    if !registered.is_empty() {
         let known: std::collections::HashSet<String> =
             groups.iter().map(|g| g.name.clone()).collect();
         for entry in registered {
@@ -731,7 +835,7 @@ pub async fn get_api_groups(
 }
 
 /// Helper to get all API group names and their preferred versions
-fn get_api_group_names() -> Vec<(&'static str, &'static str)> {
+pub(crate) fn get_api_group_names() -> Vec<(&'static str, &'static str)> {
     vec![
         ("apps", "v1"),
         ("batch", "v1"),
@@ -751,9 +855,10 @@ fn get_api_group_names() -> Vec<(&'static str, &'static str)> {
         ("authorization.k8s.io", "v1"),
         ("autoscaling", "v2"),
         ("policy", "v1"),
-        ("metrics.k8s.io", "v1beta1"),
+        ("metrics.k8s.io", "v1"),
         ("custom.metrics.k8s.io", "v1beta2"),
         ("resource.k8s.io", "v1"),
+        ("storagemigration.k8s.io", "v1"),
         ("events.k8s.io", "v1"),
         ("apiregistration.k8s.io", "v1"),
     ]
@@ -812,14 +917,41 @@ fn get_aggregated_resources_for_group(group: &str, version: &str) -> Vec<serde_j
         entry
     };
 
-    // Wrapper that defaults to no short names (most resources)
+    // Most resources have no short names. Include aliases also advertised by
+    // the corresponding legacy discovery endpoints.
     let res = |name: &str,
                singular: &str,
                kind: &str,
                namespaced: bool,
                verbs: &[&str],
                subresources: Vec<serde_json::Value>| {
-        res_with_short(name, singular, kind, namespaced, verbs, subresources, None)
+        let short_names = match name {
+            "customresourcedefinitions" => Some(vec!["crd", "crds"]),
+            "certificatesigningrequests" => Some(vec!["csr"]),
+            "events" => Some(vec!["ev"]),
+            "leases" => Some(vec!["lease"]),
+            "poddisruptionbudgets" => Some(vec!["pdb"]),
+            "deployments" => Some(vec!["deploy"]),
+            "replicasets" => Some(vec!["rs"]),
+            "daemonsets" => Some(vec!["ds"]),
+            "statefulsets" => Some(vec!["sts"]),
+            "ingresses" => Some(vec!["ing"]),
+            "networkpolicies" => Some(vec!["netpol"]),
+            "cronjobs" => Some(vec!["cj"]),
+            "priorityclasses" => Some(vec!["pc"]),
+            "storageclasses" => Some(vec!["sc"]),
+            "horizontalpodautoscalers" => Some(vec!["hpa"]),
+            _ => None,
+        };
+        res_with_short(
+            name,
+            singular,
+            kind,
+            namespaced,
+            verbs,
+            subresources,
+            short_names,
+        )
     };
 
     let all_verbs: &[&str] = &[
@@ -863,6 +995,7 @@ fn get_aggregated_resources_for_group(group: &str, version: &str) -> Vec<serde_j
                     sub("binding", "Binding", &["create"]),
                     sub("eviction", "Eviction", &["create"]),
                     sub("ephemeralcontainers", "Pod", &["get", "patch", "update"]),
+                    sub("resize", "Pod", &["get", "patch", "update"]),
                     sub("proxy", "Pod", &["get", "put", "post", "delete", "patch"]),
                 ],
                 Some(vec!["po"]),
@@ -997,6 +1130,24 @@ fn get_aggregated_resources_for_group(group: &str, version: &str) -> Vec<serde_j
                 vec![],
             ),
         ],
+        "admissionregistration.k8s.io" if version == "v1beta1" => vec![
+            res(
+                "mutatingadmissionpolicies",
+                "mutatingadmissionpolicy",
+                "MutatingAdmissionPolicy",
+                false,
+                all_verbs,
+                vec![],
+            ),
+            res(
+                "mutatingadmissionpolicybindings",
+                "mutatingadmissionpolicybinding",
+                "MutatingAdmissionPolicyBinding",
+                false,
+                all_verbs,
+                vec![],
+            ),
+        ],
         "admissionregistration.k8s.io" => vec![
             res(
                 "validatingwebhookconfigurations",
@@ -1026,6 +1177,22 @@ fn get_aggregated_resources_for_group(group: &str, version: &str) -> Vec<serde_j
                 "validatingadmissionpolicybindings",
                 "validatingadmissionpolicybinding",
                 "ValidatingAdmissionPolicyBinding",
+                false,
+                all_verbs,
+                vec![],
+            ),
+            res(
+                "mutatingadmissionpolicies",
+                "mutatingadmissionpolicy",
+                "MutatingAdmissionPolicy",
+                false,
+                all_verbs,
+                vec![],
+            ),
+            res(
+                "mutatingadmissionpolicybindings",
+                "mutatingadmissionpolicybinding",
+                "MutatingAdmissionPolicyBinding",
                 false,
                 all_verbs,
                 vec![],
@@ -1205,21 +1372,57 @@ fn get_aggregated_resources_for_group(group: &str, version: &str) -> Vec<serde_j
             vec![sub("status", "CustomResourceDefinition", status_verbs)],
         )],
         "coordination.k8s.io" => vec![res("leases", "lease", "Lease", true, all_verbs, vec![])],
-        "certificates.k8s.io" => vec![res(
-            "certificatesigningrequests",
-            "certificatesigningrequest",
-            "CertificateSigningRequest",
-            false,
-            all_verbs,
-            vec![
-                sub("status", "CertificateSigningRequest", status_verbs),
-                sub(
-                    "approval",
-                    "CertificateSigningRequest",
-                    &["get", "patch", "update"],
-                ),
-            ],
-        )],
+        "certificates.k8s.io" if version == "v1beta1" => vec![
+            res(
+                "clustertrustbundles",
+                "clustertrustbundle",
+                "ClusterTrustBundle",
+                false,
+                all_verbs,
+                vec![],
+            ),
+            res(
+                "podcertificaterequests",
+                "podcertificaterequest",
+                "PodCertificateRequest",
+                true,
+                all_verbs,
+                vec![sub("status", "PodCertificateRequest", status_verbs)],
+            ),
+        ],
+        "certificates.k8s.io" => vec![
+            res(
+                "certificatesigningrequests",
+                "certificatesigningrequest",
+                "CertificateSigningRequest",
+                false,
+                all_verbs,
+                vec![
+                    sub("status", "CertificateSigningRequest", status_verbs),
+                    sub(
+                        "approval",
+                        "CertificateSigningRequest",
+                        &["get", "patch", "update"],
+                    ),
+                ],
+            ),
+            res(
+                "clustertrustbundles",
+                "clustertrustbundle",
+                "ClusterTrustBundle",
+                false,
+                all_verbs,
+                vec![],
+            ),
+            res(
+                "podcertificaterequests",
+                "podcertificaterequest",
+                "PodCertificateRequest",
+                true,
+                all_verbs,
+                vec![sub("status", "PodCertificateRequest", status_verbs)],
+            ),
+        ],
         "discovery.k8s.io" => vec![res(
             "endpointslices",
             "endpointslice",
@@ -1351,6 +1554,14 @@ fn get_aggregated_resources_for_group(group: &str, version: &str) -> Vec<serde_j
             res("pods", "pod", "PodMetrics", true, &["get", "list"], vec![]),
         ],
         "custom.metrics.k8s.io" => vec![],
+        "resource.k8s.io" if version == "v1alpha3" => vec![res(
+            "devicetaintrules",
+            "devicetaintrule",
+            "DeviceTaintRule",
+            false,
+            all_verbs,
+            vec![sub("status", "DeviceTaintRule", status_verbs)],
+        )],
         "resource.k8s.io" => vec![
             res(
                 "resourceclaims",
@@ -1384,7 +1595,23 @@ fn get_aggregated_resources_for_group(group: &str, version: &str) -> Vec<serde_j
                 all_verbs,
                 vec![],
             ),
+            res(
+                "devicetaintrules",
+                "devicetaintrule",
+                "DeviceTaintRule",
+                false,
+                all_verbs,
+                vec![sub("status", "DeviceTaintRule", status_verbs)],
+            ),
         ],
+        "storagemigration.k8s.io" => vec![res(
+            "storageversionmigrations",
+            "storageversionmigration",
+            "StorageVersionMigration",
+            false,
+            all_verbs,
+            vec![sub("status", "StorageVersionMigration", status_verbs)],
+        )],
         "apiregistration.k8s.io" => vec![res(
             "apiservices",
             "apiservice",
@@ -1409,9 +1636,9 @@ pub async fn get_api_group(
     let found = groups.iter().find(|(name, _)| *name == group.as_str());
 
     if let Some((name, version)) = found {
-        // autoscaling has both v1 and v2
-        let versions = if *name == "autoscaling" {
-            vec![
+        // Multi-version groups (preferred version listed first)
+        let versions = match *name {
+            "autoscaling" => vec![
                 GroupVersionForDiscovery {
                     group_version: format!("{}/v2", name),
                     version: "v2".to_string(),
@@ -1420,12 +1647,31 @@ pub async fn get_api_group(
                     group_version: format!("{}/v1", name),
                     version: "v1".to_string(),
                 },
-            ]
-        } else {
-            vec![GroupVersionForDiscovery {
+            ],
+            "admissionregistration.k8s.io" | "metrics.k8s.io" | "certificates.k8s.io" => vec![
+                GroupVersionForDiscovery {
+                    group_version: format!("{}/v1", name),
+                    version: "v1".to_string(),
+                },
+                GroupVersionForDiscovery {
+                    group_version: format!("{}/v1beta1", name),
+                    version: "v1beta1".to_string(),
+                },
+            ],
+            "resource.k8s.io" => vec![
+                GroupVersionForDiscovery {
+                    group_version: format!("{}/v1", name),
+                    version: "v1".to_string(),
+                },
+                GroupVersionForDiscovery {
+                    group_version: format!("{}/v1alpha3", name),
+                    version: "v1alpha3".to_string(),
+                },
+            ],
+            _ => vec![GroupVersionForDiscovery {
                 group_version: format!("{}/{}", name, version),
                 version: version.to_string(),
-            }]
+            }],
         };
         let preferred = versions[0].clone();
         let api_group = APIGroup {
@@ -1454,7 +1700,7 @@ pub async fn get_api_group(
                 "kind": "Status",
                 "apiVersion": "v1",
                 "status": "Failure",
-                "message": format!("the server could not find the requested resource"),
+                "message": "the server could not find the requested resource",
                 "reason": "NotFound",
                 "code": 404
             })),
@@ -1467,9 +1713,9 @@ pub async fn get_api_group(
 /// Returns the version information for the server
 pub async fn get_version() -> (StatusCode, Json<VersionInfo>) {
     let version_info = VersionInfo {
-        major: "1".to_string(),
-        minor: "35".to_string(),
-        git_version: "v1.35.0".to_string(),
+        major: kubernetes_version::MAJOR.to_string(),
+        minor: kubernetes_version::MINOR.to_string(),
+        git_version: kubernetes_version::GIT_VERSION.to_string(),
         git_commit: "rusternetes-v0.1.0".to_string(),
         git_tree_state: "clean".to_string(),
         build_date: "2026-03-10T00:00:00Z".to_string(),
@@ -1570,6 +1816,32 @@ pub async fn get_core_resources() -> (StatusCode, Json<APIResourceList>) {
             verbs: ["get", "patch", "update"]
                 .iter()
                 .map(|s| s.to_string())
+                .collect(),
+            short_names: None,
+            categories: None,
+            storage_version_hash: None,
+        },
+        APIResource {
+            name: "pods/ephemeralcontainers".to_string(),
+            singular_name: "".to_string(),
+            namespaced: true,
+            kind: "Pod".to_string(),
+            verbs: ["get", "patch", "update"]
+                .into_iter()
+                .map(String::from)
+                .collect(),
+            short_names: None,
+            categories: None,
+            storage_version_hash: None,
+        },
+        APIResource {
+            name: "pods/resize".to_string(),
+            singular_name: "".to_string(),
+            namespaced: true,
+            kind: "Pod".to_string(),
+            verbs: ["get", "patch", "update"]
+                .into_iter()
+                .map(String::from)
                 .collect(),
             short_names: None,
             categories: None,
@@ -2845,12 +3117,116 @@ pub async fn get_admissionregistration_v1_resources() -> (StatusCode, Json<APIRe
             categories: None,
             storage_version_hash: None,
         },
+        APIResource {
+            name: "mutatingadmissionpolicies".to_string(),
+            singular_name: "mutatingadmissionpolicy".to_string(),
+            namespaced: false,
+            kind: "MutatingAdmissionPolicy".to_string(),
+            verbs: [
+                "create",
+                "delete",
+                "deletecollection",
+                "get",
+                "list",
+                "patch",
+                "update",
+                "watch",
+            ]
+            .iter()
+            .map(|s| s.to_string())
+            .collect(),
+            short_names: None,
+            categories: None,
+            storage_version_hash: None,
+        },
+        APIResource {
+            name: "mutatingadmissionpolicybindings".to_string(),
+            singular_name: "mutatingadmissionpolicybinding".to_string(),
+            namespaced: false,
+            kind: "MutatingAdmissionPolicyBinding".to_string(),
+            verbs: [
+                "create",
+                "delete",
+                "deletecollection",
+                "get",
+                "list",
+                "patch",
+                "update",
+                "watch",
+            ]
+            .iter()
+            .map(|s| s.to_string())
+            .collect(),
+            short_names: None,
+            categories: None,
+            storage_version_hash: None,
+        },
     ];
 
     let resource_list = APIResourceList {
         kind: "APIResourceList".to_string(),
         api_version: "v1".to_string(),
         group_version: "admissionregistration.k8s.io/v1".to_string(),
+        resources,
+    };
+
+    (StatusCode::OK, Json(resource_list))
+}
+
+/// GET /apis/admissionregistration.k8s.io/v1beta1
+/// Returns the list of resources available in the admissionregistration.k8s.io/v1beta1 API
+pub async fn get_admissionregistration_v1beta1_resources() -> (StatusCode, Json<APIResourceList>) {
+    let resources = vec![
+        APIResource {
+            name: "mutatingadmissionpolicies".to_string(),
+            singular_name: "mutatingadmissionpolicy".to_string(),
+            namespaced: false,
+            kind: "MutatingAdmissionPolicy".to_string(),
+            verbs: [
+                "create",
+                "delete",
+                "deletecollection",
+                "get",
+                "list",
+                "patch",
+                "update",
+                "watch",
+            ]
+            .iter()
+            .map(|s| s.to_string())
+            .collect(),
+            short_names: None,
+            categories: None,
+            storage_version_hash: None,
+        },
+        APIResource {
+            name: "mutatingadmissionpolicybindings".to_string(),
+            singular_name: "mutatingadmissionpolicybinding".to_string(),
+            namespaced: false,
+            kind: "MutatingAdmissionPolicyBinding".to_string(),
+            verbs: [
+                "create",
+                "delete",
+                "deletecollection",
+                "get",
+                "list",
+                "patch",
+                "update",
+                "watch",
+            ]
+            .iter()
+            .map(|s| s.to_string())
+            .collect(),
+            short_names: None,
+            categories: None,
+            storage_version_hash: None,
+        },
+    ];
+
+    let resource_list = APIResourceList {
+        kind: "APIResourceList".to_string(),
+        api_version: "v1".to_string(),
+        group_version: "admissionregistration.k8s.io/v1beta1".to_string(),
         resources,
     };
 
@@ -2878,7 +3254,7 @@ pub async fn get_coordination_v1_resources() -> (StatusCode, Json<APIResourceLis
         .iter()
         .map(|s| s.to_string())
         .collect(),
-        short_names: None,
+        short_names: Some(vec!["lease".to_string()]),
         categories: None,
         storage_version_hash: None,
     }];
@@ -3028,12 +3404,142 @@ pub async fn get_certificates_v1_resources() -> (StatusCode, Json<APIResourceLis
             categories: None,
             storage_version_hash: None,
         },
+        APIResource {
+            name: "clustertrustbundles".to_string(),
+            singular_name: "clustertrustbundle".to_string(),
+            namespaced: false,
+            kind: "ClusterTrustBundle".to_string(),
+            verbs: [
+                "create",
+                "delete",
+                "deletecollection",
+                "get",
+                "list",
+                "patch",
+                "update",
+                "watch",
+            ]
+            .iter()
+            .map(|s| s.to_string())
+            .collect(),
+            short_names: None,
+            categories: None,
+            storage_version_hash: None,
+        },
+        APIResource {
+            name: "podcertificaterequests".to_string(),
+            singular_name: "podcertificaterequest".to_string(),
+            namespaced: true,
+            kind: "PodCertificateRequest".to_string(),
+            verbs: [
+                "create",
+                "delete",
+                "deletecollection",
+                "get",
+                "list",
+                "patch",
+                "update",
+                "watch",
+            ]
+            .iter()
+            .map(|s| s.to_string())
+            .collect(),
+            short_names: None,
+            categories: None,
+            storage_version_hash: None,
+        },
+        APIResource {
+            name: "podcertificaterequests/status".to_string(),
+            singular_name: "".to_string(),
+            namespaced: true,
+            kind: "PodCertificateRequest".to_string(),
+            verbs: ["get", "patch", "update"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
+            short_names: None,
+            categories: None,
+            storage_version_hash: None,
+        },
     ];
 
     let resource_list = APIResourceList {
         kind: "APIResourceList".to_string(),
         api_version: "v1".to_string(),
         group_version: "certificates.k8s.io/v1".to_string(),
+        resources,
+    };
+
+    (StatusCode::OK, Json(resource_list))
+}
+
+/// GET /apis/certificates.k8s.io/v1beta1
+/// Returns the list of resources available in the certificates.k8s.io/v1beta1 API
+pub async fn get_certificates_v1beta1_resources() -> (StatusCode, Json<APIResourceList>) {
+    let resources = vec![
+        APIResource {
+            name: "clustertrustbundles".to_string(),
+            singular_name: "clustertrustbundle".to_string(),
+            namespaced: false,
+            kind: "ClusterTrustBundle".to_string(),
+            verbs: [
+                "create",
+                "delete",
+                "deletecollection",
+                "get",
+                "list",
+                "patch",
+                "update",
+                "watch",
+            ]
+            .iter()
+            .map(|s| s.to_string())
+            .collect(),
+            short_names: None,
+            categories: None,
+            storage_version_hash: None,
+        },
+        APIResource {
+            name: "podcertificaterequests".to_string(),
+            singular_name: "podcertificaterequest".to_string(),
+            namespaced: true,
+            kind: "PodCertificateRequest".to_string(),
+            verbs: [
+                "create",
+                "delete",
+                "deletecollection",
+                "get",
+                "list",
+                "patch",
+                "update",
+                "watch",
+            ]
+            .iter()
+            .map(|s| s.to_string())
+            .collect(),
+            short_names: None,
+            categories: None,
+            storage_version_hash: None,
+        },
+        APIResource {
+            name: "podcertificaterequests/status".to_string(),
+            singular_name: "".to_string(),
+            namespaced: true,
+            kind: "PodCertificateRequest".to_string(),
+            verbs: ["get", "patch", "update"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
+            short_names: None,
+            categories: None,
+            storage_version_hash: None,
+        },
+    ];
+
+    let resource_list = APIResourceList {
+        kind: "APIResourceList".to_string(),
+        api_version: "v1".to_string(),
+        group_version: "certificates.k8s.io/v1beta1".to_string(),
         resources,
     };
 
@@ -3305,6 +3811,14 @@ pub async fn get_authorization_v1_resources() -> (StatusCode, Json<APIResourceLi
     (StatusCode::OK, Json(resource_list))
 }
 
+/// GET /apis/metrics.k8s.io/v1
+/// Returns the list of resources available in the metrics.k8s.io/v1 API (KEP-5207 GA)
+pub async fn get_metrics_v1_resources() -> (StatusCode, Json<APIResourceList>) {
+    let (_, Json(mut resource_list)) = get_metrics_v1beta1_resources().await;
+    resource_list.group_version = "metrics.k8s.io/v1".to_string();
+    (StatusCode::OK, Json(resource_list))
+}
+
 /// GET /apis/metrics.k8s.io/v1beta1
 /// Returns the list of resources available in the metrics.k8s.io/v1beta1 API
 pub async fn get_metrics_v1beta1_resources() -> (StatusCode, Json<APIResourceList>) {
@@ -3470,12 +3984,149 @@ pub async fn get_resource_v1_resources() -> (StatusCode, Json<APIResourceList>) 
             categories: None,
             storage_version_hash: None,
         },
+        APIResource {
+            name: "devicetaintrules".to_string(),
+            singular_name: "devicetaintrule".to_string(),
+            namespaced: false,
+            kind: "DeviceTaintRule".to_string(),
+            verbs: [
+                "create",
+                "delete",
+                "deletecollection",
+                "get",
+                "list",
+                "patch",
+                "update",
+                "watch",
+            ]
+            .iter()
+            .map(|s| s.to_string())
+            .collect(),
+            short_names: None,
+            categories: None,
+            storage_version_hash: None,
+        },
+        APIResource {
+            name: "devicetaintrules/status".to_string(),
+            singular_name: "".to_string(),
+            namespaced: false,
+            kind: "DeviceTaintRule".to_string(),
+            verbs: ["get", "patch", "update"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
+            short_names: None,
+            categories: None,
+            storage_version_hash: None,
+        },
     ];
 
     let resource_list = APIResourceList {
         kind: "APIResourceList".to_string(),
         api_version: "v1".to_string(),
         group_version: "resource.k8s.io/v1".to_string(),
+        resources,
+    };
+
+    (StatusCode::OK, Json(resource_list))
+}
+
+/// GET /apis/resource.k8s.io/v1alpha3
+/// Returns the list of resources available in the resource.k8s.io/v1alpha3 API
+pub async fn get_resource_v1alpha3_resources() -> (StatusCode, Json<APIResourceList>) {
+    let resources = vec![
+        APIResource {
+            name: "devicetaintrules".to_string(),
+            singular_name: "devicetaintrule".to_string(),
+            namespaced: false,
+            kind: "DeviceTaintRule".to_string(),
+            verbs: [
+                "create",
+                "delete",
+                "deletecollection",
+                "get",
+                "list",
+                "patch",
+                "update",
+                "watch",
+            ]
+            .iter()
+            .map(|s| s.to_string())
+            .collect(),
+            short_names: None,
+            categories: None,
+            storage_version_hash: None,
+        },
+        APIResource {
+            name: "devicetaintrules/status".to_string(),
+            singular_name: "".to_string(),
+            namespaced: false,
+            kind: "DeviceTaintRule".to_string(),
+            verbs: ["get", "patch", "update"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
+            short_names: None,
+            categories: None,
+            storage_version_hash: None,
+        },
+    ];
+
+    let resource_list = APIResourceList {
+        kind: "APIResourceList".to_string(),
+        api_version: "v1".to_string(),
+        group_version: "resource.k8s.io/v1alpha3".to_string(),
+        resources,
+    };
+
+    (StatusCode::OK, Json(resource_list))
+}
+
+/// GET /apis/storagemigration.k8s.io/v1
+/// Returns the list of resources available in the storagemigration.k8s.io/v1 API (KEP-4192 GA)
+pub async fn get_storagemigration_v1_resources() -> (StatusCode, Json<APIResourceList>) {
+    let resources = vec![
+        APIResource {
+            name: "storageversionmigrations".to_string(),
+            singular_name: "storageversionmigration".to_string(),
+            namespaced: false,
+            kind: "StorageVersionMigration".to_string(),
+            verbs: [
+                "create",
+                "delete",
+                "deletecollection",
+                "get",
+                "list",
+                "patch",
+                "update",
+                "watch",
+            ]
+            .iter()
+            .map(|s| s.to_string())
+            .collect(),
+            short_names: None,
+            categories: None,
+            storage_version_hash: None,
+        },
+        APIResource {
+            name: "storageversionmigrations/status".to_string(),
+            singular_name: "".to_string(),
+            namespaced: false,
+            kind: "StorageVersionMigration".to_string(),
+            verbs: ["get", "patch", "update"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
+            short_names: None,
+            categories: None,
+            storage_version_hash: None,
+        },
+    ];
+
+    let resource_list = APIResourceList {
+        kind: "APIResourceList".to_string(),
+        api_version: "v1".to_string(),
+        group_version: "storagemigration.k8s.io/v1".to_string(),
         resources,
     };
 
@@ -3864,6 +4515,77 @@ mod tests {
     }
 
     #[test]
+    fn aggregated_discovery_advertises_core_and_grouped_aliases() {
+        for (group, names) in [
+            (
+                "",
+                &[
+                    ("pods", "po"),
+                    ("services", "svc"),
+                    ("namespaces", "ns"),
+                    ("nodes", "no"),
+                    ("serviceaccounts", "sa"),
+                    ("configmaps", "cm"),
+                    ("endpoints", "ep"),
+                    ("events", "ev"),
+                    ("limitranges", "limits"),
+                    ("persistentvolumes", "pv"),
+                    ("persistentvolumeclaims", "pvc"),
+                    ("resourcequotas", "quota"),
+                    ("replicationcontrollers", "rc"),
+                ][..],
+            ),
+            (
+                "apps",
+                &[
+                    ("deployments", "deploy"),
+                    ("replicasets", "rs"),
+                    ("daemonsets", "ds"),
+                    ("statefulsets", "sts"),
+                ],
+            ),
+            (
+                "networking.k8s.io",
+                &[("ingresses", "ing"), ("networkpolicies", "netpol")],
+            ),
+            ("batch", &[("cronjobs", "cj")]),
+            ("policy", &[("poddisruptionbudgets", "pdb")]),
+            ("scheduling.k8s.io", &[("priorityclasses", "pc")]),
+            ("storage.k8s.io", &[("storageclasses", "sc")]),
+            (
+                "apiextensions.k8s.io",
+                &[
+                    ("customresourcedefinitions", "crd"),
+                    ("customresourcedefinitions", "crds"),
+                ],
+            ),
+            ("autoscaling", &[("horizontalpodautoscalers", "hpa")]),
+            (
+                "certificates.k8s.io",
+                &[("certificatesigningrequests", "csr")],
+            ),
+            ("coordination.k8s.io", &[("leases", "lease")]),
+            ("events.k8s.io", &[("events", "ev")]),
+        ] {
+            let resources = get_aggregated_resources_for_group(group, "v1");
+            for (resource, alias) in names {
+                let api = resources
+                    .iter()
+                    .find(|r| r["resource"] == *resource)
+                    .unwrap();
+                assert!(
+                    api["shortNames"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|v| v == *alias),
+                    "{group}/{resource} lacks {alias}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn test_aggregated_apps_group_response_format() {
         let resources = get_aggregated_resources_for_group("apps", "v1");
 
@@ -4073,5 +4795,31 @@ mod tests {
             sub_names.contains(&"log"),
             "pods should have log subresource"
         );
+    }
+
+    #[tokio::test]
+    async fn test_metrics_v1_discovery_preferred_version() {
+        let (status, Json(v1_list)) = get_metrics_v1_resources().await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(v1_list.group_version, "metrics.k8s.io/v1");
+        assert_eq!(v1_list.resources.len(), 2);
+
+        let (status, Json(v1beta1_list)) = get_metrics_v1beta1_resources().await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(v1beta1_list.group_version, "metrics.k8s.io/v1beta1");
+        assert_eq!(v1beta1_list.resources.len(), 2);
+
+        let response = get_api_group(axum::extract::Path("metrics.k8s.io".to_string())).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let group: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            group["preferredVersion"]["groupVersion"],
+            "metrics.k8s.io/v1"
+        );
+        assert_eq!(group["versions"][0]["version"], "v1");
+        assert_eq!(group["versions"][1]["version"], "v1beta1");
     }
 }

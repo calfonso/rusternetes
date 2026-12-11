@@ -12,6 +12,29 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
 
+pub type PodAdmissionFuture<'a> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = crate::Result<()>> + Send + 'a>>;
+
+/// A trusted, in-process policy. Returning an error aborts the pod write.
+/// The generic backend lets controllers use the same policies with memory storage.
+pub trait PodAdmissionPlugin<S>: Send + Sync {
+    fn admit_pod<'a>(&'a self, storage: &'a S, pod: &'a mut Pod) -> PodAdmissionFuture<'a>;
+}
+
+pub type PodAdmissionPlugins<S> = Vec<Arc<dyn PodAdmissionPlugin<S>>>;
+
+pub async fn admit_pod<S>(
+    plugins: &PodAdmissionPlugins<S>,
+    storage: &S,
+    pod: &mut Pod,
+) -> crate::Result<()> {
+    for plugin in plugins {
+        plugin.admit_pod(storage, pod).await?;
+    }
+
+    Ok(())
+}
+
 /// Result of an admission decision
 #[derive(Debug, Clone, PartialEq)]
 pub enum AdmissionResponse {

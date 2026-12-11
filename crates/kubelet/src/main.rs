@@ -1,26 +1,18 @@
-#[allow(dead_code)]
-mod backend;
-#[allow(dead_code)]
-mod cni;
-mod config;
-#[allow(dead_code)]
-mod eviction;
-mod kubelet;
-mod runtime;
-
 use anyhow::Result;
 use axum::{
-    extract::{Path, Query},
+    extract::{Path, Query, State},
     http::StatusCode,
     routing::{get, post},
     Json, Router,
 };
-use backend::{ContainerBackend, CreateExecOptions, DockerBackend, LogOutput, StartExecResults};
 use clap::Parser;
-use config::{KubeletConfiguration, RuntimeConfig};
 use futures::StreamExt;
-use kubelet::Kubelet;
 use rusternetes_common::observability::MetricsRegistry;
+use rusternetes_kubelet::{
+    backend::{ContainerBackend, CreateExecOptions, LogOutput, RuntimeOptions, StartExecResults},
+    config::{KubeletConfiguration, RuntimeConfig},
+    kubelet::Kubelet,
+};
 use rusternetes_storage::{StorageBackend, StorageConfig};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -31,6 +23,9 @@ use tracing::{info, warn, Level};
 #[command(about = "Rusternetes Kubelet - Node agent that manages containers", long_about = None)]
 #[command(version)]
 struct Args {
+    #[command(flatten)]
+    runtime: RuntimeOptions,
+
     /// Node name
     #[arg(long)]
     node_name: String,
@@ -87,11 +82,25 @@ struct Args {
     #[arg(long, default_value = "./data/rusternetes.db")]
     data_dir: String,
 
-    /// By default, a pod's resolv.conf lists this node's own DNS server first
-    /// so pods can resolve sibling container names under Docker Compose.
-    /// Set this flag outside Compose so pods resolve cluster Service names.
+    /// Deprecated: ClusterFirst pods always use cluster DNS first.
     #[arg(long, default_value = "false")]
     pod_prefer_cluster_dns: bool,
+
+    /// API server URL for minting ServiceAccount tokens via TokenRequest
+    #[arg(long)]
+    api_server_url: Option<String>,
+
+    /// Cluster CA certificate file for verifying the API server
+    #[arg(long)]
+    ca_cert_file: Option<String>,
+
+    /// Client certificate file for mTLS authentication with the API server
+    #[arg(long)]
+    client_cert_file: Option<String>,
+
+    /// Client private key file for mTLS authentication with the API server
+    #[arg(long)]
+    client_key_file: Option<String>,
 }
 
 fn main() -> Result<()> {
@@ -117,6 +126,15 @@ async fn run() -> Result<()> {
     };
 
     // Parse etcd endpoints
+    let fail_cgroup_v1 = config_file
+        .as_ref()
+        .and_then(|c| c.fail_cgroup_v1)
+        .unwrap_or(true);
+    KubeletConfiguration::check_cgroup_version(
+        fail_cgroup_v1,
+        std::path::Path::new("/sys/fs/cgroup"),
+    )?;
+
     let etcd_endpoints: Vec<String> = args
         .etcd_servers
         .split(',')
@@ -217,6 +235,7 @@ async fn run() -> Result<()> {
 
     // Convert RuntimeConfig to KubeletConfiguration for /configz endpoint
     let kubelet_config = KubeletConfiguration {
+        fail_cgroup_v1: Some(fail_cgroup_v1),
         api_version: "kubelet.config.k8s.io/v1beta1".to_string(),
         kind: "KubeletConfiguration".to_string(),
         root_dir: Some(runtime_config.root_dir.to_string_lossy().to_string()),
@@ -242,24 +261,43 @@ async fn run() -> Result<()> {
         metrics_addr
     );
 
+    let backend = args.runtime.connect(&args.network).await?;
+    let exec_backend = backend.clone();
     tokio::spawn(async move {
-        let app = Router::new()
+        let mut app = Router::new()
             .route("/metrics", get(|| async move { metrics_clone.gather() }))
             .route(
                 "/configz",
                 get(|| async move { Json(kubelet_config_clone.as_ref().clone()) }),
-            )
-            .route("/exec/:container_id", post(handle_exec));
+            );
+        // The legacy exec route has no auth. CRI exec in the all-in-one
+        // binary instead uses the API server's authenticated pod route.
+        if !exec_backend.manages_pod_network() {
+            app = app.route("/exec/:container_id", post(handle_exec));
+        }
+        let app = app.with_state(exec_backend);
 
         let listener = tokio::net::TcpListener::bind(&metrics_addr).await.unwrap();
         axum::serve(listener, app).await.unwrap();
     });
 
+    let token_requester = if let Some(ref api_url) = args.api_server_url {
+        Some(rusternetes_kubelet::runtime::TokenRequester::new(
+            api_url.clone(),
+            args.ca_cert_file.as_deref(),
+            args.client_cert_file.as_deref(),
+            args.client_key_file.as_deref(),
+        )?)
+    } else {
+        None
+    };
+
     // Create and run kubelet
     let kubelet = Arc::new(
-        Kubelet::new(
+        Kubelet::new_with_token_requester(
             runtime_config.node_name.clone(),
             storage,
+            backend,
             runtime_config.sync_frequency,
             runtime_config.volume_dir.to_string_lossy().to_string(),
             cluster_dns,
@@ -267,6 +305,7 @@ async fn run() -> Result<()> {
             args.network,
             runtime_config.kubernetes_service_host.clone(),
             args.pod_prefer_cluster_dns,
+            token_requester,
         )
         .await?,
     );
@@ -280,6 +319,7 @@ async fn run() -> Result<()> {
 /// The API server proxies exec requests to the kubelet, which creates and
 /// starts an exec on the target container through the container backend.
 async fn handle_exec(
+    State(backend): State<Arc<dyn ContainerBackend>>,
     Path(container_id): Path<String>,
     Query(params): Query<HashMap<String, String>>,
     body: axum::body::Bytes,
@@ -291,24 +331,22 @@ async fn handle_exec(
     let stdin_data = if body.is_empty() { None } else { Some(body) };
     let tty = params.get("tty").map(|v| v == "true").unwrap_or(false);
 
-    let docker = DockerBackend::connect_with_local_defaults()
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-
     let exec_config = CreateExecOptions {
         cmd: Some(command.clone()),
         attach_stdout: Some(true),
         attach_stderr: Some(true),
         attach_stdin: Some(stdin_data.is_some()),
         tty: Some(tty),
+        ..Default::default()
     };
 
-    let exec_id = docker
+    let exec_id = backend
         .create_exec(&container_id, exec_config)
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
     // Always use attached mode to collect output
-    let output = docker
+    let output = backend
         .start_exec(&exec_id)
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
@@ -330,7 +368,7 @@ async fn handle_exec(
                 Ok(Some(Err(_))) | Ok(None) => break, // stream ended or error
                 Err(_) => {
                     // Timeout — check if exec is still running
-                    match docker.inspect_exec(&exec_id).await {
+                    match backend.inspect_exec(&exec_id).await {
                         Ok(info) => {
                             if !info.running.unwrap_or(false) {
                                 break; // exec finished, stream just didn't close

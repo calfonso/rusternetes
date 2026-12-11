@@ -4,35 +4,101 @@ use etcd_client::{Client, Compare, CompareOp, GetOptions, TxnOp, WatchOptions};
 use futures::StreamExt;
 use rusternetes_common::{authz::AuthzStorage, Error, Result};
 use serde::{de::DeserializeOwned, Serialize};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 use tracing::{debug, error, info};
+
+const ETCD_POOL_SIZE: usize = 8;
+const MAX_GRPC_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
+const PAGE_SIZE: i64 = 100;
+
+fn kv_connect_options() -> etcd_client::ConnectOptions {
+    etcd_client::ConnectOptions::new()
+        .with_connect_timeout(Duration::from_secs(5))
+        .with_timeout(Duration::from_secs(15))
+        .with_keep_alive(Duration::from_secs(10), Duration::from_secs(3))
+        .with_keep_alive_while_idle(true)
+}
+
+fn watch_connect_options() -> etcd_client::ConnectOptions {
+    etcd_client::ConnectOptions::new()
+        .with_connect_timeout(Duration::from_secs(5))
+        .with_keep_alive(Duration::from_secs(10), Duration::from_secs(3))
+        .with_keep_alive_while_idle(true)
+}
+
+fn next_pool_index(counter: &AtomicUsize, pool_len: usize) -> usize {
+    counter.fetch_add(1, Ordering::Relaxed) % pool_len
+}
 
 /// EtcdStorage implements the Storage trait using etcd as the backend.
 ///
-/// The etcd `Client` is `Clone` and internally uses gRPC/tonic which
-/// multiplexes requests over a single HTTP/2 connection. No mutex is needed —
-/// cloning the client is cheap and allows fully concurrent access.
+/// Separate pools of KV and Watch gRPC connections prevent dozens of long-lived
+/// controller/API watch streams from saturating a single HTTP/2 connection's
+/// concurrent stream window and starving KV operations.
 pub struct EtcdStorage {
-    client: Client,
+    kv_clients: Vec<Client>,
+    watch_clients: Vec<Client>,
+    next_kv: AtomicUsize,
+    next_watch: AtomicUsize,
 }
 
 impl EtcdStorage {
     /// Create a new EtcdStorage instance
     pub async fn new(endpoints: Vec<String>) -> Result<Self> {
-        let options = Some(
-            etcd_client::ConnectOptions::new()
-                .with_keep_alive(
-                    std::time::Duration::from_secs(10),
-                    std::time::Duration::from_secs(3),
-                )
-                .with_keep_alive_while_idle(true),
-        );
-        let client = Client::connect(endpoints, options)
+        let mut kv_clients = Vec::with_capacity(ETCD_POOL_SIZE);
+        let mut watch_clients = Vec::with_capacity(ETCD_POOL_SIZE);
+
+        for _ in 0..ETCD_POOL_SIZE {
+            let client = Client::connect(endpoints.clone(), Some(kv_connect_options()))
+                .await
+                .map_err(|e| {
+                    Error::Storage(format!("Failed to connect KV client to etcd: {}", e))
+                })?;
+            kv_clients.push(client);
+
+            let watch_client = Client::connect(endpoints.clone(), Some(watch_connect_options()))
+                .await
+                .map_err(|e| {
+                    Error::Storage(format!("Failed to connect Watch client to etcd: {}", e))
+                })?;
+            watch_clients.push(watch_client);
+        }
+
+        // The balanced client dials lazily. Verify that etcd can serve a KV
+        // request before announcing that storage is ready.
+        kv_clients[0]
+            .kv_client()
+            .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+            .get("/registry/", Some(GetOptions::new().with_keys_only()))
             .await
-            .map_err(|e| Error::Storage(format!("Failed to connect to etcd: {}", e)))?;
+            .map_err(|e| Error::Storage(format!("etcd readiness probe failed: {}", e)))?;
 
-        info!("Connected to etcd successfully");
+        info!(
+            "Connected to etcd successfully ({} KV + {} Watch connections)",
+            ETCD_POOL_SIZE, ETCD_POOL_SIZE
+        );
 
-        Ok(Self { client })
+        Ok(Self {
+            kv_clients,
+            watch_clients,
+            next_kv: AtomicUsize::new(0),
+            next_watch: AtomicUsize::new(0),
+        })
+    }
+
+    fn kv(&self) -> etcd_client::KvClient {
+        let idx = next_pool_index(&self.next_kv, self.kv_clients.len());
+        self.kv_clients[idx]
+            .kv_client()
+            .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+    }
+
+    fn watch_client(&self) -> etcd_client::WatchClient {
+        let idx = next_pool_index(&self.next_watch, self.watch_clients.len());
+        self.watch_clients[idx]
+            .watch_client()
+            .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
     }
 
     /// Helper to serialize a value to JSON
@@ -66,7 +132,7 @@ impl Storage for EtcdStorage {
     where
         T: Serialize + DeserializeOwned + Send + Sync,
     {
-        let mut client = self.client.clone();
+        let mut client = self.kv();
         // Ensure metadata exists and generation is set to 1 on creation
         let json = {
             let mut raw = Self::serialize(value)?;
@@ -128,7 +194,7 @@ impl Storage for EtcdStorage {
     where
         T: DeserializeOwned + Send + Sync,
     {
-        let mut client = self.client.clone();
+        let mut client = self.kv();
 
         let resp = client
             .get(key, None)
@@ -152,7 +218,7 @@ impl Storage for EtcdStorage {
     where
         T: Serialize + DeserializeOwned + Send + Sync,
     {
-        let mut client = self.client.clone();
+        let mut client = self.kv();
         let json = Self::serialize(value)?;
 
         // Extract resourceVersion from the incoming resource
@@ -264,7 +330,7 @@ impl Storage for EtcdStorage {
     }
 
     async fn update_raw(&self, key: &str, value: &serde_json::Value) -> Result<()> {
-        let mut client = self.client.clone();
+        let mut client = self.kv();
         let json = serde_json::to_string(value).map_err(Error::Serialization)?;
 
         // Check if the key exists first (keys_only to save bandwidth)
@@ -287,7 +353,7 @@ impl Storage for EtcdStorage {
     }
 
     async fn delete(&self, key: &str) -> Result<()> {
-        let mut client = self.client.clone();
+        let mut client = self.kv();
 
         let resp = client
             .delete(key, None)
@@ -306,11 +372,10 @@ impl Storage for EtcdStorage {
     where
         T: Serialize + DeserializeOwned + Send + Sync,
     {
-        let mut client = self.client.clone();
+        let mut client = self.kv();
 
-        // Paginate etcd list calls to avoid hitting the default 4MB gRPC
-        // message size limit. Fetch up to 500 keys per request.
-        const PAGE_SIZE: i64 = 500;
+        // Paginate etcd list calls to keep per-request gRPC payloads bounded.
+        // Fetch up to PAGE_SIZE (100) keys per request.
         let mut results = Vec::new();
         let mut last_key: Option<Vec<u8>> = None;
 
@@ -400,7 +465,7 @@ impl Storage for EtcdStorage {
     }
 
     async fn watch_from_revision(&self, prefix: &str, revision: i64) -> Result<WatchStream> {
-        let mut client = self.client.clone();
+        let mut client = self.watch_client();
         let watch_options = WatchOptions::new()
             .with_prefix()
             .with_prev_key()
@@ -486,7 +551,7 @@ impl Storage for EtcdStorage {
     }
 
     async fn watch(&self, prefix: &str) -> Result<WatchStream> {
-        let mut client = self.client.clone();
+        let mut client = self.watch_client();
 
         // Enable prev_kv to get the previous value on DELETE events (required for Kubernetes)
         let watch_options = WatchOptions::new().with_prefix().with_prev_key();
@@ -555,7 +620,7 @@ impl Storage for EtcdStorage {
     }
 
     async fn current_revision(&self) -> Result<i64> {
-        let mut client = self.client.clone();
+        let mut client = self.kv();
         // Use keys_only to minimize data transfer
         let resp = client
             .get("/", Some(GetOptions::new().with_keys_only()))
@@ -565,7 +630,7 @@ impl Storage for EtcdStorage {
     }
 
     async fn is_revision_compacted(&self, revision: i64) -> Result<bool> {
-        let mut client = self.client.clone();
+        let mut client = self.kv();
         // Try to get a key at the given revision; if compacted, etcd returns an error
         let opts = GetOptions::new().with_revision(revision).with_keys_only();
         match client.get("/registry/", Some(opts)).await {
@@ -685,6 +750,63 @@ mod tests {
         let json = r#"{"metadata":{},"spec":{}}"#;
         let result = EtcdStorage::inject_resource_version(json, 99);
         assert!(result.contains("\"resourceVersion\":\"99\""));
+    }
+
+    #[test]
+    fn test_pool_round_robin_index_cycles_across_pool() {
+        let counter = AtomicUsize::new(0);
+
+        let indices: Vec<usize> = (0..(ETCD_POOL_SIZE * 2))
+            .map(|_| next_pool_index(&counter, ETCD_POOL_SIZE))
+            .collect();
+
+        let expected: Vec<usize> = (0..ETCD_POOL_SIZE).chain(0..ETCD_POOL_SIZE).collect();
+        assert_eq!(indices, expected);
+    }
+
+    #[test]
+    fn test_pool_round_robin_index_wraps_at_usize_max() {
+        assert!(ETCD_POOL_SIZE.is_power_of_two());
+
+        let counter = AtomicUsize::new(usize::MAX);
+
+        assert_eq!(
+            next_pool_index(&counter, ETCD_POOL_SIZE),
+            ETCD_POOL_SIZE - 1
+        );
+        assert_eq!(next_pool_index(&counter, ETCD_POOL_SIZE), 0);
+        assert_eq!(next_pool_index(&counter, ETCD_POOL_SIZE), 1);
+    }
+
+    #[test]
+    fn test_connect_options_and_limits() {
+        assert_eq!(ETCD_POOL_SIZE, 8);
+        assert_eq!(MAX_GRPC_MESSAGE_BYTES, 64 * 1024 * 1024);
+        assert_eq!(PAGE_SIZE, 100);
+
+        let kv_opts = format!("{:?}", kv_connect_options());
+        let watch_opts = format!("{:?}", watch_connect_options());
+
+        assert!(
+            kv_opts.contains("timeout: Some(15s)"),
+            "kv_opts: {}",
+            kv_opts
+        );
+        assert!(
+            watch_opts.contains("timeout: None"),
+            "watch_opts: {}",
+            watch_opts
+        );
+        assert!(
+            kv_opts.contains("connect_timeout: Some(5s)"),
+            "kv_opts: {}",
+            kv_opts
+        );
+        assert!(
+            watch_opts.contains("connect_timeout: Some(5s)"),
+            "watch_opts: {}",
+            watch_opts
+        );
     }
 
     // Note: These tests require a running etcd instance and specifically test etcd backend

@@ -331,7 +331,7 @@ impl<S: Storage + 'static> HorizontalPodAutoscalerController<S> {
             }
         };
 
-        let mut max_desired_replicas = current_replicas;
+        let mut max_desired_replicas = 0;
 
         // Iterate through all metrics and take the maximum desired replicas
         // (Kubernetes HPA uses the highest recommendation)
@@ -404,7 +404,7 @@ impl<S: Storage + 'static> HorizontalPodAutoscalerController<S> {
         resource: &rusternetes_common::resources::ResourceMetricSource,
         current_replicas: i32,
         _namespace: &str,
-        _hpa: &HorizontalPodAutoscaler,
+        hpa: &HorizontalPodAutoscaler,
     ) -> Result<i32> {
         debug!(
             "Calculating replicas for resource metric: {}",
@@ -435,7 +435,7 @@ impl<S: Storage + 'static> HorizontalPodAutoscalerController<S> {
 
         // HPA formula: desiredReplicas = ceil[currentReplicas * (currentMetricValue / targetMetricValue)]
         let ratio = current_utilization / target_utilization;
-        let desired_replicas = (current_replicas as f64 * ratio).ceil() as i32;
+        let desired_replicas = replicas_for_ratio(hpa, current_replicas, ratio);
 
         debug!(
             "Calculated desired replicas: {} (ratio: {:.2})",
@@ -530,6 +530,34 @@ impl<S: Storage + 'static> HorizontalPodAutoscalerController<S> {
                 ),
             },
         ];
+
+        if current_replicas != desired_replicas {
+            let scaled_to_zero = current_replicas > 0
+                && desired_replicas == 0
+                && hpa.spec.min_replicas == Some(0)
+                && hpa
+                    .spec
+                    .metrics
+                    .iter()
+                    .flatten()
+                    .any(|m| matches!(m.metric_type.as_str(), "Object" | "External"));
+            conditions.push(HorizontalPodAutoscalerCondition {
+                condition_type: "ScaledToZero".into(),
+                status: if scaled_to_zero { "True" } else { "False" }.into(),
+                last_transition_time: Some(now),
+                reason: Some(
+                    if scaled_to_zero {
+                        "ScaledToZero"
+                    } else {
+                        "NotScaledToZero"
+                    }
+                    .into(),
+                ),
+                message: None,
+            });
+        } else if let Some(previous) = scaled_to_zero_condition(hpa) {
+            conditions.push(previous.clone());
+        }
 
         // Add ScalingLimited condition if at min/max
         let min_replicas = hpa.spec.min_replicas.unwrap_or(1);
@@ -641,7 +669,7 @@ impl<S: Storage + 'static> HorizontalPodAutoscalerController<S> {
 
         let current_replicas = hpa.status.as_ref().map(|s| s.current_replicas).unwrap_or(0);
 
-        let conditions = vec![
+        let mut conditions = vec![
             HorizontalPodAutoscalerCondition {
                 condition_type: "AbleToScale".to_string(),
                 status: "False".to_string(),
@@ -657,6 +685,9 @@ impl<S: Storage + 'static> HorizontalPodAutoscalerController<S> {
                 message: Some(error_msg.to_string()),
             },
         ];
+        if let Some(previous) = scaled_to_zero_condition(hpa) {
+            conditions.push(previous.clone());
+        }
 
         updated_hpa.status = Some(HorizontalPodAutoscalerStatus {
             observed_generation: None,
@@ -677,6 +708,49 @@ impl<S: Storage + 'static> HorizontalPodAutoscalerController<S> {
     }
 }
 
+fn scaled_to_zero_condition(
+    hpa: &HorizontalPodAutoscaler,
+) -> Option<&HorizontalPodAutoscalerCondition> {
+    hpa.status
+        .as_ref()?
+        .conditions
+        .as_ref()?
+        .iter()
+        .find(|c| c.condition_type == "ScaledToZero")
+}
+
+fn replicas_for_ratio(hpa: &HorizontalPodAutoscaler, current: i32, ratio: f64) -> i32 {
+    let tolerance = hpa
+        .spec
+        .behavior
+        .as_ref()
+        .and_then(|behavior| {
+            if ratio > 1.0 {
+                &behavior.scale_up
+            } else {
+                &behavior.scale_down
+            }
+            .as_ref()
+        })
+        .and_then(|rules| rules.tolerance.as_deref())
+        .and_then(|quantity| {
+            for (suffix, multiplier) in [('m', 1e-3), ('u', 1e-6), ('n', 1e-9)] {
+                if let Some(value) = quantity.strip_suffix(suffix) {
+                    return value.parse::<f64>().ok().map(|v| v * multiplier);
+                }
+            }
+            quantity.parse().ok()
+        })
+        .filter(|value| value.is_finite() && *value >= 0.0)
+        .unwrap_or(0.1);
+
+    if (1.0 - tolerance..=1.0 + tolerance).contains(&ratio) {
+        current
+    } else {
+        (f64::from(current) * ratio).ceil() as i32
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -687,6 +761,74 @@ mod tests {
     use rusternetes_common::types::ObjectMeta;
     use rusternetes_storage::MemoryStorage;
     use std::collections::HashMap;
+
+    #[test]
+    fn uses_separate_scale_up_and_down_tolerance() {
+        let hpa: HorizontalPodAutoscaler = serde_json::from_value(serde_json::json!({
+            "apiVersion": "autoscaling/v2",
+            "kind": "HorizontalPodAutoscaler",
+            "metadata": {"name": "hpa"},
+            "spec": {
+                "scaleTargetRef": {"kind": "Deployment", "name": "web"},
+                "maxReplicas": 20,
+                "behavior": {"scaleUp": {"tolerance": "20m"}, "scaleDown": {"tolerance": "0.25"}}
+            }
+        }))
+        .unwrap();
+
+        assert_eq!(replicas_for_ratio(&hpa, 10, 1.01), 10);
+        assert_eq!(replicas_for_ratio(&hpa, 10, 1.04), 11);
+        assert_eq!(replicas_for_ratio(&hpa, 10, 0.80), 10);
+        assert_eq!(replicas_for_ratio(&hpa, 10, 0.70), 7);
+    }
+
+    #[tokio::test]
+    async fn scaled_to_zero_tracks_controller_actions_not_manual_scaling() {
+        let storage = Arc::new(MemoryStorage::new());
+        let controller = HorizontalPodAutoscalerController::new(storage.clone());
+        let hpa: HorizontalPodAutoscaler = serde_json::from_value(serde_json::json!({
+            "apiVersion": "autoscaling/v2",
+            "kind": "HorizontalPodAutoscaler",
+            "metadata": {"name": "hpa", "namespace": "default"},
+            "spec": {
+                "scaleTargetRef": {"kind": "Deployment", "name": "web"},
+                "maxReplicas": 20,
+                "minReplicas": 0,
+                "metrics": [{"type": "External"}]
+            }
+        }))
+        .unwrap();
+        let key = "/registry/horizontalpodautoscalers/default/hpa";
+        storage.create(key, &hpa).await.unwrap();
+
+        controller
+            .update_hpa_status_success(&hpa, 0, 0)
+            .await
+            .unwrap();
+        let hpa = storage.get(key).await.unwrap();
+        assert!(scaled_to_zero_condition(&hpa).is_none());
+
+        controller
+            .update_hpa_status_success(&hpa, 2, 0)
+            .await
+            .unwrap();
+        let hpa = storage.get(key).await.unwrap();
+        assert_eq!(scaled_to_zero_condition(&hpa).unwrap().status, "True");
+
+        controller
+            .update_hpa_status_success(&hpa, 0, 0)
+            .await
+            .unwrap();
+        let hpa = storage.get(key).await.unwrap();
+        assert_eq!(scaled_to_zero_condition(&hpa).unwrap().status, "True");
+
+        controller
+            .update_hpa_status_success(&hpa, 0, 1)
+            .await
+            .unwrap();
+        let hpa = storage.get(key).await.unwrap();
+        assert_eq!(scaled_to_zero_condition(&hpa).unwrap().status, "False");
+    }
 
     #[tokio::test]
     async fn test_get_current_replicas_deployment() {

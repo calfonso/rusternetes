@@ -799,60 +799,46 @@ fn pod_worker_syncpod_to_terminating_on_deletion() {
 #[test]
 fn pod_worker_syncpod_to_terminating_on_succeeded_never_restart() {
     // SyncPod → TerminatingPod when phase=Succeeded AND restartPolicy=Never
-    // K8s: completeSync only sets isTerminal when restartPolicy prevents restart
     let state = PodWorkerState::SyncPod;
     let phase = Some(Phase::Succeeded);
-    let restart_policy = "Never";
 
     let is_terminal = matches!(phase, Some(Phase::Succeeded) | Some(Phase::Failed));
-    let terminal_and_done = is_terminal && restart_policy != "Always";
-    let needs_terminating = terminal_and_done && matches!(state, PodWorkerState::SyncPod);
+    let needs_terminating = is_terminal && matches!(state, PodWorkerState::SyncPod);
 
     assert!(
         needs_terminating,
-        "Succeeded pod with restartPolicy=Never must transition to TerminatingPod"
+        "Succeeded pod must transition to TerminatingPod"
     );
 }
 
 #[test]
-fn pod_worker_syncpod_stays_when_restart_always() {
-    // SyncPod does NOT transition to TerminatingPod when restartPolicy=Always
-    // even if the phase is Succeeded/Failed. The kubelet restarts containers.
-    // K8s ref: pkg/kubelet/pod_workers.go — isTerminal is false when
-    // restartPolicy allows restart
+fn pod_worker_syncpod_transitions_to_terminating_when_failed_even_with_restart_always() {
+    // In K8s, Phase::Failed and Phase::Succeeded are strictly terminal pod phases
+    // regardless of restartPolicy (normal container crashes under restartPolicy=Always
+    // keep status.phase=Running with CrashLoopBackOff). When a pod's status.phase is
+    // Failed (e.g. eviction, preemption, activeDeadlineSeconds, or hostPort conflict),
+    // the kubelet must transition it to TerminatingPod and stop its containers rather
+    // than overwriting phase back to Running.
     let state = PodWorkerState::SyncPod;
-    let phase = Some(Phase::Succeeded);
-    let restart_policy = "Always";
+    let phase = Some(Phase::Failed);
 
     let is_terminal = matches!(phase, Some(Phase::Succeeded) | Some(Phase::Failed));
-    let terminal_and_done = is_terminal && restart_policy != "Always";
-    let needs_terminating = terminal_and_done && matches!(state, PodWorkerState::SyncPod);
+    let needs_terminating = is_terminal && matches!(state, PodWorkerState::SyncPod);
 
     assert!(
-        !needs_terminating,
-        "Succeeded pod with restartPolicy=Always must NOT transition to TerminatingPod — kubelet restarts instead"
+        needs_terminating,
+        "Failed pod with restartPolicy=Always must transition to TerminatingPod"
     );
 }
 
 #[test]
 fn pod_worker_syncpod_to_terminating_on_failed_onfailure() {
-    // SyncPod → TerminatingPod when phase=Failed AND restartPolicy=OnFailure
-    // OnFailure restarts on failure, but Failed phase means all containers have
-    // terminated with errors and the kubelet won't restart them further.
-    // Actually in K8s, OnFailure DOES restart failed containers.
-    // The pod only transitions to terminal when restartPolicy=Never.
     let state = PodWorkerState::SyncPod;
     let phase = Some(Phase::Failed);
-    let restart_policy = "OnFailure";
 
     let is_terminal = matches!(phase, Some(Phase::Succeeded) | Some(Phase::Failed));
-    let terminal_and_done = is_terminal && restart_policy != "Always";
-    let needs_terminating = terminal_and_done && matches!(state, PodWorkerState::SyncPod);
+    let needs_terminating = is_terminal && matches!(state, PodWorkerState::SyncPod);
 
-    // OnFailure with Failed phase: K8s would restart the containers.
-    // But our simplified check treats OnFailure+Failed as terminal.
-    // This matches the conformance test behavior where OnFailure pods
-    // that fail do eventually terminate.
     assert!(
         needs_terminating,
         "Failed pod with restartPolicy=OnFailure transitions to TerminatingPod"
