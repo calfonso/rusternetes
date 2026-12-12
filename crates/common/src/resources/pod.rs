@@ -2925,6 +2925,24 @@ mod tests {
     }
 
     #[test]
+    fn deserializes_kubernetes_host_pid_and_ipc_names() {
+        let spec: PodSpec = serde_json::from_value(serde_json::json!({
+            "containers": [],
+            "hostPID": true,
+            "hostIPC": true,
+            "hostNetwork": true
+        }))
+        .expect("PodSpec with hostPID/hostIPC");
+        assert_eq!(spec.host_pid, Some(true));
+        assert_eq!(spec.host_ipc, Some(true));
+        assert_eq!(spec.host_network, Some(true));
+
+        let json = serde_json::to_value(&spec).expect("serialize PodSpec");
+        assert_eq!(json["hostPID"], true);
+        assert_eq!(json["hostIPC"], true);
+    }
+
+    #[test]
     fn resolve_probe_port_int_passes_through() {
         let c = Container::default();
         assert_eq!(resolve_probe_port(&IntOrString::Int(80), &c), Some(80));
