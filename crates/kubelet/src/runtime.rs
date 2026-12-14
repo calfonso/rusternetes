@@ -4539,6 +4539,8 @@ impl ContainerRuntime {
             return Ok(());
         };
         validate_static_pod(pod)?;
+        let netns_path = container_netns(netns_path, self.use_cni, is_host_network(pod), pod_name);
+        let netns_path = netns_path.as_deref();
 
         info!(
             "Starting container: {} (netns: {:?})",
@@ -9272,6 +9274,28 @@ impl Drop for StartInFlight {
 }
 
 /// `spec.hostNetwork: true`.
+/// The network namespace a pod's container joins. Callers that re-create a
+/// single container (a restart, a missing container) pass none: with CNI the
+/// container joins the pod's netns from [`ContainerRuntime::setup_pod_network`]
+/// as at the first start (there is no pause container to join); a
+/// host-network pod, or one without CNI, keeps none.
+fn container_netns(
+    given: Option<&str>,
+    use_cni: bool,
+    host_network: bool,
+    pod_name: &str,
+) -> Option<String> {
+    match given {
+        Some(path) => Some(path.to_string()),
+        None if use_cni && !host_network => Some(
+            crate::netns::path(&format!("cni-{}", pod_name))
+                .to_string_lossy()
+                .into_owned(),
+        ),
+        None => None,
+    }
+}
+
 fn is_host_network(pod: &Pod) -> bool {
     pod.spec.as_ref().and_then(|s| s.host_network) == Some(true)
 }
@@ -13016,6 +13040,25 @@ mod backend_tests {
         assert_eq!(mounts[0].image.as_deref(), Some(id));
         assert_eq!(mounts[0].target.as_deref(), Some("/artifact"));
         assert_eq!(mounts[0].read_only, Some(true));
+    }
+
+    /// A container re-created alone (restart, missing container) joins the
+    /// pod's CNI netns as at the first start; with CNI there is no pause
+    /// container to join (`container:<pod>_pause` fails on youki).
+    #[test]
+    fn a_recreated_container_joins_the_pods_cni_netns() {
+        use super::container_netns;
+        assert_eq!(
+            container_netns(None, true, false, "web-0").as_deref(),
+            Some("/var/run/netns/cni-web-0")
+        );
+        assert_eq!(
+            container_netns(Some("/var/run/netns/x"), true, false, "web-0").as_deref(),
+            Some("/var/run/netns/x")
+        );
+        // Host network, or no CNI (Docker bridge + pause): none, as before.
+        assert_eq!(container_netns(None, true, true, "web-0"), None);
+        assert_eq!(container_netns(None, false, false, "web-0"), None);
     }
 
     #[cfg(target_os = "linux")]
