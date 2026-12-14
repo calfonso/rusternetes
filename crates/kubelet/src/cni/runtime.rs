@@ -25,6 +25,9 @@ pub struct NetworkAttachment {
 
     /// CNI result from ADD operation
     pub result: CniResult,
+
+    /// The `CNI_CONTAINERID` the ADD passed (DEL must pass the same one)
+    pub cni_id: String,
 }
 
 /// CNI Runtime - high-level interface for container network lifecycle
@@ -40,10 +43,16 @@ pub struct CniRuntime {
 
     /// Default network to use
     default_network: Option<String>,
+
+    /// Where the `CNI_CONTAINERID` of each network namespace's attachment
+    /// is kept, so a DEL after a kubelet or node restart passes the id its
+    /// ADD did (as a CRI runtime keeps its sandbox ids).
+    state_dir: Option<PathBuf>,
 }
 
 /// The `CNI_CONTAINERID` for a pod sandbox the kubelet names by `id` (the
-/// pod name): 64 hex digits, the shape CRI runtimes pass. Plugins derive
+/// pod's UID; see `ContainerRuntime`'s `pod_cni_id`): 64 hex digits, the
+/// shape CRI runtimes pass. Plugins derive
 /// interface names from it — Cilium's temporary peer is `tmp` + its first
 /// five characters, so a pod name with a `:` or `.` there (`web` → `web:e`
 /// of `web:eth0`) became an invalid interface name ("unable to create veth
@@ -69,7 +78,61 @@ impl CniRuntime {
             config_manager,
             attachments: Arc::new(Mutex::new(HashMap::new())),
             default_network: None,
+            state_dir: None,
         })
+    }
+
+    /// Keep each attachment's `CNI_CONTAINERID` in `dir` (see `state_dir`).
+    pub fn with_state_dir(mut self, dir: PathBuf) -> Self {
+        self.state_dir = Some(dir);
+        self
+    }
+
+    fn id_record(&self, netns: &str) -> Option<PathBuf> {
+        let name = Path::new(netns).file_name()?.to_str()?;
+        Some(self.state_dir.as_ref()?.join(name))
+    }
+
+    /// The `CNI_CONTAINERID` recorded for the attachment in `netns`.
+    fn recorded_id(&self, netns: &str) -> Option<String> {
+        let id = std::fs::read_to_string(self.id_record(netns)?).ok()?;
+        let id = id.trim();
+        (!id.is_empty()).then(|| id.to_string())
+    }
+
+    fn record_id(&self, netns: &str, cni_id: &str) {
+        let Some(path) = self.id_record(netns) else {
+            return;
+        };
+        let written = path
+            .parent()
+            .map_or(Ok(()), std::fs::create_dir_all)
+            .and_then(|()| std::fs::write(&path, cni_id));
+        if let Err(e) = written {
+            warn!("Failed to record the CNI id in {}: {}", path.display(), e);
+        }
+    }
+
+    fn forget_id(&self, netns: &str) {
+        if let Some(path) = self.id_record(netns) {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    /// The `CNI_CONTAINERID` a DEL or CHECK of `container_id`'s attachment
+    /// in `netns` passes: the one its ADD passed.
+    fn attached_id(&self, container_id: &str, netns: &str, network: &str) -> String {
+        self.recorded_id(netns)
+            .or_else(|| {
+                self.attachments
+                    .lock()
+                    .unwrap()
+                    .get(container_id)?
+                    .iter()
+                    .find(|a| a.network == network)
+                    .map(|a| a.cni_id.clone())
+            })
+            .unwrap_or_else(|| cni_container_id(container_id))
     }
 
     /// Set the default network to use
@@ -94,6 +157,22 @@ impl CniRuntime {
     pub fn setup_network_with_args(
         &self,
         container_id: &str,
+        netns: &str,
+        ifname: &str,
+        network_name: Option<&str>,
+        args: Option<&str>,
+    ) -> Result<CniResult, CniError> {
+        let cni_id = cni_container_id(container_id);
+        self.setup_network_for(container_id, &cni_id, netns, ifname, network_name, args)
+    }
+
+    /// Setup network (ADD operation) for the attachment kept as
+    /// `container_id`, passing `cni_id` as `CNI_CONTAINERID` (a pod's: see
+    /// `cni_container_id`).
+    pub fn setup_network_for(
+        &self,
+        container_id: &str,
+        cni_id: &str,
         netns: &str,
         ifname: &str,
         network_name: Option<&str>,
@@ -141,31 +220,36 @@ impl CniRuntime {
         {
             plugin_manager.discover_plugins()?;
         }
-        // An earlier attachment of this container id (a start that failed
-        // after its ADD, a kubelet or node restart: host-local keeps its
-        // addresses on disk) would make the ADD fail with "duplicate
-        // allocation" for ever. DEL first; DEL of nothing is no error to a
-        // plugin (CNI spec), and its failure here is not the ADD's.
-        if let Err(e) = plugin_manager.execute_network(
-            CniCommand::Del,
-            &network,
-            &cni_container_id(container_id),
-            netns,
-            ifname,
-            args,
-        ) {
-            debug!(
-                "DEL before ADD for container {} on {}: {}",
-                container_id, network.name, e.msg
-            );
+        // An earlier attachment in this netns (a start that failed after
+        // its ADD, an earlier pod of this name, a kubelet or node restart:
+        // host-local keeps its addresses on disk) would make the ADD fail
+        // with "duplicate allocation" for ever. DEL it first, by the id its
+        // ADD passed; DEL of nothing is no error to a plugin (CNI spec), and
+        // its failure here is not the ADD's.
+        let earlier = self.attached_id(container_id, netns, &network.name);
+        let mut stale = vec![earlier];
+        if stale[0] != cni_id {
+            stale.push(cni_id.to_string());
         }
+        for id in &stale {
+            if let Err(e) =
+                plugin_manager.execute_network(CniCommand::Del, &network, id, netns, ifname, args)
+            {
+                debug!(
+                    "DEL before ADD for container {} on {}: {}",
+                    container_id, network.name, e.msg
+                );
+            }
+        }
+        // Before the ADD: a DEL after a crash in it still finds the id.
+        self.record_id(netns, cni_id);
         if let Some(earlier) = self.attachments.lock().unwrap().get_mut(container_id) {
             earlier.retain(|a| a.network != network.name);
         }
         let result = plugin_manager.execute_network(
             CniCommand::Add,
             &network,
-            &cni_container_id(container_id),
+            cni_id,
             netns,
             ifname,
             args,
@@ -178,6 +262,7 @@ impl CniRuntime {
             ifname: ifname.to_string(),
             network: network.name.clone(),
             result: result.clone(),
+            cni_id: cni_id.to_string(),
         };
 
         let mut attachments = self.attachments.lock().unwrap();
@@ -211,16 +296,11 @@ impl CniRuntime {
         // Get network configuration
         let network = self.get_network_config(network_name)?;
 
-        // Execute DEL command
+        // Execute DEL command, with the id the ADD passed
+        let cni_id = self.attached_id(container_id, netns, &network.name);
         let plugin_manager = self.plugin_manager.lock().unwrap();
-        plugin_manager.execute_network(
-            CniCommand::Del,
-            &network,
-            &cni_container_id(container_id),
-            netns,
-            ifname,
-            None,
-        )?;
+        plugin_manager.execute_network(CniCommand::Del, &network, &cni_id, netns, ifname, None)?;
+        self.forget_id(netns);
 
         // Remove attachment
         let mut attachments = self.attachments.lock().unwrap();
@@ -259,11 +339,12 @@ impl CniRuntime {
         }
 
         // Execute CHECK command
+        let cni_id = self.attached_id(container_id, netns, &network.name);
         let plugin_manager = self.plugin_manager.lock().unwrap();
         plugin_manager.execute_network(
             CniCommand::Check,
             &network,
-            &cni_container_id(container_id),
+            &cni_id,
             netns,
             ifname,
             None,
@@ -427,29 +508,22 @@ mod tests {
         );
     }
 
-    /// A retried ADD for the same pod (its start failed after the first
-    /// ADD, or the node restarted: host-local keeps addresses on disk) must
-    /// not fail with "duplicate allocation": the earlier attachment of that
-    /// container id is deleted before the ADD.
+    /// A host-local-like plugin: one address per CNI_CONTAINERID, kept as a
+    /// file `allocated-<id>` in `state` until DEL; a second ADD of one id is
+    /// refused as host-local refuses it.
     #[cfg(unix)]
-    #[test]
-    fn a_retried_add_replaces_the_earlier_attachment() {
+    fn ipam_network(plugins: &Path, configs: &Path, state: &Path) {
         use std::os::unix::fs::PermissionsExt;
-        let plugins = TempDir::new().unwrap();
-        let configs = TempDir::new().unwrap();
-        let netns = TempDir::new().unwrap();
         std::fs::write(
-            configs.path().join("10-ipam.conflist"),
+            configs.join("10-ipam.conflist"),
             r#"{"cniVersion":"1.0.0","name":"ipam-net","plugins":[{"type":"ipam"}]}"#,
         )
         .unwrap();
-        // Like host-local: one address per container id, kept on disk until DEL.
-        let state = netns.path().join("allocated");
-        let plugin = plugins.path().join("ipam");
+        let plugin = plugins.join("ipam");
         std::fs::write(
             &plugin,
             format!(
-                "#!/bin/sh\ncat >/dev/null\nf={}-$CNI_CONTAINERID\n\
+                "#!/bin/sh\ncat >/dev/null\nf={}/allocated-$CNI_CONTAINERID\n\
                  case $CNI_COMMAND in\n\
                  ADD) if [ -e $f ]; then echo '{{\"cniVersion\":\"1.0.0\",\"code\":999,\"msg\":\"duplicate allocation is not allowed\"}}'; exit 1; fi\n\
                  touch $f; echo '{{\"cniVersion\":\"1.0.0\",\"ips\":[{{\"address\":\"10.244.0.2/16\"}}]}}';;\n\
@@ -460,6 +534,33 @@ mod tests {
         )
         .unwrap();
         std::fs::set_permissions(&plugin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[cfg(unix)]
+    fn allocated(state: &Path) -> Vec<String> {
+        let mut ids: Vec<String> = std::fs::read_dir(state)
+            .unwrap()
+            .filter_map(|e| {
+                let name = e.unwrap().file_name().to_string_lossy().into_owned();
+                name.strip_prefix("allocated-").map(str::to_string)
+            })
+            .collect();
+        ids.sort();
+        ids
+    }
+
+    /// A retried ADD for the same pod (its start failed after the first
+    /// ADD, or the node restarted: host-local keeps addresses on disk) must
+    /// not fail with "duplicate allocation": the earlier attachment of that
+    /// container id is deleted before the ADD.
+    #[cfg(unix)]
+    #[test]
+    fn a_retried_add_replaces_the_earlier_attachment() {
+        let plugins = TempDir::new().unwrap();
+        let configs = TempDir::new().unwrap();
+        let netns = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        ipam_network(plugins.path(), configs.path(), state.path());
         let runtime = CniRuntime::new(
             vec![plugins.path().to_path_buf()],
             configs.path().to_path_buf(),
@@ -474,11 +575,49 @@ mod tests {
             .expect("a retried ADD replaces the earlier attachment");
         assert_eq!(runtime.get_stats().total_attachments, 1);
         runtime.teardown_network("web", ns, "eth0", None).unwrap();
-        assert!(!std::fs::read_dir(netns.path()).unwrap().any(|e| e
+        assert!(allocated(state.path()).is_empty());
+    }
+
+    /// The DEL passes the CNI_CONTAINERID its ADD passed, also from a
+    /// kubelet started again (nothing in memory); a later pod of the same
+    /// name (a new id) frees the earlier one's address before its ADD.
+    #[cfg(unix)]
+    #[test]
+    fn del_passes_the_id_add_passed_after_a_restart() {
+        let plugins = TempDir::new().unwrap();
+        let configs = TempDir::new().unwrap();
+        let netns = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        let ids = TempDir::new().unwrap();
+        ipam_network(plugins.path(), configs.path(), state.path());
+        let kubelet = || {
+            CniRuntime::new(
+                vec![plugins.path().to_path_buf()],
+                configs.path().to_path_buf(),
+            )
             .unwrap()
-            .file_name()
-            .to_string_lossy()
-            .starts_with("allocated")));
+            .with_state_dir(ids.path().join("cni"))
+        };
+        let ns = netns.path().join("cni-web");
+        std::fs::create_dir(&ns).unwrap();
+        let ns = ns.to_str().unwrap();
+        let (first, second) = (cni_container_id("uid-1"), cni_container_id("uid-2"));
+
+        kubelet()
+            .setup_network_for("web", &first, ns, "eth0", None, None)
+            .unwrap();
+        assert_eq!(allocated(state.path()), std::slice::from_ref(&first));
+        kubelet().teardown_network("web", ns, "eth0", None).unwrap();
+        assert!(allocated(state.path()).is_empty());
+
+        kubelet()
+            .setup_network_for("web", &first, ns, "eth0", None, None)
+            .unwrap();
+        // The pod was deleted while the kubelet was down; its successor:
+        kubelet()
+            .setup_network_for("web", &second, ns, "eth0", None, None)
+            .unwrap();
+        assert_eq!(allocated(state.path()), [second]);
     }
 
     #[test]

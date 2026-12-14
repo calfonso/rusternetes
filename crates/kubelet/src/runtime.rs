@@ -794,8 +794,11 @@ impl ContainerRuntime {
         };
         Self::cni_usable(plugins_found, netns, backend_joins_kubelet_netns)?;
 
+        // On disk, as host-local's addresses are: after a node restart an
+        // earlier pod's attachment is still DELeted by the id it was ADDed by.
         let cni = CniRuntime::new(cni_plugin_paths, cni_config_dir)?
-            .with_default_network("rusternetes".to_string());
+            .with_default_network("rusternetes".to_string())
+            .with_state_dir(PathBuf::from("/var/lib/rusternetes/cni"));
 
         Ok(cni)
     }
@@ -1054,8 +1057,15 @@ impl ContainerRuntime {
 
         // Setup CNI networking in the namespace
         if let Some(cni) = &self.cni {
-            let args = cni_args(pod, pod_name);
-            match cni.setup_network_with_args(pod_name, &netns_path, "eth0", None, Some(&args)) {
+            let args = cni_args(pod);
+            match cni.setup_network_for(
+                pod_name,
+                &pod_cni_id(pod),
+                &netns_path,
+                "eth0",
+                None,
+                Some(&args),
+            ) {
                 Ok(result) => {
                     info!(
                         "CNI network setup successful for pod {}: IP={:?}",
@@ -9463,14 +9473,29 @@ fn pod_network_ready(netns: Option<String>, namespace: &str, pod_name: &str) -> 
     })
 }
 
+/// The `CNI_CONTAINERID` of a pod's attachment. A CRI runtime passes its
+/// sandbox's id, new for every pod; this kubelet has no sandbox, so the id
+/// comes from the pod's UID (from namespace/name for a pod without one).
+/// Not from the name alone: two pods named `web` (two namespaces, or a
+/// StatefulSet pod and its successor) must not share host-local's record.
+fn pod_cni_id(pod: &Pod) -> String {
+    let namespace = pod.metadata.namespace.as_deref().unwrap_or("default");
+    let key = if pod.metadata.uid.is_empty() {
+        format!("{}/{}", namespace, pod.metadata.name)
+    } else {
+        pod.metadata.uid.clone()
+    };
+    crate::cni::runtime::cni_container_id(&key)
+}
+
 /// `CNI_ARGS` for a pod, as the CRI runtimes pass them: plugins such as
 /// Cilium's look the pod up by namespace and name.
-fn cni_args(pod: &Pod, container_id: &str) -> String {
+fn cni_args(pod: &Pod) -> String {
     format!(
         "IgnoreUnknown=1;K8S_POD_NAMESPACE={};K8S_POD_NAME={};K8S_POD_INFRA_CONTAINER_ID={};K8S_POD_UID={}",
         pod.metadata.namespace.as_deref().unwrap_or("default"),
         pod.metadata.name,
-        crate::cni::runtime::cni_container_id(container_id),
+        pod_cni_id(pod),
         pod.metadata.uid,
     )
 }
@@ -14279,9 +14304,38 @@ mod host_network_and_cni_args_tests {
             "spec": {"containers": []}
         }));
         assert_eq!(
-            cni_args(&p, "web"),
-            format!("IgnoreUnknown=1;K8S_POD_NAMESPACE=shop;K8S_POD_NAME=web;K8S_POD_INFRA_CONTAINER_ID={};K8S_POD_UID=u-1", crate::cni::runtime::cni_container_id("web"))
+            cni_args(&p),
+            format!("IgnoreUnknown=1;K8S_POD_NAMESPACE=shop;K8S_POD_NAME=web;K8S_POD_INFRA_CONTAINER_ID={};K8S_POD_UID=u-1", crate::cni::runtime::cni_container_id("u-1"))
         );
+    }
+
+    /// CNI_CONTAINERID names one pod, not one pod name: two pods named
+    /// `web` (two namespaces, or a StatefulSet pod and its successor) get
+    /// two ids, so host-local cannot hand one the other's address record.
+    #[test]
+    fn the_cni_container_id_comes_from_the_pod_uid() {
+        let web = |ns: &str, uid: &str| {
+            pod(serde_json::json!({
+                "metadata": {"name": "web", "namespace": ns, "uid": uid},
+                "spec": {"containers": []}
+            }))
+        };
+        let infra_id = |p: &Pod| {
+            cni_args(p)
+                .split(';')
+                .find_map(|kv| kv.strip_prefix("K8S_POD_INFRA_CONTAINER_ID="))
+                .unwrap()
+                .to_string()
+        };
+        let a = web("ns-a", "5f0c6c39-0d8e-4c8e-9a43-0b6b1d2a7e11");
+        let b = web("ns-b", "9b2f8e21-77a0-4f61-8c1e-2d4a6e0f3b52");
+        assert_eq!(infra_id(&a).len(), 64);
+        assert!(infra_id(&a).chars().all(|c| c.is_ascii_hexdigit()));
+        assert_eq!(
+            infra_id(&a),
+            crate::cni::runtime::cni_container_id(&a.metadata.uid)
+        );
+        assert_ne!(infra_id(&a), infra_id(&b));
     }
 
     #[test]
