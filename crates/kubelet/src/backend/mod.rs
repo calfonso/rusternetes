@@ -100,6 +100,25 @@ pub trait ContainerBackend: Send + Sync {
         false
     }
 
+    /// Whether a pod's memory-backed emptyDir volumes live on the node: one
+    /// tmpfs per volume ([`mount_memory_volume`](Self::mount_memory_volume)),
+    /// bound into each container, so the pod's containers share it. Otherwise
+    /// each container gets its own tmpfs at the mount path.
+    fn memory_volumes_on_node(&self) -> bool {
+        false
+    }
+
+    /// Make `dir` a tmpfs for an emptyDir with medium Memory (idempotent),
+    /// at most `size_limit` bytes when given.
+    fn mount_memory_volume(&self, _dir: &std::path::Path, _size_limit: Option<u64>) -> Result<()> {
+        anyhow::bail!("memory volumes on the node are not supported by this backend")
+    }
+
+    /// Unmount every memory volume below `pod_dir`, before it is removed.
+    fn unmount_memory_volumes(&self, _pod_dir: &std::path::Path) -> Result<()> {
+        Ok(())
+    }
+
     /// A human-readable identity of the runtime, e.g. `"Podman Engine"`.
     async fn version_identity(&self) -> Result<String>;
 
