@@ -7059,6 +7059,34 @@ impl ContainerRuntime {
                         });
 
                     if let Some(prev) = existing_status {
+                        // A container reported running that the runtime no longer
+                        // has is not running. K8s ref: kubelet_pods.go
+                        // convertToAPIContainerStatuses — its last state becomes
+                        // Terminated (ContainerStatusUnknown, 137) and it waits.
+                        if let Some(ContainerState::Running { started_at }) = &prev.state {
+                            statuses.push(ContainerStatus {
+                                ready: false,
+                                started: Some(false),
+                                last_state: Some(ContainerState::Terminated {
+                                    exit_code: 137,
+                                    signal: None,
+                                    reason: Some("ContainerStatusUnknown".to_string()),
+                                    message: Some(
+                                        "The container could not be located. The container used to be Running"
+                                            .to_string(),
+                                    ),
+                                    started_at: *started_at,
+                                    finished_at: None,
+                                    container_id: prev.container_id.clone(),
+                                }),
+                                state: Some(ContainerState::Waiting {
+                                    reason: Some("ContainerCreating".to_string()),
+                                    message: None,
+                                }),
+                                ..prev
+                            });
+                            continue;
+                        }
                         // Preserve the previous container status (terminated, waiting, etc.)
                         statuses.push(prev);
                         continue;
@@ -13059,6 +13087,42 @@ mod backend_tests {
         // Host network, or no CNI (Docker bridge + pause): none, as before.
         assert_eq!(container_netns(None, true, true, "web-0"), None);
         assert_eq!(container_netns(None, false, false, "web-0"), None);
+    }
+
+    /// A container the backend no longer has is not reported as running: as
+    /// the kubelet does, its last state becomes Terminated
+    /// (ContainerStatusUnknown, 137) and it waits to be created again.
+    #[tokio::test]
+    async fn a_gone_container_is_not_reported_running() {
+        use rusternetes_common::resources::ContainerState;
+        let backend = Arc::new(FakeBackend::new("youki://mock"));
+        let (runtime, _dir) = runtime_with(backend.clone()).await;
+        let pod: rusternetes_common::resources::Pod = serde_json::from_value(serde_json::json!({
+            "apiVersion":"v1","kind":"Pod","metadata":{"name":"gone","uid":"gone-uid"},
+            "spec":{"containers":[{"name":"app","image":"example"}]},
+            "status":{"phase":"Running","containerStatuses":[{
+                "name":"app","ready":true,"restartCount":1,"image":"example","imageID":"",
+                "started":true,"state":{"running":{"startedAt":"2026-12-09T21:12:27Z"}}}]}
+        }))
+        .unwrap();
+        let statuses = runtime.get_container_statuses(&pod).await.unwrap();
+        let app = &statuses[0];
+        assert!(
+            !matches!(app.state, Some(ContainerState::Running { .. })),
+            "reported running: {:?}",
+            app.state
+        );
+        assert!(!app.ready);
+        assert_eq!(app.restart_count, 1);
+        match &app.last_state {
+            Some(ContainerState::Terminated {
+                exit_code, reason, ..
+            }) => {
+                assert_eq!(*exit_code, 137);
+                assert_eq!(reason.as_deref(), Some("ContainerStatusUnknown"));
+            }
+            other => panic!("last state {other:?}"),
+        }
     }
 
     #[cfg(target_os = "linux")]
