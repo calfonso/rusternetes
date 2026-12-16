@@ -5,6 +5,8 @@
 //!             → generic_patch.rs: retry once on Error::Conflict from storage.update()
 //!   4f9111b  fix: scale PATCH retry on resourceVersion conflict
 //!             → scale.rs: retry up to 5 times on Error::Conflict from storage.update()
+//!   pod PATCH  → handlers/pod.rs: conditional write on the read resourceVersion,
+//!                retry on Error::Conflict, and honor a client resourceVersion
 //!
 //! Each test spins up a full `ApiServerState` backed by `StorageBackend::Memory`
 //! (pointing to an `Arc<MemoryStorage>` with conflict injection), builds the
@@ -193,4 +195,99 @@ async fn test_patch_scale_retries_on_conflict() {
         body["spec"]["replicas"], 5,
         "Replicas must reflect the patched value"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Pod PATCH — optimistic concurrency
+// ---------------------------------------------------------------------------
+
+/// Store a minimal pod under `default/<name>` with an explicit resourceVersion.
+async fn create_pod(mem: &MemoryStorage, name: &str, resource_version: &str) -> String {
+    let pod = json!({
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "metadata": {
+            "name": name,
+            "namespace": "default",
+            "resourceVersion": resource_version
+        },
+        "spec": {
+            "containers": [{"name": "app", "image": "nginx:latest"}]
+        }
+    });
+    let key = build_key("pods", Some("default"), name);
+    mem.create(&key, &pod).await.unwrap();
+    key
+}
+
+/// Pod PATCH is a read-modify-write. When the conditional write loses a race
+/// (another component wrote the pod after the handler read it), the handler
+/// must re-read and re-apply the patch, not surface a 409 and not write
+/// unconditionally over the other component's change.
+#[tokio::test]
+async fn test_patch_pod_retries_on_conflict() {
+    let mem = Arc::new(MemoryStorage::new());
+    create_pod(&mem, "pod-retry-test", "5").await;
+
+    mem.inject_conflicts(1);
+
+    let state = make_state(mem.clone());
+    let patch = json!({"metadata": {"labels": {"patched": "true"}}});
+    let (status, body) = patch_json(
+        state,
+        "/api/v1/namespaces/default/pods/pod-retry-test",
+        &patch,
+    )
+    .await;
+
+    assert_eq!(
+        status, 200,
+        "pod PATCH must retry after a resourceVersion conflict; got {} body={}",
+        status, body
+    );
+    assert_eq!(body["metadata"]["labels"]["patched"], "true");
+}
+
+/// A resourceVersion in a pod PATCH body is a precondition (as it is for every
+/// other resource): a stale one must be rejected with 409 and leave the stored
+/// pod untouched; a current one must be accepted.
+#[tokio::test]
+async fn test_patch_pod_honors_resource_version_precondition() {
+    let mem = Arc::new(MemoryStorage::new());
+    let key = create_pod(&mem, "pod-precondition-test", "5").await;
+    let state = make_state(mem.clone());
+    let uri = "/api/v1/namespaces/default/pods/pod-precondition-test";
+
+    let stale = json!({"metadata": {"resourceVersion": "4", "labels": {"stale": "true"}}});
+    let (status, body) = patch_json(state.clone(), uri, &stale).await;
+    assert_eq!(
+        status, 409,
+        "PATCH with a stale resourceVersion must be rejected; got {} body={}",
+        status, body
+    );
+    let stored: Value = mem.get(&key).await.unwrap();
+    assert!(
+        stored["metadata"]["labels"]["stale"].is_null(),
+        "rejected PATCH must not be written: {}",
+        stored
+    );
+
+    let current = json!({"metadata": {"resourceVersion": "5", "labels": {"current": "true"}}});
+    let (status, body) = patch_json(state.clone(), uri, &current).await;
+    assert_eq!(
+        status, 200,
+        "PATCH with the current resourceVersion must succeed; got {} body={}",
+        status, body
+    );
+    assert_eq!(body["metadata"]["labels"]["current"], "true");
+
+    // An empty resourceVersion is not a precondition.
+    let empty = json!({"metadata": {"resourceVersion": "", "labels": {"empty": "true"}}});
+    let (status, body) = patch_json(state, uri, &empty).await;
+    assert_eq!(
+        status, 200,
+        "PATCH with an empty resourceVersion must succeed; got {} body={}",
+        status, body
+    );
+    assert_eq!(body["metadata"]["labels"]["empty"], "true");
 }

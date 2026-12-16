@@ -1536,100 +1536,131 @@ pub async fn patch(
     let patch_type = PatchType::from_content_type(content_type)
         .map_err(|e| rusternetes_common::Error::InvalidResource(e.to_string()))?;
 
-    // Get current resource
     let key = build_key("pods", Some(&namespace), &name);
-    let current_pod: Pod = state.storage.get(&key).await?;
-
-    // Convert to JSON for patching
-    let current_json = serde_json::to_value(&current_pod)
-        .map_err(|e| rusternetes_common::Error::Internal(e.to_string()))?;
 
     // Parse patch document
     let patch_json: serde_json::Value = serde_json::from_slice(&body)
         .map_err(|e| rusternetes_common::Error::InvalidResource(format!("Invalid patch: {}", e)))?;
 
-    // Apply patch
-    let mut patched_json = apply_patch(&current_json, &patch_json, patch_type)
-        .map_err(|e| rusternetes_common::Error::InvalidResource(e.to_string()))?;
+    // PATCH is a read-modify-write. Like the Kubernetes apiserver
+    // (GuaranteedUpdate), apply the patch to the latest stored pod and write it
+    // back conditionally on the resourceVersion that was read. If another
+    // writer got in between (the scheduler binding the pod, the kubelet
+    // updating status), re-read and re-apply instead of overwriting their
+    // change. A resourceVersion in the patch body is a client precondition and
+    // must match the stored one.
+    const MAX_RETRIES: u32 = 5;
+    let mut first_uid = None;
+    for attempt in 0..=MAX_RETRIES {
+        let current_pod: Pod = state.storage.get(&key).await?;
+        if *first_uid.get_or_insert_with(|| current_pod.metadata.uid.clone())
+            != current_pod.metadata.uid
+        {
+            return Err(rusternetes_common::Error::Conflict(format!(
+                "pod {} was replaced during the patch",
+                name
+            )));
+        }
 
-    // Ensure metadata.name and metadata.namespace are set before deserializing.
-    // Merge patches may omit metadata.name, causing it to be null in the result.
-    // K8s preserves these from the URL path, not from the patch body.
-    if let Some(metadata) = patched_json
-        .get_mut("metadata")
-        .and_then(|m| m.as_object_mut())
-    {
-        metadata.insert("name".to_string(), serde_json::json!(name));
-        metadata.insert("namespace".to_string(), serde_json::json!(namespace));
-    }
+        // Convert to JSON for patching
+        let current_json = serde_json::to_value(&current_pod)
+            .map_err(|e| rusternetes_common::Error::Internal(e.to_string()))?;
 
-    // Convert back to Pod
-    let mut patched_pod: Pod = serde_json::from_value(patched_json).map_err(|e| {
-        rusternetes_common::Error::InvalidResource(format!("Invalid result: {}", e))
-    })?;
+        // Apply patch
+        let mut patched_json = apply_patch(&current_json, &patch_json, patch_type.clone())
+            .map_err(|e| rusternetes_common::Error::InvalidResource(e.to_string()))?;
 
-    // Ensure metadata matches URL (prevent changing name/namespace via patch)
-    patched_pod.metadata.name = name.clone();
-    patched_pod.metadata.namespace = Some(namespace.clone());
-    if let Some(subresource) = subresource {
+        // Ensure metadata.name and metadata.namespace are set before deserializing.
+        // Merge patches may omit metadata.name, causing it to be null in the result.
+        // K8s preserves these from the URL path, not from the patch body.
+        if let Some(metadata) = patched_json
+            .get_mut("metadata")
+            .and_then(|m| m.as_object_mut())
+        {
+            metadata.insert("name".to_string(), serde_json::json!(name));
+            metadata.insert("namespace".to_string(), serde_json::json!(namespace));
+        }
+
+        // Convert back to Pod
+        let mut patched_pod: Pod = serde_json::from_value(patched_json).map_err(|e| {
+            rusternetes_common::Error::InvalidResource(format!("Invalid result: {}", e))
+        })?;
+
+        // Ensure metadata matches URL (prevent changing name/namespace via patch)
+        patched_pod.metadata.name = name.clone();
+        patched_pod.metadata.namespace = Some(namespace.clone());
+
+        // Honor a resourceVersion precondition from the client (an empty one
+        // means "unconditional", as in Kubernetes), then write conditionally on
+        // the version this attempt read.
         crate::handlers::lifecycle::check_resource_version(
             current_pod.metadata.resource_version.as_deref(),
-            patched_pod.metadata.resource_version.as_deref(),
+            patched_pod
+                .metadata
+                .resource_version
+                .as_deref()
+                .filter(|rv| !rv.is_empty()),
             &name,
         )?;
-        subresource.prepare(&current_pod, &mut patched_pod)?;
-    }
-    state.admit_pod(&mut patched_pod).await?;
+        patched_pod.metadata.resource_version = current_pod.metadata.resource_version.clone();
 
-    validate_certificate_projections(&mut patched_pod)?;
+        if let Some(subresource) = subresource {
+            subresource.prepare(&current_pod, &mut patched_pod)?;
+        }
+        state.admit_pod(&mut patched_pod).await?;
 
-    // Detect in-place pod resize: if spec.containers[].resources changed,
-    // set status.resize = "Proposed" so the kubelet picks it up (KEP-1287).
-    {
-        let resources_changed = detect_container_resource_change(&current_pod, &patched_pod);
-        if resources_changed {
+        validate_certificate_projections(&mut patched_pod)?;
+
+        // Detect in-place pod resize: if spec.containers[].resources changed,
+        // set status.resize = "Proposed" so the kubelet picks it up (KEP-1287).
+        {
+            let resources_changed = detect_container_resource_change(&current_pod, &patched_pod);
+            if resources_changed {
+                info!(
+                    "Pod {}/{} resource resize detected, setting status.resize=Proposed",
+                    namespace, name
+                );
+                if let Some(ref mut status) = patched_pod.status {
+                    status.resize = Some("Proposed".to_string());
+                }
+            }
+        }
+
+        // Check if this is a dry-run request
+        let is_dry_run = crate::handlers::dryrun::is_dry_run(&params);
+        if is_dry_run {
             info!(
-                "Pod {}/{} resource resize detected, setting status.resize=Proposed",
+                "Dry-run: Pod {}/{} patch validated successfully (not applied)",
                 namespace, name
             );
-            if let Some(ref mut status) = patched_pod.status {
-                status.resize = Some("Proposed".to_string());
+            return Ok(Json(patched_pod));
+        }
+
+        // Increment generation if spec changed — use STORED generation, not client's
+        patched_pod.metadata.generation = current_pod.metadata.generation;
+        let patched_pod_value = serde_json::to_value(&patched_pod)
+            .map_err(|e| rusternetes_common::Error::Internal(e.to_string()))?;
+        crate::handlers::lifecycle::maybe_increment_generation(
+            &current_json,
+            &patched_pod_value,
+            &mut patched_pod.metadata,
+        );
+
+        match state.storage.update(&key, &patched_pod).await {
+            Err(rusternetes_common::Error::Conflict(_)) if attempt < MAX_RETRIES => {
+                debug!(
+                    "Pod {}/{} changed during patch (attempt {}), retrying",
+                    namespace,
+                    name,
+                    attempt + 1
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(1 << attempt)).await;
             }
+            result => return result.map(Json),
         }
     }
 
-    // Check if this is a dry-run request
-    let is_dry_run = crate::handlers::dryrun::is_dry_run(&params);
-    if is_dry_run {
-        info!(
-            "Dry-run: Pod {}/{} patch validated successfully (not applied)",
-            namespace, name
-        );
-        return Ok(Json(patched_pod));
-    }
-
-    // Increment generation if spec changed — use STORED generation, not client's
-    patched_pod.metadata.generation = current_pod.metadata.generation;
-    let patched_pod_value = serde_json::to_value(&patched_pod)
-        .map_err(|e| rusternetes_common::Error::Internal(e.to_string()))?;
-    crate::handlers::lifecycle::maybe_increment_generation(
-        &current_json,
-        &patched_pod_value,
-        &mut patched_pod.metadata,
-    );
-
-    // For PATCH operations, clear resourceVersion to skip optimistic concurrency.
-    // PATCH is a read-modify-write operation, and between our read and write the
-    // kubelet may update the pod status (incrementing resourceVersion). The patch
-    // semantics merge fields, so this is safe.
-    if subresource.is_none() {
-        patched_pod.metadata.resource_version = None;
-    }
-
-    // Update in storage
-    let updated = state.storage.update(&key, &patched_pod).await?;
-
-    Ok(Json(updated))
+    unreachable!("the final attempt always returns")
 }
 
 pub async fn deletecollection_pods(
