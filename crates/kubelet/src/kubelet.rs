@@ -522,10 +522,15 @@ impl Kubelet {
 
         loop {
             full_sync_timer.tick().await;
-            match tokio::time::timeout(Duration::from_secs(5), self.sync_loop()).await {
+            // The node status heartbeat runs in its own task, so a slow full
+            // sync must not be cancelled early. A 5 s cap aborted sync_loop
+            // mid-way on a node with a handful of pods: pods later in the list
+            // were never synced and stayed Pending with no log line, while the
+            // loop "timed out" on every tick.
+            match tokio::time::timeout(Duration::from_secs(120), self.sync_loop()).await {
                 Ok(Ok(())) => {}
                 Ok(Err(e)) => error!("Error in periodic sync: {}", e),
-                Err(_) => warn!("sync_loop timed out after 5s"),
+                Err(_) => warn!("sync_loop timed out after 120s"),
             }
         }
     }
