@@ -13,13 +13,43 @@ use futures::stream::BoxStream;
 /// A boxed stream of backend results.
 pub type BackendStream<'a, T> = BoxStream<'a, anyhow::Result<T>>;
 
+/// Label set on every container the kubelet creates through a Docker-compatible
+/// backend. A Docker or Podman daemon is usually shared with unrelated
+/// workloads, so sweeps that remove containers without a matching Pod (startup
+/// cleanup, orphan cleanup, container GC) only consider containers carrying it.
+/// The CRI and youki backends only ever list containers they created.
+pub const MANAGED_LABEL: &str = "rusternetes.io/managed";
+
 /// Options for [`ContainerBackend::list_containers`](super::ContainerBackend::list_containers).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ListContainersOptions {
     /// Include stopped containers, not only running ones.
     pub all: bool,
-    /// Docker-style filters, e.g. `name` (regex) and `status`.
+    /// Docker-style filters, e.g. `name` (regex), `status` and `label`.
     pub filters: HashMap<String, Vec<String>>,
+}
+
+impl ListContainersOptions {
+    /// Every container (running or not) that this kubelet created.
+    pub fn all_managed() -> Self {
+        Self {
+            all: true,
+            filters: HashMap::from([("label".to_string(), vec![format!("{MANAGED_LABEL}=true")])]),
+        }
+    }
+}
+
+impl ContainerSummary {
+    /// Whether this container belongs to `pod_name` (`<pod>_<container>`).
+    /// Docker's `name` filter is a substring/regex match, so a filter of
+    /// `<pod>_` alone also matches `my<pod>_db`; callers re-check with this.
+    pub fn belongs_to_pod(&self, pod_name: &str) -> bool {
+        self.names.iter().flatten().any(|name| {
+            name.trim_start_matches('/')
+                .strip_prefix(pod_name)
+                .is_some_and(|rest| rest.starts_with('_'))
+        })
+    }
 }
 
 /// Options for [`ContainerBackend::remove_container`](super::ContainerBackend::remove_container).
