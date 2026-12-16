@@ -662,8 +662,10 @@ impl ContainerBackend for YoukiBackend {
     }
 
     fn mount_memory_volume(&self, dir: &Path, size_limit: Option<u64>) -> Result<()> {
+        // mountinfo has resolved paths.
+        let dir = &fs::canonicalize(dir)?;
         let mountinfo = fs::read_to_string("/proc/self/mountinfo")?;
-        if tmpfs_mounts_below(&mountinfo, dir).iter().any(|p| p == dir) {
+        if tmpfs_mounts_below(&mountinfo, dir).contains(dir) {
             return Ok(());
         }
         let mut data = "mode=0777".to_string();
@@ -681,8 +683,9 @@ impl ContainerBackend for YoukiBackend {
     }
 
     fn unmount_memory_volumes(&self, pod_dir: &Path) -> Result<()> {
+        let pod_dir = fs::canonicalize(pod_dir)?;
         let mountinfo = fs::read_to_string("/proc/self/mountinfo")?;
-        for point in tmpfs_mounts_below(&mountinfo, pod_dir) {
+        for point in tmpfs_mounts_below(&mountinfo, &pod_dir) {
             nix::mount::umount2(&point, nix::mount::MntFlags::MNT_DETACH)
                 .with_context(|| format!("unmounting {}", point.display()))?;
         }
