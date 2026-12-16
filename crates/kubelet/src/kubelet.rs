@@ -64,6 +64,28 @@ pub struct Kubelet {
     /// When a watch event arrives for a pod, we signal its channel to
     /// trigger an immediate reconciliation without a full sync_loop.
     pod_workers: Arc<Mutex<HashMap<String, mpsc::Sender<()>>>>,
+    /// Pods whose start failed, by namespace/name/uid: not started again
+    /// before the back-off ends. K8s ref: pkg/kubelet/kubelet.go backOff
+    /// (podBackOff, image pull back-off): 10 s, doubling, at most 5 min.
+    start_backoff: Mutex<HashMap<String, StartBackoff>>,
+}
+
+/// A pod's start back-off: how many starts failed in a row, and until when
+/// the next one waits.
+#[derive(Debug, Clone, Copy)]
+struct StartBackoff {
+    failures: u32,
+    until: std::time::Instant,
+}
+
+/// The wait after `failures` failed starts in a row: 10 s, doubling, at most
+/// 5 min (the kubelet's pod and image pull back-off).
+fn start_backoff_delay(failures: u32) -> Duration {
+    let initial = Duration::from_secs(10);
+    let max = Duration::from_secs(300);
+    initial
+        .checked_mul(1u32 << failures.saturating_sub(1).min(16))
+        .map_or(max, |d| d.min(max))
 }
 
 // Kubelet needs Send+Sync for Arc<Kubelet> in spawned tasks
@@ -242,6 +264,7 @@ impl Kubelet {
             pod_sync_locks: Mutex::new(HashSet::new()),
             recently_deleted: Arc::new(Mutex::new(HashMap::new())),
             pod_workers: Arc::new(Mutex::new(HashMap::new())),
+            start_backoff: Mutex::new(HashMap::new()),
         })
     }
 
@@ -2012,6 +2035,14 @@ impl Kubelet {
         match current_phase {
             // If pod is Pending and has been scheduled to this node, start it
             Phase::Pending if !is_running => {
+                // A failed start is not retried before its back-off ends:
+                // every status write wakes this pod's worker, so without it a
+                // failing pod is started again at once, in a hot loop.
+                let backoff_key = Self::start_backoff_key(pod);
+                if self.in_start_backoff(&backoff_key) {
+                    self.show_image_pull_backoff(pod).await;
+                    return Ok(());
+                }
                 // Don't overwrite error status — the test needs to observe it.
                 // For ErrImagePull, skip retry for this sync cycle to prevent
                 // blocking the sync loop with repeated pull failures.
@@ -2160,14 +2191,18 @@ impl Kubelet {
                 .await
                 {
                     Err(_timeout) => {
+                        let wait = self.note_start_failure(&backoff_key);
                         warn!(
-                            "Timeout starting pod {}/{}, will retry",
-                            namespace, pod_name
+                            "Timeout starting pod {}/{}, will retry in {}s",
+                            namespace,
+                            pod_name,
+                            wait.as_secs()
                         );
                         return Ok(());
                     }
                     Ok(result) => match result {
                         Ok(_) => {
+                            self.clear_start_backoff(&backoff_key);
                             info!("Pod {}/{} started successfully", namespace, pod_name);
 
                             // Re-fetch the pod from etcd to get the latest resourceVersion.
@@ -2367,9 +2402,13 @@ impl Kubelet {
                                 return Ok(());
                             }
 
+                            let wait = self.note_start_failure(&backoff_key);
                             error!(
-                                "Failed to start pod {}/{}: {}",
-                                namespace, pod_name, err_msg
+                                "Failed to start pod {}/{}: {} (next try in {}s)",
+                                namespace,
+                                pod_name,
+                                err_msg,
+                                wait.as_secs()
                             );
 
                             // Determine the error reason matching K8s container status reasons.
@@ -4433,6 +4472,81 @@ impl Kubelet {
         }
     }
 
+    fn start_backoff_key(pod: &Pod) -> String {
+        format!(
+            "{}/{}/{}",
+            pod.metadata.namespace.as_deref().unwrap_or("default"),
+            pod.metadata.name,
+            pod.metadata.uid
+        )
+    }
+
+    /// Whether the pod's next start must still wait after a failed one.
+    fn in_start_backoff(&self, key: &str) -> bool {
+        self.start_backoff
+            .lock()
+            .unwrap()
+            .get(key)
+            .is_some_and(|b| std::time::Instant::now() < b.until)
+    }
+
+    /// A start failed: the next one waits longer. Returns the wait.
+    fn note_start_failure(&self, key: &str) -> Duration {
+        let now = std::time::Instant::now();
+        let mut backoffs = self.start_backoff.lock().unwrap();
+        // Forget pods that have not failed for a long time (gone, or fixed).
+        backoffs.retain(|_, b| b.until + Duration::from_secs(600) > now);
+        let failures = backoffs.get(key).map_or(0, |b| b.failures) + 1;
+        let delay = start_backoff_delay(failures);
+        backoffs.insert(
+            key.to_string(),
+            StartBackoff {
+                failures,
+                until: now + delay,
+            },
+        );
+        delay
+    }
+
+    fn clear_start_backoff(&self, key: &str) {
+        self.start_backoff.lock().unwrap().remove(key);
+    }
+
+    /// While a failed pull waits, the pod shows ImagePullBackOff (the kubelet
+    /// reports ErrImagePull at the failed pull, ImagePullBackOff while
+    /// backing off). Written once: a pod already showing it is left alone.
+    async fn show_image_pull_backoff(&self, pod: &Pod) {
+        let reason = pod.status.as_ref().and_then(|s| s.reason.as_deref());
+        if reason != Some("ErrImagePull") {
+            return;
+        }
+        let namespace = pod.metadata.namespace.as_deref().unwrap_or("default");
+        let key = build_key("pods", Some(namespace), &pod.metadata.name);
+        let Ok(mut fresh) = self.storage.get::<Pod>(&key).await else {
+            return;
+        };
+        let Some(status) = fresh.status.as_mut() else {
+            return;
+        };
+        if status.reason.as_deref() != Some("ErrImagePull") {
+            return;
+        }
+        status.reason = Some("ImagePullBackOff".to_string());
+        for cs in status.container_statuses.iter_mut().flatten() {
+            if let Some(ContainerState::Waiting { reason, .. }) = &mut cs.state {
+                if reason.as_deref() == Some("ErrImagePull") {
+                    *reason = Some("ImagePullBackOff".to_string());
+                }
+            }
+        }
+        if let Err(e) = self.storage.update(&key, &fresh).await {
+            debug!(
+                "Failed to show ImagePullBackOff for pod {}/{}: {}",
+                namespace, pod.metadata.name, e
+            );
+        }
+    }
+
     async fn update_pod_status(
         &self,
         pod: &Pod,
@@ -5215,6 +5329,7 @@ mod tests {
             pod_sync_locks: Mutex::new(HashSet::new()),
             recently_deleted: Arc::new(Mutex::new(HashMap::new())),
             pod_workers: Arc::new(Mutex::new(HashMap::new())),
+            start_backoff: Mutex::new(HashMap::new()),
         };
 
         (volumes, Arc::new(kubelet), backend)
@@ -5252,6 +5367,50 @@ mod tests {
         assert_eq!(
             super::parse_pod_watch_key("/registry/pods/ns-a/web/extra"),
             None
+        );
+    }
+
+    /// A pod whose start failed is not started again at once: the kubelet
+    /// backs off (10 s, doubling to 5 min) and shows a failed pull as
+    /// ImagePullBackOff, instead of retrying on every status write.
+    #[tokio::test]
+    async fn a_failed_pull_backs_off_instead_of_retrying_at_once() {
+        use rusternetes_storage::Storage;
+
+        let (_volumes, kubelet, backend) = worker_fixture().await;
+        backend
+            .state
+            .lock()
+            .unwrap()
+            .failing_pulls
+            .extend(["docker.io/library/nope:1".to_string(), "nope:1".to_string()]);
+        let key = "/registry/pods/ns-a/web";
+        let mut pod = make_pod("web", "ns-a", None);
+        pod.metadata.uid = "web-uid".into();
+        let spec = pod.spec.as_mut().unwrap();
+        spec.node_name = Some("node-1".into());
+        spec.containers[0].image = "nope:1".into();
+        spec.containers[0].image_pull_policy = Some("Always".into());
+        kubelet.storage.create(key, &pod).await.unwrap();
+
+        let mut first_attempt = Vec::new();
+        for n in 0..3 {
+            let pod: Pod = kubelet.storage.get(key).await.unwrap();
+            let _ = kubelet.sync_pod(&pod, false).await;
+            if n == 0 {
+                first_attempt = backend.state.lock().unwrap().pulls.clone();
+            }
+        }
+        assert!(!first_attempt.is_empty());
+        let pulls = backend.state.lock().unwrap().pulls.clone();
+        assert_eq!(pulls, first_attempt, "pulled again inside the back-off");
+        let pod: Pod = kubelet.storage.get(key).await.unwrap();
+        let status = pod.status.unwrap();
+        assert_eq!(status.reason.as_deref(), Some("ImagePullBackOff"));
+        let waiting = status.container_statuses.unwrap()[0].state.clone();
+        assert!(
+            matches!(&waiting, Some(ContainerState::Waiting { reason: Some(r), .. }) if r == "ImagePullBackOff"),
+            "{waiting:?}"
         );
     }
 
