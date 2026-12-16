@@ -307,8 +307,45 @@ impl<S: Storage + 'static> PVBinderController<S> {
             pvc_spec.access_modes
         );
 
-        // Get all available PVs
-        let pvs: Vec<PersistentVolume> = self.storage.list("/registry/persistentvolumes/").await?;
+        // Get all available PVs.
+        //
+        // Legacy dynamically-provisioned volumes are named
+        // `pvc-<namespace>-<claim>`. Binding used to take the first PV whose
+        // class/capacity/access modes matched, so a claim could mount another
+        // workload's data directory — even from another namespace when names
+        // shared a suffix. Prefer this claim's own PV, never bind another
+        // claim's legacy `pvc-...` volume, and keep current `pvc-<uid>` volumes
+        // (with explicit ownership labels) binding normally.
+        let expected = format!("pvc-{}-{}", namespace, pvc_name);
+        let is_uuid_volume = |name: &str| {
+            name.strip_prefix("pvc-")
+                .is_some_and(|rest| uuid::Uuid::parse_str(rest).is_ok())
+        };
+        let has_matching_labels = |pv: &PersistentVolume| {
+            pv.metadata.labels.as_ref().is_some_and(|labels| {
+                labels.get("pvc-name").map(String::as_str) == Some(pvc_name)
+                    && labels.get("pvc-namespace").map(String::as_str) == Some(namespace)
+                    && labels
+                        .get("pvc-uid")
+                        .is_none_or(|uid| uid == &pvc.metadata.uid)
+            })
+        };
+        let mut pvs: Vec<PersistentVolume> =
+            self.storage.list("/registry/persistentvolumes/").await?;
+        pvs.retain(|pv| {
+            let name = pv.metadata.name.as_str();
+            name == expected
+                || !name.starts_with("pvc-")
+                || is_uuid_volume(name)
+                || has_matching_labels(pv)
+        });
+        pvs.sort_by_key(|pv| {
+            if pv.metadata.name == expected || has_matching_labels(pv) {
+                0
+            } else {
+                1
+            }
+        });
 
         debug!("Found {} PVs to check for binding", pvs.len());
 
@@ -771,7 +808,8 @@ mod tests {
             "kind": "PersistentVolume",
             "metadata": {
                 "name": "pvc-retain",
-                "annotations": {"pv.kubernetes.io/provisioned-by": "rusternetes.io/hostpath"}
+                "annotations": {"pv.kubernetes.io/provisioned-by": "rusternetes.io/hostpath"},
+                "labels": {"pvc-name": "keep-data", "pvc-namespace": "demo", "pvc-uid": "retain-claim"}
             },
             "spec": {
                 "capacity": {"storage": "1Gi"},
@@ -810,6 +848,62 @@ mod tests {
 
         assert!(volume.join("data").is_file());
         assert!(storage.get::<PersistentVolume>(pv_key).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn legacy_pv_never_binds_across_namespaces_even_with_same_claim_suffix() {
+        let storage = Arc::new(MemoryStorage::new());
+        let controller = PVBinderController::new(storage.clone());
+        let other_pv: PersistentVolume = serde_json::from_value(serde_json::json!({
+            "apiVersion": "v1",
+            "kind": "PersistentVolume",
+            "metadata": {"name": "pvc-ns-b-data"},
+            "spec": {
+                "capacity": {"storage": "1Gi"},
+                "accessModes": ["ReadWriteOnce"],
+                "storageClassName": "local",
+                "hostPath": {"path": "/var/lib/rusternetes/volumes/pvc-ns-b-data"}
+            }
+        }))
+        .unwrap();
+        let own_pv: PersistentVolume = serde_json::from_value(serde_json::json!({
+            "apiVersion": "v1",
+            "kind": "PersistentVolume",
+            "metadata": {"name": "pvc-ns-a-data"},
+            "spec": {
+                "capacity": {"storage": "1Gi"},
+                "accessModes": ["ReadWriteOnce"],
+                "storageClassName": "local",
+                "hostPath": {"path": "/var/lib/rusternetes/volumes/pvc-ns-a-data"}
+            }
+        }))
+        .unwrap();
+        let mut claim: PersistentVolumeClaim = serde_json::from_value(serde_json::json!({
+            "apiVersion": "v1",
+            "kind": "PersistentVolumeClaim",
+            "metadata": {"name": "data", "namespace": "ns-a"},
+            "spec": {
+                "accessModes": ["ReadWriteOnce"],
+                "resources": {"requests": {"storage": "1Gi"}},
+                "storageClassName": "local"
+            }
+        }))
+        .unwrap();
+        storage
+            .create("/registry/persistentvolumes/pvc-ns-b-data", &other_pv)
+            .await
+            .unwrap();
+        storage
+            .create("/registry/persistentvolumes/pvc-ns-a-data", &own_pv)
+            .await
+            .unwrap();
+        storage
+            .create("/registry/persistentvolumeclaims/ns-a/data", &claim)
+            .await
+            .unwrap();
+
+        controller.bind_pvc(&mut claim).await.unwrap();
+        assert_eq!(claim.spec.volume_name.as_deref(), Some("pvc-ns-a-data"));
     }
 
     #[test]
