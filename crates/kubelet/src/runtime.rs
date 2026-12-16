@@ -425,6 +425,39 @@ fn validate_volume_label_policy(pod: &Pod) -> Result<()> {
     Ok(())
 }
 
+/// Set the owner of a freshly created hostPath volume root to the user and
+/// group that the node's container runtime maps workload ids to. In a rootless
+/// Docker setup the provisioner leaves the directory owned by root:1000, which
+/// is outside the user namespace, so the workload cannot write to it. The
+/// mapped owner is supplied by the node unit as `RUSTERNETES_VOLUME_OWNER`.
+#[cfg(unix)]
+fn apply_host_path_owner(path: &Path) {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::PermissionsExt;
+
+    let Ok(owner) = std::env::var("RUSTERNETES_VOLUME_OWNER") else {
+        return;
+    };
+    let Some((uid, gid)) = owner.split_once(':') else {
+        return;
+    };
+    let (Ok(uid), Ok(gid)) = (
+        uid.trim().parse::<libc::uid_t>(),
+        gid.trim().parse::<libc::gid_t>(),
+    ) else {
+        return;
+    };
+    let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) else {
+        return;
+    };
+    // The volume root is brand new and still empty, so a single chown is enough.
+    unsafe {
+        libc::chown(c_path.as_ptr(), uid, gid);
+    }
+    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o2775));
+}
+
 #[cfg(unix)]
 fn set_data_volume_permissions(path: &Path, fs_group: Option<u32>) -> std::io::Result<()> {
     use std::fs;
@@ -2124,6 +2157,22 @@ impl ContainerRuntime {
             Some(dns) if !dns.servers.is_empty() => (Some(dns.servers), None, None),
             _ => (None, None, None),
         };
+        let host_network = pod
+            .spec
+            .as_ref()
+            .and_then(|spec| spec.host_network)
+            .unwrap_or(false);
+        let host_pid = pod
+            .spec
+            .as_ref()
+            .and_then(|spec| spec.host_pid)
+            .unwrap_or(false);
+        let host_ipc = pod
+            .spec
+            .as_ref()
+            .and_then(|spec| spec.host_ipc)
+            .unwrap_or(false);
+
         let config = ContainerConfig {
             image: sandbox.is_none().then(|| "busybox:latest".into()),
             cmd: sandbox
@@ -2149,9 +2198,22 @@ impl ContainerRuntime {
                 Some(exposed_ports)
             },
             host_config: Some(HostConfig {
-                network_mode: Some(self.network.clone()),
+                network_mode: if host_network {
+                    Some("host".to_string())
+                } else {
+                    Some(self.network.clone())
+                },
+                pid_mode: if host_pid {
+                    Some("host".to_string())
+                } else {
+                    None
+                },
                 // Shareable IPC so app containers can join via ipc_mode=container:pause
-                ipc_mode: Some("shareable".to_string()),
+                ipc_mode: if host_ipc {
+                    Some("host".to_string())
+                } else {
+                    Some("shareable".to_string())
+                },
                 dns,
                 dns_search,
                 dns_options,
@@ -3294,7 +3356,14 @@ impl ContainerRuntime {
             // Optionally create the directory if it doesn't exist
             if let Some(type_) = &host_path.type_ {
                 if type_ == "DirectoryOrCreate" {
+                    let existed = Path::new(&path).exists();
                     std::fs::create_dir_all(&path).context("Failed to create hostPath volume")?;
+                    // Only touch a directory this kubelet just created; existing
+                    // data already carries the ownership written by the workload.
+                    #[cfg(unix)]
+                    if !existed {
+                        apply_host_path_owner(Path::new(&path));
+                    }
                 }
             }
             info!("Using hostPath volume {} at {}", volume.name, path);
@@ -5378,6 +5447,16 @@ impl ContainerRuntime {
         // Set container hostname to pod hostname — but only when NOT using container:
         // network mode (Docker rejects hostname on containers sharing another's network NS)
         let host_network = is_host_network(pod);
+        let host_pid = pod
+            .spec
+            .as_ref()
+            .and_then(|spec| spec.host_pid)
+            .unwrap_or(false);
+        let host_ipc = pod
+            .spec
+            .as_ref()
+            .and_then(|spec| spec.host_ipc)
+            .unwrap_or(false);
         let using_container_network = !self.use_cni && netns_path.is_none() && !host_network;
         let pod_hostname = if host_network {
             None // the node's UTS namespace: the node's host name
@@ -5484,13 +5563,18 @@ impl ContainerRuntime {
                     // Always use pause container's network namespace
                     Some(format!("container:{}_pause", pod_name))
                 },
-                // Share IPC and PID namespaces with pause container (K8s pod semantics)
-                ipc_mode: if !self.use_cni {
+                // Share IPC and PID namespaces with pause container (K8s pod semantics),
+                // unless the pod explicitly asks for the host namespaces.
+                ipc_mode: if host_ipc {
+                    Some("host".to_string())
+                } else if !self.use_cni {
                     Some(format!("container:{}_pause", pod_name))
                 } else {
                     None
                 },
-                pid_mode: if pod
+                pid_mode: if host_pid {
+                    Some("host".to_string())
+                } else if pod
                     .spec
                     .as_ref()
                     .and_then(|s| s.share_process_namespace)
