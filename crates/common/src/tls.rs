@@ -1,18 +1,27 @@
+use crate::keys::KeyPair;
 use anyhow::{Context, Result};
 use rcgen::{CertificateParams, DistinguishedName, DnType, Ia5String, SanType};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use std::str::FromStr;
 use std::sync::Arc;
 
-// Install the default crypto provider on module load
 fn install_crypto_provider() {
     use rustls::crypto::CryptoProvider;
-    let _ = CryptoProvider::install_default(rustls::crypto::aws_lc_rs::default_provider());
+    #[cfg(not(feature = "rustcrypto"))]
+    let provider = rustls::crypto::aws_lc_rs::default_provider();
+    #[cfg(feature = "rustcrypto")]
+    let provider = rustls_rustcrypto::provider();
+    let _ = CryptoProvider::install_default(provider);
+    // With two backends built in, jsonwebtoken picks none and panics.
+    #[cfg(feature = "rustcrypto")]
+    let _ = jsonwebtoken::crypto::rust_crypto::DEFAULT_PROVIDER.install_default();
 }
 
-// Call it immediately when the module is loaded
 static CRYPTO_INIT: std::sync::Once = std::sync::Once::new();
-fn ensure_crypto_provider() {
+
+/// Install the crypto of this build for TLS, HTTP clients and tokens. Call it
+/// first in `main`: an HTTP client made before it takes another one.
+pub fn ensure_crypto_provider() {
     CRYPTO_INIT.call_once(install_crypto_provider);
 }
 
@@ -58,7 +67,7 @@ impl TlsConfig {
         }
 
         // Generate certificate
-        let key_pair = rcgen::KeyPair::generate()?;
+        let key_pair = KeyPair::generate()?;
         let cert = params.self_signed(&key_pair)?;
         let cert_pem = cert.pem();
         let key_pem = key_pair.serialize_pem();
@@ -170,7 +179,7 @@ impl FrontProxyIdentity {
             .push(DnType::CommonName, "Rusternetes front-proxy CA");
         ca.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Constrained(0));
         ca.key_usages = vec![rcgen::KeyUsagePurpose::KeyCertSign];
-        let ca_key = rcgen::KeyPair::generate()?;
+        let ca_key = KeyPair::generate()?;
         let ca = ca.self_signed(&ca_key)?;
 
         let mut client = CertificateParams::default();
@@ -180,7 +189,7 @@ impl FrontProxyIdentity {
             .push(DnType::CommonName, Self::COMMON_NAME);
         client.key_usages = vec![rcgen::KeyUsagePurpose::DigitalSignature];
         client.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ClientAuth];
-        let client_key = rcgen::KeyPair::generate()?;
+        let client_key = KeyPair::generate()?;
         let client = client.signed_by(&client_key, &ca, &ca_key)?;
 
         Ok(Self {
@@ -263,6 +272,23 @@ impl TlsClientConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_crypto_is_the_one_this_build_names() {
+        ensure_crypto_provider();
+        let provider = rustls::crypto::CryptoProvider::get_default().unwrap();
+        // Only aws-lc has the post-quantum key exchange.
+        let post_quantum = provider
+            .kx_groups
+            .iter()
+            .any(|g| g.name() == rustls::NamedGroup::X25519MLKEM768);
+        assert_eq!(post_quantum, !cfg!(feature = "rustcrypto"));
+        #[cfg(feature = "rustcrypto")]
+        assert!(std::ptr::eq(
+            jsonwebtoken::crypto::CryptoProvider::try_get_default().unwrap(),
+            &jsonwebtoken::crypto::rust_crypto::DEFAULT_PROVIDER
+        ));
+    }
 
     #[test]
     fn test_generate_self_signed_cert() {

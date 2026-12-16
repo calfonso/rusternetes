@@ -25,6 +25,8 @@ redis = ["rusternetes-storage/redis"]
 redb = ["rusternetes-storage/redb"]
 # Daemonless container backend on youki's libcontainer (Linux, root, cgroup v2).
 youki = ["dep:libcontainer", "dep:oci-spec", "dep:nix", "dep:oci-image"]
+# EXPERIMENTAL, NOT FOR PRODUCTION: see rusternetes-common.
+rustcrypto = ["rusternetes-common/rustcrypto"]
 
 [dependencies]
 rusternetes-common = { path = "../common" }

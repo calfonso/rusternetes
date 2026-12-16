@@ -86,6 +86,7 @@ impl<S: Storage + 'static> ServiceAccountController<S> {
     /// Looks for the key at SA_SIGNING_KEY_PATH environment variable
     /// or defaults to ~/.rusternetes/keys/sa-signing-key.pem
     fn load_signing_key() -> Option<EncodingKey> {
+        rusternetes_common::tls::ensure_crypto_provider();
         let key_path = std::env::var("SA_SIGNING_KEY_PATH").unwrap_or_else(|_| {
             let home = std::env::var("HOME").unwrap_or_else(|_| "/root".to_string());
             format!("{}/.rusternetes/keys/sa-signing-key.pem", home)

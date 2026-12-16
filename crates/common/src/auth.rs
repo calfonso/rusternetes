@@ -1,4 +1,6 @@
 use crate::error::{Error, Result};
+use crate::keys::KeyPair;
+use crate::tls::ensure_crypto_provider;
 use base64::Engine;
 use chrono::{Duration, Utc};
 use jsonwebtoken::{decode, encode, Algorithm, DecodingKey, EncodingKey, Header, Validation};
@@ -119,6 +121,7 @@ pub struct TokenManager {
 impl TokenManager {
     /// Create a new TokenManager with a secret key (HS256 — fallback)
     pub fn new(secret: &[u8]) -> Self {
+        ensure_crypto_provider();
         Self {
             encoding_key: EncodingKey::from_secret(secret).expect("the token secret is not empty"),
             decoding_key: DecodingKey::from_secret(secret).expect("the token secret is not empty"),
@@ -131,6 +134,7 @@ impl TokenManager {
     /// K8s uses RS256 for service account tokens so OIDC discovery works.
     /// See: pkg/serviceaccount/jwt.go — JWTTokenGenerator
     pub fn new_rsa(private_key_pem: &[u8], public_key_pem: &[u8]) -> Result<Self> {
+        ensure_crypto_provider();
         let encoding_key = EncodingKey::from_rsa_pem(private_key_pem)
             .map_err(|e| Error::Internal(format!("Invalid RSA private key: {}", e)))?;
         let decoding_key = DecodingKey::from_rsa_pem(public_key_pem)
@@ -158,6 +162,7 @@ impl TokenManager {
     }
 
     pub fn new_es256(private_key_pem: &[u8]) -> Result<Self> {
+        ensure_crypto_provider();
         let key = parse_signing_key(private_key_pem)?;
         if key.algorithm() != &rcgen::PKCS_ECDSA_P256_SHA256 {
             return Err(Error::Internal("Expected a P-256 signing key".into()));
@@ -297,10 +302,10 @@ impl TokenManager {
     }
 }
 
-fn parse_signing_key(pem: &[u8]) -> Result<rcgen::KeyPair> {
+fn parse_signing_key(pem: &[u8]) -> Result<KeyPair> {
     let pem = std::str::from_utf8(pem)
         .map_err(|_| Error::Internal("Signing key is not valid PEM".into()))?;
-    rcgen::KeyPair::from_pem(pem).map_err(|e| Error::Internal(format!("Invalid signing key: {e}")))
+    KeyPair::from_pem(pem).map_err(|e| Error::Internal(format!("Invalid signing key: {e}")))
 }
 
 fn jwk_thumbprint(fields: &serde_json::Value) -> String {
@@ -380,7 +385,7 @@ fn load_or_create_es256(path: &std::path::Path) -> Result<TokenManager> {
         Err(e) => return Err(io_error(e)),
     }
 
-    let key = rcgen::KeyPair::generate()
+    let key = KeyPair::generate()
         .map_err(|e| Error::Internal(format!("Cannot generate signing key: {e}")))?;
     let temporary = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
     let mut file = fs::OpenOptions::new()
@@ -744,6 +749,7 @@ pub struct OIDCTokenValidator {
 
 impl OIDCTokenValidator {
     pub fn new(issuer_url: String, client_id: String, ca_cert: Option<String>) -> Self {
+        ensure_crypto_provider();
         Self {
             issuer_url,
             client_id,

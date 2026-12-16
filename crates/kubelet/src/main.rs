@@ -104,6 +104,7 @@ struct Args {
 }
 
 fn main() -> Result<()> {
+    rusternetes_common::tls::ensure_crypto_provider();
     // Built by hand rather than with `#[tokio::main]` so the worker threads get
     // a stack large enough for the pod sync path — see `worker_stack_size`.
     // Everything else matches what the macro expands to.

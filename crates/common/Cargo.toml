@@ -41,8 +41,34 @@ cel.workspace = true
 prost.workspace = true
 prost-types.workspace = true
 
+# `rustcrypto`
+rustls-rustcrypto = { version = "0.1.0-pre.0", optional = true }
+p256 = { version = "0.14", optional = true }
+p384 = { version = "0.14", optional = true }
+p521 = { version = "0.14", optional = true }
+rsa = { version = "0.10", optional = true }
+ed25519-dalek = { version = "3", features = ["pem", "rand_core", "digest"], optional = true }
+getrandom = { version = "0.4", features = ["sys_rng"], optional = true }
+x509-cert = { version = "0.3", default-features = false, optional = true }
+zeroize = { version = "1", optional = true }
+
 [features]
 default = []
+# EXPERIMENTAL, NOT FOR PRODUCTION: TLS, keys and tokens on RustCrypto instead
+# of aws-lc. rustls-rustcrypto is an unaudited pre-release without post-quantum
+# key exchange.
+rustcrypto = [
+    "jsonwebtoken/rust_crypto",
+    "dep:rustls-rustcrypto",
+    "dep:p256",
+    "dep:p384",
+    "dep:p521",
+    "dep:rsa",
+    "dep:ed25519-dalek",
+    "dep:getrandom",
+    "dep:x509-cert",
+    "dep:zeroize",
+]
 axum-support = ["axum"]
 jaeger = ["opentelemetry", "opentelemetry_sdk", "opentelemetry-jaeger", "tracing-opentelemetry"]
 otlp = ["opentelemetry", "opentelemetry_sdk", "opentelemetry-otlp", "tracing-opentelemetry"]
