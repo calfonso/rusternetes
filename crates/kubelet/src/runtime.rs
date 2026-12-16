@@ -528,6 +528,12 @@ fn projected_token_needs_refresh(path: &str, expiration_seconds: i64) -> bool {
     chrono::Utc::now().timestamp() >= exp - refresh_margin
 }
 
+/// Whether a container-runtime error means the sandbox name is still taken.
+fn is_pause_name_conflict_error(error: &anyhow::Error) -> bool {
+    let text = format!("{error}");
+    text.contains("409") || text.contains("Conflict") || text.contains("already in use")
+}
+
 /// Join a list of strings into a shell-safe command string.
 /// Wraps arguments containing spaces or special characters in single quotes.
 fn shell_join(args: &[String]) -> String {
@@ -1708,7 +1714,7 @@ impl ContainerRuntime {
         // concurrent stop/restart can leave the sandbox in `created`, and Docker
         // then rejects every app container with
         //   "cannot join network namespace of a non running container".
-        if !self.use_cni && pod_ip.is_some() {
+        if !self.use_cni {
             self.ensure_pause_running(pod_name, pod).await?;
         }
 
@@ -1979,6 +1985,39 @@ impl ContainerRuntime {
                 }
             }
 
+            // The sandbox exists but is not running. It may simply be in the
+            // middle of being created by a concurrent sync: starting the
+            // existing container is idempotent and keeps its network namespace,
+            // while removing it here raced the creator ("409 name already in
+            // use", then "No such container" for every dependent).
+            if self.backend.start_container(&pause_name).await.is_ok() {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                while std::time::Instant::now() < deadline {
+                    if let Ok(info) = self.backend.inspect_container(&pause_name).await {
+                        let running = info.state.as_ref().and_then(|s| s.running).unwrap_or(false);
+                        if running {
+                            let ip = info
+                                .network_settings
+                                .as_ref()
+                                .and_then(|ns| ns.networks.as_ref())
+                                .and_then(|networks| networks.get(&self.network))
+                                .and_then(|info| info.ip_address.clone())
+                                .unwrap_or_default();
+                            info!(
+                                "Pause container {} was already created, started it instead of recreating it",
+                                pause_name
+                            );
+                            return Ok(ip);
+                        }
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                }
+                warn!(
+                    "Pause container {} did not start, recreating it",
+                    pause_name
+                );
+            }
+
             // Remove dependent containers first (required for Podman which
             // refuses to remove a container that has dependents).
             if let Ok(containers) = self
@@ -2011,7 +2050,7 @@ impl ContainerRuntime {
                     }
                 }
             }
-            // Pause container exists but is not running — remove it
+            // Pause container exists but could not be started — remove it
             let remove_options = RemoveContainerOptions { force: true };
             let _ = self
                 .backend
@@ -2228,22 +2267,26 @@ impl ContainerRuntime {
             ..Default::default()
         };
 
-        // Create pause container, handling 409 Conflict by removing and retrying
-        match self
-            .backend
-            .create_container(&pause_name, config.clone())
-            .await
-        {
-            Ok(_) => {}
-            Err(e) => {
-                let err_str = format!("{}", e);
-                if err_str.contains("409")
-                    || err_str.contains("Conflict")
-                    || err_str.contains("already in use")
-                {
+        // Create the pause container. Only a name conflict is handled by
+        // cleaning up the old sandbox and retrying; any other failure (missing
+        // image, daemon unreachable, invalid config) must fail fast instead of
+        // spinning through cleanup and inspect polling for tens of seconds.
+        let mut attempt: u32 = 0;
+        loop {
+            attempt += 1;
+            match self
+                .backend
+                .create_container(&pause_name, config.clone())
+                .await
+            {
+                Ok(_) => break,
+                Err(e) if !is_pause_name_conflict_error(&e) || attempt >= 10 => {
+                    return Err(e).context("Failed to create pause container");
+                }
+                Err(e) => {
                     warn!(
-                        "Pause container {} already exists, removing and retrying",
-                        pause_name
+                        "Pause container {} name is still in use (attempt {}): {}",
+                        pause_name, attempt, e
                     );
                     // Remove dependent containers first (required for Podman which
                     // refuses to remove a container that has dependents).
@@ -2280,35 +2323,38 @@ impl ContainerRuntime {
                             }
                         }
                     }
-                    // Force stop the pause container, then remove.
                     let _ = self
                         .backend
                         .stop_container(&pause_name, StopContainerOptions { t: 0 })
                         .await;
-                    match self
+                    // A container that is already gone (404) is the desired
+                    // state, so removal errors are not fatal here.
+                    if let Err(rm_err) = self
                         .backend
                         .remove_container(&pause_name, RemoveContainerOptions { force: true })
                         .await
                     {
-                        Ok(_) => {
-                            // Wait briefly for the runtime to release the container name
-                            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-                        }
-                        Err(rm_err) => {
+                        let text = format!("{}", rm_err);
+                        if !text.contains("404") && !text.contains("No such container") {
                             warn!(
                                 "Failed to remove pause container {}: {}",
                                 pause_name, rm_err
                             );
-                            // Try waiting longer — runtime may still be processing
-                            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
                         }
                     }
-                    self.backend
-                        .create_container(&pause_name, config.clone())
-                        .await
-                        .context("Failed to create pause container after cleanup")?;
-                } else {
-                    return Err(e).context("Failed to create pause container");
+                    // The container garbage collector removes sandboxes that
+                    // have no app containers yet, so the removal above can race
+                    // it ("removal of container ... is already in progress") and
+                    // the name stays taken for a moment. Wait until the name is
+                    // really free before retrying creation.
+                    for _ in 0..20 {
+                        if self.backend.inspect_container(&pause_name).await.is_err() {
+                            break;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(200 * u64::from(attempt)))
+                        .await;
                 }
             }
         }
@@ -9048,7 +9094,12 @@ impl ContainerRuntime {
             }
 
             // If the pod has no running containers, remove the last dead one too
-            // and clean up the pause container (orphaned sandbox)
+            // and clean up the orphaned sandbox. A Pod that still exists may simply
+            // be starting: its sandbox is created first and the app containers are
+            // only running after their images are pulled. Deleting the sandbox in
+            // that window aborts the start ("No such container: <pod>_pause",
+            // "removal of container ... is already in progress") and its volumes
+            // would be wiped as well.
             if !pods_with_running.contains(&pod_name) {
                 for (container_id, _) in exited.iter().take(1) {
                     let opts = RemoveContainerOptions { force: true };
@@ -9061,23 +9112,23 @@ impl ContainerRuntime {
                         removed += 1;
                     }
                 }
-                // Remove orphaned pause container
-                let pause_name = format!("{}_pause", pod_name);
-                let _ = self
-                    .backend
-                    .stop_container(&pause_name, StopContainerOptions { t: 0 })
-                    .await;
-                let opts = RemoveContainerOptions { force: true };
-                if self
-                    .backend
-                    .remove_container(&pause_name, opts)
-                    .await
-                    .is_ok()
-                {
-                    removed += 1;
+                if !existing_pods.contains(&pod_name) {
+                    let pause_name = format!("{}_pause", pod_name);
+                    let _ = self
+                        .backend
+                        .stop_container(&pause_name, StopContainerOptions { t: 0 })
+                        .await;
+                    let opts = RemoveContainerOptions { force: true };
+                    if self
+                        .backend
+                        .remove_container(&pause_name, opts)
+                        .await
+                        .is_ok()
+                    {
+                        removed += 1;
+                    }
+                    let _ = self.cleanup_pod_volumes(&pod_name).await;
                 }
-                // Clean up volumes
-                let _ = self.cleanup_pod_volumes(&pod_name).await;
             }
         }
 
@@ -13529,6 +13580,32 @@ mod backend_tests {
 
         assert_eq!(removed, 3);
         assert_eq!(backend.names(), vec!["kept_app", "kept_newer"]);
+    }
+
+    #[tokio::test]
+    async fn gc_keeps_sandbox_of_existing_pod_that_is_starting() {
+        let backend = Arc::new(FakeBackend::new("fake"));
+        let now = chrono::Utc::now().timestamp();
+        backend.add("starting_pause", "created", now);
+        backend.add("starting_app", "exited", now);
+        let (runtime, _v) = runtime_with(backend.clone()).await;
+
+        let existing: HashSet<String> = ["starting".to_string()].into_iter().collect();
+        let _ = runtime.garbage_collect_containers(&existing).await.unwrap();
+
+        assert!(
+            backend.names().contains(&"starting_pause".to_string()),
+            "GC removed the sandbox of a pod that still exists: {:?}",
+            backend.names()
+        );
+    }
+
+    #[test]
+    fn pause_name_conflict_only_matches_name_conflicts() {
+        let conflict = anyhow::anyhow!("409 Conflict: name /pod_pause already in use");
+        assert!(super::is_pause_name_conflict_error(&conflict));
+        let missing_image = anyhow::anyhow!("No such image: busybox:latest");
+        assert!(!super::is_pause_name_conflict_error(&missing_image));
     }
 
     /// The Docker daemon is shared with other workloads (Compose stacks, buildx
