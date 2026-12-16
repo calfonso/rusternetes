@@ -6296,6 +6296,8 @@ dependencies = [
  "http 1.4.2",
  "http-body 1.0.1",
  "http-body-util",
+ "hyper 1.11.1",
+ "hyper-util",
  "log",
  "mime",
  "mime_guess",
