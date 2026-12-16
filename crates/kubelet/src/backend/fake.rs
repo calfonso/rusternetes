@@ -29,6 +29,8 @@ pub(crate) struct FakeState {
     pub calls: Vec<String>,
     pub image_ids: BTreeMap<String, String>,
     pub pulls: Vec<String>,
+    /// Images whose pull fails (as a registry refusal).
+    pub failing_pulls: Vec<String>,
     next_id: u64,
 }
 
@@ -131,7 +133,17 @@ impl ContainerBackend for FakeBackend {
     }
 
     fn pull_image<'a>(&'a self, image: &'a str) -> BackendStream<'a, PullProgress> {
-        self.state.lock().unwrap().pulls.push(image.into());
+        let mut st = self.state.lock().unwrap();
+        st.pulls.push(image.into());
+        if st.failing_pulls.iter().any(|f| f == image) {
+            return futures::stream::once(async move {
+                Ok(PullProgress {
+                    error: Some(format!("registry returned 404 Not Found for {image}")),
+                    ..Default::default()
+                })
+            })
+            .boxed();
+        }
         futures::stream::empty().boxed()
     }
 
