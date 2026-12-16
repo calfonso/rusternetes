@@ -41,10 +41,10 @@ impl CELEvaluator {
         Ok(self.program_cache.get(expression).unwrap())
     }
 
-    fn build_cel_context(context: &CELContext) -> Context<'static> {
+    fn build_cel_context(context: &CELContext) -> Context<'static, 'static> {
         let mut cel_context = Context::default();
 
-        cel_context.add_function("escapeJsonPatchKey", |s: Arc<String>| {
+        let _ = cel_context.add_function("escapeJsonPatchKey", |s: Arc<String>| {
             s.replace('~', "~0").replace('/', "~1")
         });
 
