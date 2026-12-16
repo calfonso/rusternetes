@@ -1064,7 +1064,9 @@ impl ContainerRuntime {
                 }
                 Err(e) => {
                     warn!("Failed to setup CNI network for pod {}: {}. Falling back to Podman networking.", pod_name, e);
-                    // Clean up the network namespace on failure
+                    // A failed ADD may have allocated an address or made a
+                    // veth: DEL it before the network namespace goes.
+                    let _ = cni.teardown_network(pod_name, &netns_path, "eth0", None);
                     let _ = crate::netns::del(&netns_name);
                     return None;
                 }
@@ -1242,6 +1244,34 @@ impl ContainerRuntime {
 
     /// Start all containers for a pod
     pub async fn start_pod(&self, pod: &Pod) -> Result<()> {
+        let started = self.start_pod_once(pod).await;
+        // A start that failed before any container of the pod was created
+        // (an image pull, a volume) leaves no one in its network: take the
+        // CNI attachment and the netns back now, as the kubelet stops a
+        // sandbox whose start failed, instead of holding the address until
+        // a later start or the pod's deletion.
+        if started.is_err() && self.use_cni && !is_host_network(pod) {
+            let pod_name = &pod.metadata.name;
+            let mut filters = HashMap::new();
+            filters.insert("name".to_string(), vec![format!("^/{}_", pod_name)]);
+            let none_left = self
+                .backend
+                .list_containers(ListContainersOptions { all: true, filters })
+                .await
+                .is_ok_and(|c| c.is_empty());
+            if none_left {
+                if let Err(e) = self.teardown_pod_network(pod_name).await {
+                    warn!(
+                        "Failed to release the network of pod {} after its failed start: {}",
+                        pod_name, e
+                    );
+                }
+            }
+        }
+        started
+    }
+
+    async fn start_pod_once(&self, pod: &Pod) -> Result<()> {
         validate_static_pod(pod)?;
         let pod_name = &pod.metadata.name;
         let namespace = pod.metadata.namespace.as_deref().unwrap_or("default");

@@ -141,6 +141,27 @@ impl CniRuntime {
         {
             plugin_manager.discover_plugins()?;
         }
+        // An earlier attachment of this container id (a start that failed
+        // after its ADD, a kubelet or node restart: host-local keeps its
+        // addresses on disk) would make the ADD fail with "duplicate
+        // allocation" for ever. DEL first; DEL of nothing is no error to a
+        // plugin (CNI spec), and its failure here is not the ADD's.
+        if let Err(e) = plugin_manager.execute_network(
+            CniCommand::Del,
+            &network,
+            &cni_container_id(container_id),
+            netns,
+            ifname,
+            args,
+        ) {
+            debug!(
+                "DEL before ADD for container {} on {}: {}",
+                container_id, network.name, e.msg
+            );
+        }
+        if let Some(earlier) = self.attachments.lock().unwrap().get_mut(container_id) {
+            earlier.retain(|a| a.network != network.name);
+        }
         let result = plugin_manager.execute_network(
             CniCommand::Add,
             &network,
@@ -404,6 +425,60 @@ mod tests {
                 cni_container_id("web")
             )
         );
+    }
+
+    /// A retried ADD for the same pod (its start failed after the first
+    /// ADD, or the node restarted: host-local keeps addresses on disk) must
+    /// not fail with "duplicate allocation": the earlier attachment of that
+    /// container id is deleted before the ADD.
+    #[cfg(unix)]
+    #[test]
+    fn a_retried_add_replaces_the_earlier_attachment() {
+        use std::os::unix::fs::PermissionsExt;
+        let plugins = TempDir::new().unwrap();
+        let configs = TempDir::new().unwrap();
+        let netns = TempDir::new().unwrap();
+        std::fs::write(
+            configs.path().join("10-ipam.conflist"),
+            r#"{"cniVersion":"1.0.0","name":"ipam-net","plugins":[{"type":"ipam"}]}"#,
+        )
+        .unwrap();
+        // Like host-local: one address per container id, kept on disk until DEL.
+        let state = netns.path().join("allocated");
+        let plugin = plugins.path().join("ipam");
+        std::fs::write(
+            &plugin,
+            format!(
+                "#!/bin/sh\ncat >/dev/null\nf={}-$CNI_CONTAINERID\n\
+                 case $CNI_COMMAND in\n\
+                 ADD) if [ -e $f ]; then echo '{{\"cniVersion\":\"1.0.0\",\"code\":999,\"msg\":\"duplicate allocation is not allowed\"}}'; exit 1; fi\n\
+                 touch $f; echo '{{\"cniVersion\":\"1.0.0\",\"ips\":[{{\"address\":\"10.244.0.2/16\"}}]}}';;\n\
+                 DEL) rm -f $f;;\n\
+                 esac\n",
+                state.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&plugin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let runtime = CniRuntime::new(
+            vec![plugins.path().to_path_buf()],
+            configs.path().to_path_buf(),
+        )
+        .unwrap();
+        let ns = netns.path().to_str().unwrap();
+        runtime
+            .setup_network_with_args("web", ns, "eth0", None, None)
+            .expect("first ADD");
+        runtime
+            .setup_network_with_args("web", ns, "eth0", None, None)
+            .expect("a retried ADD replaces the earlier attachment");
+        assert_eq!(runtime.get_stats().total_attachments, 1);
+        runtime.teardown_network("web", ns, "eth0", None).unwrap();
+        assert!(!std::fs::read_dir(netns.path()).unwrap().any(|e| e
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with("allocated")));
     }
 
     #[test]
