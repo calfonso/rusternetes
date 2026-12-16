@@ -95,19 +95,34 @@ impl CniRuntime {
 
     /// The `CNI_CONTAINERID` recorded for the attachment in `netns`.
     fn recorded_id(&self, netns: &str) -> Option<String> {
-        let id = std::fs::read_to_string(self.id_record(netns)?).ok()?;
-        let id = id.trim();
+        let record = std::fs::read_to_string(self.id_record(netns)?).ok()?;
+        let id = record.lines().next()?.trim();
         (!id.is_empty()).then(|| id.to_string())
     }
 
-    fn record_id(&self, netns: &str, cni_id: &str) {
+    /// The recorded attachments (`namespace/name`) of pods named `pod_name`.
+    pub fn recorded_for(&self, pod_name: &str) -> Vec<String> {
+        let records = self.state_dir.as_ref().map(std::fs::read_dir);
+        let Some(Ok(records)) = records else {
+            return Vec::new();
+        };
+        records
+            .flatten()
+            .filter_map(|e| std::fs::read_to_string(e.path()).ok())
+            .filter_map(|record| record.lines().nth(1).map(str::to_string))
+            .filter(|id| id.split_once('/').is_some_and(|(_, name)| name == pod_name))
+            .collect()
+    }
+
+    /// The record: the `CNI_CONTAINERID`, then what the attachment is kept as.
+    fn record_id(&self, netns: &str, container_id: &str, cni_id: &str) {
         let Some(path) = self.id_record(netns) else {
             return;
         };
         let written = path
             .parent()
             .map_or(Ok(()), std::fs::create_dir_all)
-            .and_then(|()| std::fs::write(&path, cni_id));
+            .and_then(|()| std::fs::write(&path, format!("{cni_id}\n{container_id}\n")));
         if let Err(e) = written {
             warn!("Failed to record the CNI id in {}: {}", path.display(), e);
         }
@@ -242,7 +257,7 @@ impl CniRuntime {
             }
         }
         // Before the ADD: a DEL after a crash in it still finds the id.
-        self.record_id(netns, cni_id);
+        self.record_id(netns, container_id, cni_id);
         if let Some(earlier) = self.attachments.lock().unwrap().get_mut(container_id) {
             earlier.retain(|a| a.network != network.name);
         }
@@ -618,6 +633,50 @@ mod tests {
             .setup_network_for("web", &second, ns, "eth0", None, None)
             .unwrap();
         assert_eq!(allocated(state.path()), [second]);
+    }
+
+    /// `web` in two namespaces: the second ADD leaves the first pod's
+    /// attachment alone, and each DEL frees its own.
+    #[cfg(unix)]
+    #[test]
+    fn pods_of_one_name_in_two_namespaces_keep_their_own_attachment() {
+        let plugins = TempDir::new().unwrap();
+        let configs = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        let ids = TempDir::new().unwrap();
+        ipam_network(plugins.path(), configs.path(), state.path());
+        let runtime = CniRuntime::new(
+            vec![plugins.path().to_path_buf()],
+            configs.path().to_path_buf(),
+        )
+        .unwrap()
+        .with_state_dir(ids.path().to_path_buf());
+        let netns = TempDir::new().unwrap();
+        let add = |pod: &str, uid: &str| {
+            let ns = netns.path().join(crate::runtime::pod_netns_name(pod));
+            std::fs::create_dir(&ns).unwrap();
+            let ns = ns.to_str().unwrap().to_string();
+            let id = cni_container_id(uid);
+            runtime
+                .setup_network_for(pod, &id, &ns, "eth0", None, None)
+                .unwrap();
+            (ns, id)
+        };
+        let (a_ns, a_id) = add("ns-a/web", "uid-a");
+        let (_, b_id) = add("ns-b/web", "uid-b");
+        add("ns-b/web-2", "uid-c");
+
+        assert_eq!(allocated(state.path()).len(), 3);
+        let mut recorded = runtime.recorded_for("web");
+        recorded.sort();
+        assert_eq!(recorded, ["ns-a/web", "ns-b/web"]);
+
+        runtime
+            .teardown_network("ns-a/web", &a_ns, "eth0", None)
+            .unwrap();
+        let left = allocated(state.path());
+        assert!(!left.contains(&a_id) && left.contains(&b_id), "{left:?}");
+        assert_eq!(runtime.recorded_for("web"), ["ns-b/web"]);
     }
 
     #[test]

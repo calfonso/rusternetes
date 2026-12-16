@@ -620,7 +620,11 @@ async fn cri_lifecycle_over_unix_socket() {
     .unwrap();
     assert_eq!(runtime.cri_identity(), Some("cri-o://1.34.0"));
     assert_eq!(
-        runtime.get_pod_ip("web").await.unwrap().as_deref(),
+        runtime
+            .get_pod_ip("default", "web")
+            .await
+            .unwrap()
+            .as_deref(),
         Some("10.88.0.2")
     );
     assert!(runtime.is_pod_running("web").await.unwrap());
