@@ -170,7 +170,7 @@ podman logs rusternetes-controller-manager 2>&1 | grep -i "binding"
 - `metadata.name`: Name to reference in PVCs
 
 ### Optional Parameters
-- `parameters.path`: Base directory for volumes (default: `/tmp/rusternetes/dynamic-pvs`)
+- `parameters.path`: Base directory for volumes (default: `/var/lib/rusternetes/dynamic-pvs`)
 - `reclaimPolicy`: What to do when PVC is deleted
   - `Delete`: Automatically delete the PV and underlying storage
   - `Retain`: Keep the PV and data after PVC deletion

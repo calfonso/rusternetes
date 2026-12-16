@@ -25,8 +25,9 @@ impl<S: Storage + 'static> PVBinderController<S> {
         Self {
             storage,
             dynamic_roots: vec![
+                super::dynamic_provisioner::DEFAULT_DYNAMIC_PV_ROOT.into(),
+                // The default before: volumes made there are still reclaimed.
                 "/tmp/rusternetes/dynamic-pvs".into(),
-                "/var/lib/rusternetes/dynamic-pvs".into(),
             ],
         }
     }
@@ -672,6 +673,23 @@ mod tests {
         let unused_again = read_conditions(storage.get(key).await.unwrap());
         assert_eq!(unused_again[1].reason.as_deref(), Some("NoPodsUsingPVC"));
         assert!(unused_again[1].last_transition_time.is_some());
+    }
+
+    /// Volumes of the default class are reclaimed where it puts them now,
+    /// and where it put them before (/tmp/rusternetes/dynamic-pvs).
+    #[test]
+    fn default_and_former_dynamic_roots_are_managed() {
+        let binder = PVBinderController::new(Arc::new(MemoryStorage::new()));
+        for root in [
+            super::super::dynamic_provisioner::DEFAULT_DYNAMIC_PV_ROOT,
+            "/var/lib/rusternetes/dynamic-pvs",
+            "/tmp/rusternetes/dynamic-pvs",
+        ] {
+            assert!(
+                binder.dynamic_roots.iter().any(|r| r == Path::new(root)),
+                "{root} is not a managed root"
+            );
+        }
     }
 
     #[cfg(unix)]

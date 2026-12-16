@@ -15,6 +15,9 @@ use std::time::Duration;
 use tokio::time;
 use tracing::{debug, error, info, warn};
 
+/// Where a hostpath class without a `path` parameter puts its volumes.
+pub const DEFAULT_DYNAMIC_PV_ROOT: &str = "/var/lib/rusternetes/dynamic-pvs";
+
 pub struct DynamicProvisionerController<S: Storage> {
     storage: Arc<S>,
     extra_local_provisioners: Vec<String>,
@@ -308,17 +311,17 @@ impl<S: Storage + 'static> DynamicProvisionerController<S> {
         let mut capacity = HashMap::new();
         capacity.insert("storage".to_string(), requested_storage.clone());
 
-        // Determine the path for the volume
+        // Determine the path for the volume: the class's `path`, else on
+        // disk. Not /tmp: a tmpfs on many distributions, so a claim's data
+        // would sit in RAM and be gone at a reboot. Volumes made under
+        // /tmp/rusternetes/dynamic-pvs before stay where they are; the PV
+        // binder still reclaims them.
         let base_path = storage_class
             .parameters
             .as_ref()
             .and_then(|p| p.get("path"))
             .map(|s| s.as_str())
-            .unwrap_or(if self.is_extra_local(&storage_class.provisioner) {
-                "/var/lib/rusternetes/dynamic-pvs"
-            } else {
-                "/tmp/rusternetes/dynamic-pvs"
-            });
+            .unwrap_or(DEFAULT_DYNAMIC_PV_ROOT);
 
         let volume_path = format!("{}/{}", base_path, pv_name);
 
@@ -679,6 +682,51 @@ mod tests {
         ));
     }
 
+    /// The default class (rusternetes.io/hostpath, no `path`) keeps its
+    /// volumes on disk, not under /tmp (a tmpfs on Ubuntu and Fedora: a
+    /// claim's data in RAM, gone at a reboot). An explicit `path` is kept.
+    #[tokio::test]
+    async fn default_volumes_are_kept_on_disk_not_in_tmp() {
+        let controller = DynamicProvisionerController::new(Arc::new(MemoryStorage::new()));
+        let pvc: PersistentVolumeClaim = serde_json::from_value(serde_json::json!({
+            "metadata": {"name": "data", "namespace": "shop"},
+            "spec": {
+                "accessModes": ["ReadWriteOnce"],
+                "resources": {"requests": {"storage": "1Gi"}},
+                "storageClassName": "standard"
+            }
+        }))
+        .unwrap();
+        let class = |parameters: serde_json::Value| -> StorageClass {
+            serde_json::from_value(serde_json::json!({
+                "metadata": {"name": "standard"},
+                "provisioner": "rusternetes.io/hostpath",
+                "parameters": parameters
+            }))
+            .unwrap()
+        };
+        let path_of = |pv: PersistentVolume| pv.spec.host_path.unwrap().path;
+
+        let pv = controller
+            .create_pv_for_pvc(&class(serde_json::json!({})), &pvc, "pvc-shop-data")
+            .await
+            .unwrap();
+        assert_eq!(
+            path_of(pv),
+            "/var/lib/rusternetes/dynamic-pvs/pvc-shop-data"
+        );
+
+        let pv = controller
+            .create_pv_for_pvc(
+                &class(serde_json::json!({"path": "/srv/pvs"})),
+                &pvc,
+                "pvc-shop-data",
+            )
+            .await
+            .unwrap();
+        assert_eq!(path_of(pv), "/srv/pvs/pvc-shop-data");
+    }
+
     #[tokio::test]
     async fn test_create_pv_for_pvc() {
         // Use MemoryStorage for testing
@@ -768,7 +816,10 @@ mod tests {
             .host_path
             .as_ref()
             .expect("Expected HostPath volume source");
-        assert_eq!(hp.path, "/tmp/rusternetes/dynamic-pvs/pvc-default-test-pvc");
+        assert_eq!(
+            hp.path,
+            "/var/lib/rusternetes/dynamic-pvs/pvc-default-test-pvc"
+        );
         assert_eq!(hp.r#type, Some(HostPathType::DirectoryOrCreate));
 
         // Verify labels
