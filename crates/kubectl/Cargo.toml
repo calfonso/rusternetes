@@ -19,7 +19,7 @@ anyhow.workspace = true
 clap.workspace = true
 chrono.workspace = true
 tabled = "0.22"
-reqwest = { version = "0.12", default-features = false, features = ["charset", "http2", "json", "stream", "rustls-tls-native-roots"] }
+reqwest = { version = "0.12", default-features = false, features = ["charset", "http2", "json", "stream", "rustls-tls-native-roots", "system-proxy"] }
 tokio-tungstenite = "0.21"
 futures = "0.3"
 bytes = "1.5"
