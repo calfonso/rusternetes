@@ -512,10 +512,16 @@ async fn forward_to_aggregator_forwards_body_and_impersonation() {
             },
         );
 
-    let (addr, server) =
-        warp::serve(route).bind_with_graceful_shutdown(([127, 0, 0, 1], 0), async {
+    let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = warp::serve(route)
+        .incoming(listener)
+        .graceful(async {
             shutdown_rx.await.ok();
-        });
+        })
+        .run();
     let server_handle = tokio::spawn(server);
 
     let target = AggregatorTarget {

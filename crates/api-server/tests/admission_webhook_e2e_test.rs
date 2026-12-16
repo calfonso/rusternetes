@@ -61,10 +61,16 @@ async fn start_mock_validating_allow_server() -> (String, oneshot::Sender<()>) {
             warp::reply::json(&response_review)
         });
 
-    let (addr, server) =
-        warp::serve(route).bind_with_graceful_shutdown(([127, 0, 0, 1], 0), async {
+    let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = warp::serve(route)
+        .incoming(listener)
+        .graceful(async {
             shutdown_rx.await.ok();
-        });
+        })
+        .run();
 
     tokio::spawn(server);
 
@@ -109,10 +115,16 @@ async fn start_mock_validating_deny_server(reason: String) -> (String, oneshot::
             warp::reply::json(&response_review)
         });
 
-    let (addr, server) =
-        warp::serve(route).bind_with_graceful_shutdown(([127, 0, 0, 1], 0), async {
+    let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = warp::serve(route)
+        .incoming(listener)
+        .graceful(async {
             shutdown_rx.await.ok();
-        });
+        })
+        .run();
 
     tokio::spawn(server);
 
@@ -176,10 +188,16 @@ async fn start_mock_mutating_server(
             warp::reply::json(&response_review)
         });
 
-    let (addr, server) =
-        warp::serve(route).bind_with_graceful_shutdown(([127, 0, 0, 1], 0), async {
+    let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = warp::serve(route)
+        .incoming(listener)
+        .graceful(async {
             shutdown_rx.await.ok();
-        });
+        })
+        .run();
 
     tokio::spawn(server);
 
@@ -221,10 +239,16 @@ async fn start_mock_slow_validating_server(
                 Ok::<_, warp::Rejection>(warp::reply::json(&response_review))
             });
 
-    let (addr, server) =
-        warp::serve(route).bind_with_graceful_shutdown(([127, 0, 0, 1], 0), async {
+    let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = warp::serve(route)
+        .incoming(listener)
+        .graceful(async {
             shutdown_rx.await.ok();
-        });
+        })
+        .run();
 
     tokio::spawn(server);
 
@@ -291,10 +315,16 @@ async fn start_mock_counting_mutating_server(
             warp::reply::json(&response_review)
         });
 
-    let (addr, server) =
-        warp::serve(route).bind_with_graceful_shutdown(([127, 0, 0, 1], 0), async {
+    let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = warp::serve(route)
+        .incoming(listener)
+        .graceful(async {
             shutdown_rx.await.ok();
-        });
+        })
+        .run();
 
     tokio::spawn(server);
 
