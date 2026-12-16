@@ -2933,7 +2933,7 @@ impl Kubelet {
                                     pod,
                                     container,
                                     &volume_paths,
-                                    None, // netns — pod already has networking via pause
+                                    None, // netns: the pod's own (CNI) or its pause container
                                     None, // hosts file
                                     pod.status.as_ref().and_then(|s| s.pod_ip.as_deref()),
                                 )

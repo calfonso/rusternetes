@@ -4608,6 +4608,8 @@ impl ContainerRuntime {
             return Ok(());
         };
         validate_static_pod(pod)?;
+        let netns_path = container_netns(netns_path, self.use_cni, is_host_network(pod), pod_name);
+        let netns_path = netns_path.as_deref();
 
         info!(
             "Starting container: {} (netns: {:?})",
@@ -7135,6 +7137,34 @@ impl ContainerRuntime {
                         });
 
                     if let Some(prev) = existing_status {
+                        // A container reported running that the runtime no longer
+                        // has is not running. K8s ref: kubelet_pods.go
+                        // convertToAPIContainerStatuses — its last state becomes
+                        // Terminated (ContainerStatusUnknown, 137) and it waits.
+                        if let Some(ContainerState::Running { started_at }) = &prev.state {
+                            statuses.push(ContainerStatus {
+                                ready: false,
+                                started: Some(false),
+                                last_state: Some(ContainerState::Terminated {
+                                    exit_code: 137,
+                                    signal: None,
+                                    reason: Some("ContainerStatusUnknown".to_string()),
+                                    message: Some(
+                                        "The container could not be located. The container used to be Running"
+                                            .to_string(),
+                                    ),
+                                    started_at: *started_at,
+                                    finished_at: None,
+                                    container_id: prev.container_id.clone(),
+                                }),
+                                state: Some(ContainerState::Waiting {
+                                    reason: Some("ContainerCreating".to_string()),
+                                    message: None,
+                                }),
+                                ..prev
+                            });
+                            continue;
+                        }
                         // Preserve the previous container status (terminated, waiting, etc.)
                         statuses.push(prev);
                         continue;
@@ -9346,6 +9376,28 @@ impl Drop for StartInFlight {
 }
 
 /// `spec.hostNetwork: true`.
+/// The network namespace a pod's container joins. Callers that re-create a
+/// single container (a restart, a missing container) pass none: with CNI the
+/// container joins the pod's netns from [`ContainerRuntime::setup_pod_network`]
+/// as at the first start (there is no pause container to join); a
+/// host-network pod, or one without CNI, keeps none.
+fn container_netns(
+    given: Option<&str>,
+    use_cni: bool,
+    host_network: bool,
+    pod_name: &str,
+) -> Option<String> {
+    match given {
+        Some(path) => Some(path.to_string()),
+        None if use_cni && !host_network => Some(
+            crate::netns::path(&format!("cni-{}", pod_name))
+                .to_string_lossy()
+                .into_owned(),
+        ),
+        None => None,
+    }
+}
+
 fn is_host_network(pod: &Pod) -> bool {
     pod.spec.as_ref().and_then(|s| s.host_network) == Some(true)
 }
@@ -13090,6 +13142,61 @@ mod backend_tests {
         assert_eq!(mounts[0].image.as_deref(), Some(id));
         assert_eq!(mounts[0].target.as_deref(), Some("/artifact"));
         assert_eq!(mounts[0].read_only, Some(true));
+    }
+
+    /// A container re-created alone (restart, missing container) joins the
+    /// pod's CNI netns as at the first start; with CNI there is no pause
+    /// container to join (`container:<pod>_pause` fails on youki).
+    #[test]
+    fn a_recreated_container_joins_the_pods_cni_netns() {
+        use super::container_netns;
+        assert_eq!(
+            container_netns(None, true, false, "web-0").as_deref(),
+            Some("/var/run/netns/cni-web-0")
+        );
+        assert_eq!(
+            container_netns(Some("/var/run/netns/x"), true, false, "web-0").as_deref(),
+            Some("/var/run/netns/x")
+        );
+        // Host network, or no CNI (Docker bridge + pause): none, as before.
+        assert_eq!(container_netns(None, true, true, "web-0"), None);
+        assert_eq!(container_netns(None, false, false, "web-0"), None);
+    }
+
+    /// A container the backend no longer has is not reported as running: as
+    /// the kubelet does, its last state becomes Terminated
+    /// (ContainerStatusUnknown, 137) and it waits to be created again.
+    #[tokio::test]
+    async fn a_gone_container_is_not_reported_running() {
+        use rusternetes_common::resources::ContainerState;
+        let backend = Arc::new(FakeBackend::new("youki://mock"));
+        let (runtime, _dir) = runtime_with(backend.clone()).await;
+        let pod: rusternetes_common::resources::Pod = serde_json::from_value(serde_json::json!({
+            "apiVersion":"v1","kind":"Pod","metadata":{"name":"gone","uid":"gone-uid"},
+            "spec":{"containers":[{"name":"app","image":"example"}]},
+            "status":{"phase":"Running","containerStatuses":[{
+                "name":"app","ready":true,"restartCount":1,"image":"example","imageID":"",
+                "started":true,"state":{"running":{"startedAt":"2026-12-09T21:12:27Z"}}}]}
+        }))
+        .unwrap();
+        let statuses = runtime.get_container_statuses(&pod).await.unwrap();
+        let app = &statuses[0];
+        assert!(
+            !matches!(app.state, Some(ContainerState::Running { .. })),
+            "reported running: {:?}",
+            app.state
+        );
+        assert!(!app.ready);
+        assert_eq!(app.restart_count, 1);
+        match &app.last_state {
+            Some(ContainerState::Terminated {
+                exit_code, reason, ..
+            }) => {
+                assert_eq!(*exit_code, 137);
+                assert_eq!(reason.as_deref(), Some("ContainerStatusUnknown"));
+            }
+            other => panic!("last state {other:?}"),
+        }
     }
 
     #[cfg(target_os = "linux")]
