@@ -120,8 +120,8 @@ impl TokenManager {
     /// Create a new TokenManager with a secret key (HS256 — fallback)
     pub fn new(secret: &[u8]) -> Self {
         Self {
-            encoding_key: EncodingKey::from_secret(secret),
-            decoding_key: DecodingKey::from_secret(secret),
+            encoding_key: EncodingKey::from_secret(secret).expect("the token secret is not empty"),
+            decoding_key: DecodingKey::from_secret(secret).expect("the token secret is not empty"),
             algorithm: Algorithm::HS256,
             public_jwk: None,
         }
