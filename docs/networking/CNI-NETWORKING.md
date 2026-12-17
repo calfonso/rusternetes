@@ -103,14 +103,14 @@ For CNI to work in production:
 
 Podman Machine on macOS runs containers inside a Fedora VM. This creates a networking isolation problem:
 
-1. **Kubelet Container**: Runs inside the VM, creates network namespaces at `/var/run/netns/cni-pod-name`
+1. **Kubelet Container**: Runs inside the VM, creates network namespaces at `/var/run/netns/cni-<hash>`
 2. **Pod Containers**: Also run inside the VM, but in separate container contexts
 3. **Namespace Isolation**: Podman cannot share network namespaces between containers when they're created in different container contexts
 
 **The Problem**:
 ```
-kubelet container → creates /var/run/netns/cni-test-pod
-pod container → tries to join ns:/var/run/netns/cni-test-pod
+kubelet container → creates /var/run/netns/cni-<hash>
+pod container → tries to join ns:/var/run/netns/cni-<hash>
                 ❌ Error: "cannot find specified network namespace path"
 ```
 

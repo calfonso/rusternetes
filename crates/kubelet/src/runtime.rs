@@ -1059,8 +1059,11 @@ impl ContainerRuntime {
         };
         Self::cni_usable(plugins_found, netns, backend_joins_kubelet_netns)?;
 
+        // On disk, as host-local's addresses are: after a node restart an
+        // earlier pod's attachment is still DELeted by the id it was ADDed by.
         let cni = CniRuntime::new(cni_plugin_paths, cni_config_dir)?
-            .with_default_network("rusternetes".to_string());
+            .with_default_network("rusternetes".to_string())
+            .with_state_dir(PathBuf::from("/var/lib/rusternetes/cni"));
 
         Ok(cni)
     }
@@ -1083,7 +1086,7 @@ impl ContainerRuntime {
     /// Decide whether pods get CNI networking.
     ///
     /// CNI needs both: the kubelet must be able to create network namespaces
-    /// (pods are wired into `/var/run/netns/cni-<pod>`), and the backend must
+    /// (pods are wired into `/var/run/netns/cni-<hash>`), and the backend must
     /// be able to put containers into them. Without the first, every pod's
     /// netns setup fails and its containers point at a pause container that
     /// CNI mode never starts.
@@ -1295,11 +1298,11 @@ impl ContainerRuntime {
     /// Creates a network namespace and configures CNI networking
     /// Returns None if CNI setup fails (will fall back to Podman networking)
     async fn setup_pod_network(&self, pod: &Pod) -> Option<String> {
-        let pod_name = pod.metadata.name.as_str();
+        let pod_name = &pod_key(pod);
         info!("Setting up CNI network for pod: {}", pod_name);
 
         // Create network namespace
-        let netns_name = format!("cni-{}", pod_name);
+        let netns_name = pod_netns_name(pod_name);
         match crate::netns::add(&netns_name) {
             Ok(()) => info!("Created network namespace: {}", netns_name),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -1319,8 +1322,15 @@ impl ContainerRuntime {
 
         // Setup CNI networking in the namespace
         if let Some(cni) = &self.cni {
-            let args = cni_args(pod, pod_name);
-            match cni.setup_network_with_args(pod_name, &netns_path, "eth0", None, Some(&args)) {
+            let args = cni_args(pod);
+            match cni.setup_network_for(
+                pod_name,
+                &pod_cni_id(pod),
+                &netns_path,
+                "eth0",
+                None,
+                Some(&args),
+            ) {
                 Ok(result) => {
                     info!(
                         "CNI network setup successful for pod {}: IP={:?}",
@@ -1329,7 +1339,9 @@ impl ContainerRuntime {
                 }
                 Err(e) => {
                     warn!("Failed to setup CNI network for pod {}: {}. Falling back to Podman networking.", pod_name, e);
-                    // Clean up the network namespace on failure
+                    // A failed ADD may have allocated an address or made a
+                    // veth: DEL it before the network namespace goes.
+                    let _ = cni.teardown_network(pod_name, &netns_path, "eth0", None);
                     let _ = crate::netns::del(&netns_name);
                     return None;
                 }
@@ -1339,7 +1351,16 @@ impl ContainerRuntime {
         Some(netns_path)
     }
 
-    /// Teardown CNI networking for a pod
+    /// Teardown the CNI networking of the pods named `pod_name`, in any
+    /// namespace: for containers whose pod is gone, which carry only its name.
+    async fn teardown_orphan_networks(&self, pod_name: &str) {
+        let Some(cni) = &self.cni else { return };
+        for pod in cni.recorded_for(pod_name) {
+            let _ = self.teardown_pod_network(&pod).await;
+        }
+    }
+
+    /// Teardown CNI networking for a pod (`namespace/name`)
     /// Removes CNI configuration and deletes the network namespace
     async fn teardown_pod_network(&self, pod_name: &str) -> Result<()> {
         // A host-network pod has no CNI attachment and no netns of its own.
@@ -1348,7 +1369,7 @@ impl ContainerRuntime {
         }
         info!("Tearing down CNI network for pod: {}", pod_name);
 
-        let netns_name = format!("cni-{}", pod_name);
+        let netns_name = pod_netns_name(pod_name);
         let netns_path = format!("/var/run/netns/{}", netns_name);
 
         // Teardown CNI networking
@@ -1507,6 +1528,33 @@ impl ContainerRuntime {
 
     /// Start all containers for a pod
     pub async fn start_pod(&self, pod: &Pod) -> Result<()> {
+        let started = self.start_pod_once(pod).await;
+        // A start that failed before any container of the pod was created
+        // (an image pull, a volume) leaves no one in its network: take the
+        // CNI attachment and the netns back now, as the kubelet stops a
+        // sandbox whose start failed, instead of holding the address until
+        // a later start or the pod's deletion.
+        if started.is_err() && self.use_cni && !is_host_network(pod) {
+            // Containers carry no namespace: one of a pod with the same name
+            // elsewhere only delays this to the next start or the deletion.
+            let none_left = self
+                .list_pod_containers(&pod.metadata.name, true)
+                .await
+                .is_ok_and(|c| c.is_empty());
+            let pod_name = &pod_key(pod);
+            if none_left {
+                if let Err(e) = self.teardown_pod_network(pod_name).await {
+                    warn!(
+                        "Failed to release the network of pod {} after its failed start: {}",
+                        pod_name, e
+                    );
+                }
+            }
+        }
+        started
+    }
+
+    async fn start_pod_once(&self, pod: &Pod) -> Result<()> {
         validate_static_pod(pod)?;
         let pod_name = &pod.metadata.name;
         let namespace = pod.metadata.namespace.as_deref().unwrap_or("default");
@@ -1633,10 +1681,7 @@ impl ContainerRuntime {
         // A host-network pod uses the node's network and gets no CNI attachment.
         let host_network = is_host_network(pod);
         if host_network {
-            self.host_network_pods
-                .lock()
-                .unwrap()
-                .insert(pod_name.to_string());
+            self.host_network_pods.lock().unwrap().insert(pod_key(pod));
         }
         let netns_path = if self.use_cni && !host_network {
             Some(pod_network_ready(
@@ -1666,7 +1711,7 @@ impl ContainerRuntime {
             Some(node_internal_ip())
         } else if self.use_cni {
             if let Some(cni) = &self.cni {
-                cni.get_container_ip(pod_name)
+                cni.get_container_ip(&pod_key(pod))
             } else {
                 None
             }
@@ -1837,7 +1882,7 @@ impl ContainerRuntime {
 
                         // Resolve pod IP from first container for non-CNI mode
                         if !resolved_ip && pod_ip.is_none() {
-                            if let Ok(Some(ip)) = self.get_pod_ip(pod_name).await {
+                            if let Ok(Some(ip)) = self.get_pod_ip(namespace, pod_name).await {
                                 pod_ip = Some(ip);
                                 resolved_ip = true;
                                 self.create_pod_hosts_file(pod, pod_ip.as_deref())?;
@@ -1957,7 +2002,7 @@ impl ContainerRuntime {
 
                     // Resolve pod IP from first container for non-CNI mode
                     if !resolved_ip && pod_ip.is_none() {
-                        if let Ok(Some(ip)) = self.get_pod_ip(pod_name).await {
+                        if let Ok(Some(ip)) = self.get_pod_ip(namespace, pod_name).await {
                             pod_ip = Some(ip);
                             resolved_ip = true;
                             self.create_pod_hosts_file(pod, pod_ip.as_deref())?;
@@ -1993,7 +2038,7 @@ impl ContainerRuntime {
 
             // Resolve pod IP from first container for non-CNI mode
             if !resolved_ip && pod_ip.is_none() {
-                if let Ok(Some(ip)) = self.get_pod_ip(pod_name).await {
+                if let Ok(Some(ip)) = self.get_pod_ip(namespace, pod_name).await {
                     pod_ip = Some(ip.clone());
                     resolved_ip = true;
                     self.create_pod_hosts_file(pod, pod_ip.as_deref())?;
@@ -4882,7 +4927,12 @@ impl ContainerRuntime {
             return Ok(());
         };
         validate_static_pod(pod)?;
-        let netns_path = container_netns(netns_path, self.use_cni, is_host_network(pod), pod_name);
+        let netns_path = container_netns(
+            netns_path,
+            self.use_cni,
+            is_host_network(pod),
+            &pod_key(pod),
+        );
         let netns_path = netns_path.as_deref();
 
         info!(
@@ -6383,7 +6433,7 @@ impl ContainerRuntime {
     #[allow(dead_code)]
     pub async fn stop_pod(&self, pod_name: &str) -> Result<()> {
         self.clear_probe_states_for_pod(pod_name);
-        self.stop_pod_with_grace_period(pod_name, 30).await
+        self.stop_pod_with_grace_period(None, pod_name, 30).await
     }
 
     /// Stop and force-remove all containers for a pod.
@@ -6423,7 +6473,7 @@ impl ContainerRuntime {
         }
 
         if self.use_cni {
-            let _ = self.teardown_pod_network(pod_name).await;
+            self.teardown_orphan_networks(pod_name).await;
         }
         self.cleanup_pod_volumes(pod_name).await?;
         Ok(())
@@ -6433,6 +6483,7 @@ impl ContainerRuntime {
     /// Stops the pause container last to keep the network namespace alive.
     pub async fn stop_pod_with_grace_period(
         &self,
+        namespace: Option<&str>,
         pod_name: &str,
         grace_period_seconds: i64,
     ) -> Result<()> {
@@ -6493,9 +6544,12 @@ impl ContainerRuntime {
 
         // Teardown CNI networking if enabled
         if self.use_cni {
-            if let Err(e) = self.teardown_pod_network(pod_name).await {
-                warn!("Failed to teardown CNI network for pod {}: {}", pod_name, e);
-                // Continue with cleanup even if CNI teardown fails
+            if let Some(namespace) = namespace {
+                let _ = self
+                    .teardown_pod_network(&format!("{namespace}/{pod_name}"))
+                    .await;
+            } else {
+                self.teardown_orphan_networks(pod_name).await;
             }
         }
 
@@ -8640,7 +8694,7 @@ impl ContainerRuntime {
 
         // Teardown CNI networking if enabled
         if self.use_cni {
-            if let Err(e) = self.teardown_pod_network(pod_name).await {
+            if let Err(e) = self.teardown_pod_network(&pod_key(pod)).await {
                 warn!("Failed to teardown CNI network for pod {}: {}", pod_name, e);
             }
         }
@@ -8852,16 +8906,17 @@ impl ContainerRuntime {
     }
 
     /// Get the pod IP address from the first running container
-    pub async fn get_pod_ip(&self, pod_name: &str) -> Result<Option<String>> {
+    pub async fn get_pod_ip(&self, namespace: &str, pod_name: &str) -> Result<Option<String>> {
+        let key = format!("{namespace}/{pod_name}");
         if !self.backend.manages_pod_network()
-            && self.host_network_pods.lock().unwrap().contains(pod_name)
+            && self.host_network_pods.lock().unwrap().contains(&key)
         {
             return Ok(Some(node_internal_ip()));
         }
         // If using CNI, get IP from CNI runtime
         if self.use_cni {
             if let Some(cni) = &self.cni {
-                if let Some(ip) = cni.get_container_ip(pod_name) {
+                if let Some(ip) = cni.get_container_ip(&key) {
                     debug!("Retrieved pod IP {} from CNI for pod {}", ip, pod_name);
                     return Ok(Some(ip));
                 }
@@ -9682,7 +9737,7 @@ fn container_netns(
     match given {
         Some(path) => Some(path.to_string()),
         None if use_cni && !host_network => Some(
-            crate::netns::path(&format!("cni-{}", pod_name))
+            crate::netns::path(&pod_netns_name(pod_name))
                 .to_string_lossy()
                 .into_owned(),
         ),
@@ -9725,14 +9780,40 @@ fn pod_network_ready(netns: Option<String>, namespace: &str, pod_name: &str) -> 
     })
 }
 
+/// `namespace/name`: what a pod's network is kept as.
+fn pod_key(pod: &Pod) -> String {
+    let namespace = pod.metadata.namespace.as_deref().unwrap_or("default");
+    format!("{}/{}", namespace, pod.metadata.name)
+}
+
+/// The netns of the pod `namespace/name`. Hashed: the two names together can
+/// be longer than a file name may be.
+pub(crate) fn pod_netns_name(pod: &str) -> String {
+    format!("cni-{}", &crate::cni::runtime::cni_container_id(pod)[..32])
+}
+
+/// The `CNI_CONTAINERID` of a pod's attachment. A CRI runtime passes its
+/// sandbox's id, new for every pod; this kubelet has no sandbox, so the id
+/// comes from the pod's UID (from namespace/name for a pod without one).
+/// Not from the name alone: two pods named `web` (two namespaces, or a
+/// StatefulSet pod and its successor) must not share host-local's record.
+fn pod_cni_id(pod: &Pod) -> String {
+    let key = if pod.metadata.uid.is_empty() {
+        pod_key(pod)
+    } else {
+        pod.metadata.uid.clone()
+    };
+    crate::cni::runtime::cni_container_id(&key)
+}
+
 /// `CNI_ARGS` for a pod, as the CRI runtimes pass them: plugins such as
 /// Cilium's look the pod up by namespace and name.
-fn cni_args(pod: &Pod, container_id: &str) -> String {
+fn cni_args(pod: &Pod) -> String {
     format!(
         "IgnoreUnknown=1;K8S_POD_NAMESPACE={};K8S_POD_NAME={};K8S_POD_INFRA_CONTAINER_ID={};K8S_POD_UID={}",
         pod.metadata.namespace.as_deref().unwrap_or("default"),
         pod.metadata.name,
-        crate::cni::runtime::cni_container_id(container_id),
+        pod_cni_id(pod),
         pod.metadata.uid,
     )
 }
@@ -13553,18 +13634,24 @@ mod backend_tests {
     /// container to join (`container:<pod>_pause` fails on youki).
     #[test]
     fn a_recreated_container_joins_the_pods_cni_netns() {
-        use super::container_netns;
+        use super::{container_netns, pod_netns_name};
+        let joined = container_netns(None, true, false, "shop/web-0").unwrap();
         assert_eq!(
-            container_netns(None, true, false, "web-0").as_deref(),
-            Some("/var/run/netns/cni-web-0")
+            joined,
+            format!("/var/run/netns/{}", pod_netns_name("shop/web-0"))
+        );
+        // Another namespace's web-0 has a netns of its own.
+        assert_ne!(
+            Some(joined),
+            container_netns(None, true, false, "blog/web-0")
         );
         assert_eq!(
-            container_netns(Some("/var/run/netns/x"), true, false, "web-0").as_deref(),
+            container_netns(Some("/var/run/netns/x"), true, false, "shop/web-0").as_deref(),
             Some("/var/run/netns/x")
         );
         // Host network, or no CNI (Docker bridge + pause): none, as before.
-        assert_eq!(container_netns(None, true, true, "web-0"), None);
-        assert_eq!(container_netns(None, false, false, "web-0"), None);
+        assert_eq!(container_netns(None, true, true, "shop/web-0"), None);
+        assert_eq!(container_netns(None, false, false, "shop/web-0"), None);
     }
 
     /// A container the backend no longer has is not reported as running: as
@@ -13974,7 +14061,10 @@ mod backend_tests {
         backend.add("other_app", "running", 1);
         let (runtime, _v) = runtime_with(backend.clone()).await;
 
-        runtime.stop_pod_with_grace_period("web", 5).await.unwrap();
+        runtime
+            .stop_pod_with_grace_period(None, "web", 5)
+            .await
+            .unwrap();
 
         let stops: Vec<String> = backend
             .calls()
@@ -14722,9 +14812,38 @@ mod host_network_and_cni_args_tests {
             "spec": {"containers": []}
         }));
         assert_eq!(
-            cni_args(&p, "web"),
-            format!("IgnoreUnknown=1;K8S_POD_NAMESPACE=shop;K8S_POD_NAME=web;K8S_POD_INFRA_CONTAINER_ID={};K8S_POD_UID=u-1", crate::cni::runtime::cni_container_id("web"))
+            cni_args(&p),
+            format!("IgnoreUnknown=1;K8S_POD_NAMESPACE=shop;K8S_POD_NAME=web;K8S_POD_INFRA_CONTAINER_ID={};K8S_POD_UID=u-1", crate::cni::runtime::cni_container_id("u-1"))
         );
+    }
+
+    /// CNI_CONTAINERID names one pod, not one pod name: two pods named
+    /// `web` (two namespaces, or a StatefulSet pod and its successor) get
+    /// two ids, so host-local cannot hand one the other's address record.
+    #[test]
+    fn the_cni_container_id_comes_from_the_pod_uid() {
+        let web = |ns: &str, uid: &str| {
+            pod(serde_json::json!({
+                "metadata": {"name": "web", "namespace": ns, "uid": uid},
+                "spec": {"containers": []}
+            }))
+        };
+        let infra_id = |p: &Pod| {
+            cni_args(p)
+                .split(';')
+                .find_map(|kv| kv.strip_prefix("K8S_POD_INFRA_CONTAINER_ID="))
+                .unwrap()
+                .to_string()
+        };
+        let a = web("ns-a", "5f0c6c39-0d8e-4c8e-9a43-0b6b1d2a7e11");
+        let b = web("ns-b", "9b2f8e21-77a0-4f61-8c1e-2d4a6e0f3b52");
+        assert_eq!(infra_id(&a).len(), 64);
+        assert!(infra_id(&a).chars().all(|c| c.is_ascii_hexdigit()));
+        assert_eq!(
+            infra_id(&a),
+            crate::cni::runtime::cni_container_id(&a.metadata.uid)
+        );
+        assert_ne!(infra_id(&a), infra_id(&b));
     }
 
     #[test]
