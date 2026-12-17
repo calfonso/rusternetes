@@ -3593,6 +3593,29 @@ impl ContainerRuntime {
                 .to_string_lossy()
                 .into_owned();
             setup_emptydir_dir(&volume_dir).context("Failed to create emptyDir volume")?;
+            // K8s ref: pkg/volume/emptydir/empty_dir.go setupTmpfs — one tmpfs per
+            // volume on the node, shared by the pod's containers.
+            let medium = volume
+                .empty_dir
+                .as_ref()
+                .and_then(|ed| ed.medium.as_deref());
+            if medium == Some("Memory")
+                && !self.backend.manages_pod_network()
+                && self.backend.memory_volumes_on_node()
+            {
+                let size_limit = volume
+                    .empty_dir
+                    .as_ref()
+                    .and_then(|ed| ed.size_limit.as_deref())
+                    .map(parse_memory_quantity)
+                    .filter(|b| *b > 0)
+                    .map(|b| b as u64);
+                self.backend
+                    .mount_memory_volume(Path::new(&volume_dir), size_limit)
+                    .with_context(|| {
+                        format!("Failed to mount tmpfs for emptyDir {}", volume.name)
+                    })?;
+            }
             info!("Created emptyDir volume {} at {}", volume.name, volume_dir);
             return Ok(volume_dir);
         }
@@ -5465,6 +5488,7 @@ impl ContainerRuntime {
                         // the pod sandbox mount namespace. We don't share mounts yet.
                         // Default medium uses bind mounts which persist across restarts.
                         let use_tmpfs = !self.backend.manages_pod_network()
+                            && !self.backend.memory_volumes_on_node()
                             && is_emptydir
                             && is_memory_medium
                             && expanded_sub_path.is_none();
@@ -6527,7 +6551,24 @@ impl ContainerRuntime {
             warn!("Keeping {} for now: {:#}", volume_dir, e);
         }
 
-        if csi_teardown.is_ok() && std::path::Path::new(&volume_dir).exists() {
+        // Memory volumes the backend mounted on the node go before the
+        // directory does; if one stays mounted, keep the directory.
+        let memory_teardown = if self.backend.memory_volumes_on_node()
+            && std::path::Path::new(&volume_dir).exists()
+        {
+            self.backend
+                .unmount_memory_volumes(std::path::Path::new(&volume_dir))
+        } else {
+            Ok(())
+        };
+        if let Err(e) = &memory_teardown {
+            warn!("Keeping {} for now: {:#}", volume_dir, e);
+        }
+
+        if csi_teardown.is_ok()
+            && memory_teardown.is_ok()
+            && std::path::Path::new(&volume_dir).exists()
+        {
             if let Err(e) = std::fs::remove_dir_all(&volume_dir) {
                 warn!("Failed to remove volume directory {}: {}", volume_dir, e);
             } else {
@@ -13560,6 +13601,75 @@ mod backend_tests {
             }
             other => panic!("last state {other:?}"),
         }
+    }
+
+    /// Two containers of one pod share an `emptyDir: {medium: Memory}` when
+    /// the backend keeps memory volumes on the node (youki): one tmpfs per
+    /// pod volume, bound into each container, unmounted with the pod.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn youki_memory_emptydir_is_one_tmpfs_per_pod() {
+        let backend = Arc::new(FakeBackend::new("youki://mock"));
+        let (runtime, dir) = runtime_with(backend.clone()).await;
+        let name = "pair";
+        let pod: rusternetes_common::resources::Pod = serde_json::from_value(serde_json::json!({
+            "apiVersion":"v1","kind":"Pod","metadata":{"name":name,"uid":"pair-uid"},
+            "spec":{"containers":[
+                {"name":"server","image":"example","volumeMounts":[{"name":"sockets","mountPath":"/s"}]},
+                {"name":"account","image":"example","volumeMounts":[{"name":"sockets","mountPath":"/s"}]}
+            ],
+            "volumes":[{"name":"sockets","emptyDir":{"medium":"Memory","sizeLimit":"64Mi"}}]}
+        }))
+        .unwrap();
+        let paths = runtime.create_pod_volumes(&pod).await.unwrap();
+        let sockets = dir.path().join(name).join("sockets");
+        assert_eq!(paths["sockets"], sockets.to_string_lossy());
+        assert!(
+            backend.calls().contains(&format!(
+                "mount-memory {} size={}",
+                sockets.display(),
+                64 << 20
+            )),
+            "{:?}",
+            backend.calls()
+        );
+        for c in &pod.spec.as_ref().unwrap().containers {
+            runtime
+                .start_container(&pod, c, &paths, None, None, Some("10.0.0.2"))
+                .await
+                .unwrap();
+        }
+        {
+            let state = backend.state.lock().unwrap();
+            for c in ["server", "account"] {
+                let host = state.containers[&format!("{name}_{c}")]
+                    .config
+                    .host_config
+                    .clone()
+                    .unwrap();
+                assert!(
+                    host.tmpfs.as_ref().is_none_or(|t| !t.contains_key("/s")),
+                    "{c}: a tmpfs of its own at /s: {:?}",
+                    host.tmpfs
+                );
+                let binds = host.binds.unwrap_or_default();
+                assert!(
+                    binds
+                        .iter()
+                        .any(|b| b.starts_with(&format!("{}:/s", sockets.display()))),
+                    "{c}: {binds:?}"
+                );
+            }
+        }
+        runtime.cleanup_pod_volumes(name).await.unwrap();
+        assert!(
+            backend.calls().contains(&format!(
+                "unmount-memory {}",
+                dir.path().join(name).display()
+            )),
+            "{:?}",
+            backend.calls()
+        );
     }
 
     #[cfg(target_os = "linux")]

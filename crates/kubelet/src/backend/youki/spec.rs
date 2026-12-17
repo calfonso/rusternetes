@@ -207,6 +207,18 @@ fn tmpfs_mount(dst: &str, opts: &str) -> Value {
     json!({"destination": dst, "type": "tmpfs", "source": "tmpfs", "options": options})
 }
 
+/// Path components of a mount destination (`/a//b/` and `/a/b/../c` are 2).
+fn mount_depth(destination: &str) -> usize {
+    use std::path::Component;
+    Path::new(destination)
+        .components()
+        .fold(0, |depth, c| match c {
+            Component::Normal(_) => depth + 1,
+            Component::ParentDir => depth.saturating_sub(1),
+            _ => depth,
+        })
+}
+
 fn namespace(kind: &str, ns: &Ns) -> Option<Value> {
     match ns {
         Ns::New => Some(json!({"type": kind})),
@@ -289,6 +301,10 @@ pub fn build(input: &SpecInput) -> Result<Value> {
             }));
         }
     }
+    // Parents before children, as Docker and containerd order them: a mount
+    // at a parent path made after its children would hide them. Stable, so
+    // mounts of equal depth (and the spec's own) keep their order.
+    mounts.sort_by_key(|m| mount_depth(m["destination"].as_str().unwrap_or("")));
     spec["mounts"] = json!(mounts);
 
     let linux = &mut spec["linux"];
@@ -472,6 +488,64 @@ mod tests {
         assert_eq!(spec["linux"]["resources"]["memory"]["limit"], 64 << 20);
         assert_eq!(spec["linux"]["resources"]["cpu"]["quota"], 50000);
         assert_eq!(spec["linux"]["cgroupsPath"], "/rusternetes/web_app");
+    }
+
+    #[test]
+    fn mount_depth_resolves_parent_components() {
+        assert_eq!(mount_depth("/a//b/"), 2);
+        assert_eq!(mount_depth("/a/b/../c"), 2);
+        assert_eq!(mount_depth("/../a"), 1);
+    }
+
+    #[test]
+    fn mounts_are_ordered_parent_first() {
+        // Holger's server: binds below a tmpfs at their parent, plus a tmpfs
+        // below a bind. Every parent must be mounted before its children, or
+        // the later mount hides the earlier ones.
+        let c = ContainerConfig {
+            cmd: s(&["true"]),
+            host_config: Some(HostConfig {
+                binds: s(&[
+                    "/pv/stores:/var/lib/holger/data/stores:ro",
+                    "/pv/book:/var/lib/holger/data",
+                ]),
+                tmpfs: Some(
+                    [
+                        (
+                            "/var/lib/holger/data/s".to_string(),
+                            "mode=0777".to_string(),
+                        ),
+                        ("/var/lib/holger".to_string(), "mode=0777".to_string()),
+                    ]
+                    .into(),
+                ),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let image = ImageConfig::default();
+        let spec = build(&input(&c, &image)).unwrap();
+        let order: Vec<&str> = spec["mounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["destination"].as_str().unwrap())
+            .collect();
+        let at = |d: &str| order.iter().position(|x| *x == d).unwrap();
+        assert!(
+            at("/var/lib/holger") < at("/var/lib/holger/data"),
+            "{order:?}"
+        );
+        assert!(
+            at("/var/lib/holger/data") < at("/var/lib/holger/data/s"),
+            "{order:?}"
+        );
+        assert!(
+            at("/var/lib/holger/data") < at("/var/lib/holger/data/stores"),
+            "{order:?}"
+        );
+        // The spec's own mounts keep their order (/dev before /dev/pts).
+        assert!(at("/dev") < at("/dev/pts"), "{order:?}");
     }
 
     #[test]

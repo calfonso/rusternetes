@@ -121,6 +121,33 @@ impl ContainerBackend for FakeBackend {
         self.identity.starts_with("cri-o://")
     }
 
+    fn joins_kubelet_netns(&self) -> bool {
+        self.identity.starts_with("youki://")
+    }
+
+    fn memory_volumes_on_node(&self) -> bool {
+        self.identity.starts_with("youki://")
+    }
+
+    fn mount_memory_volume(&self, dir: &std::path::Path, size_limit: Option<u64>) -> Result<()> {
+        let size = size_limit.map(|s| format!(" size={s}")).unwrap_or_default();
+        self.state
+            .lock()
+            .unwrap()
+            .calls
+            .push(format!("mount-memory {}{size}", dir.display()));
+        Ok(())
+    }
+
+    fn unmount_memory_volumes(&self, pod_dir: &std::path::Path) -> Result<()> {
+        self.state
+            .lock()
+            .unwrap()
+            .calls
+            .push(format!("unmount-memory {}", pod_dir.display()));
+        Ok(())
+    }
+
     async fn version_identity(&self) -> Result<String> {
         Ok(self.identity.clone())
     }

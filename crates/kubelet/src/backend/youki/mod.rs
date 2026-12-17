@@ -614,10 +614,82 @@ fn shares_to_weight(shares: i64) -> u64 {
     1 + ((shares - 2) * 9999) / 262142
 }
 
+/// Mount points (fstype tmpfs) at or below `dir` in `/proc/self/mountinfo`
+/// text, deepest first. Paths there escape space, tab, newline and `\\` as
+/// octal (`\\040`).
+fn tmpfs_mounts_below(mountinfo: &str, dir: &Path) -> Vec<PathBuf> {
+    fn unescape(s: &str) -> String {
+        let b = s.as_bytes();
+        let mut out = Vec::with_capacity(b.len());
+        let mut i = 0;
+        while i < b.len() {
+            if b[i] == b'\\'
+                && i + 3 < b.len()
+                && b[i + 1..i + 4].iter().all(|c| (b'0'..=b'7').contains(c))
+            {
+                let v = (b[i + 1] - b'0') * 64 + (b[i + 2] - b'0') * 8 + (b[i + 3] - b'0');
+                out.push(v);
+                i += 4;
+            } else {
+                out.push(b[i]);
+                i += 1;
+            }
+        }
+        String::from_utf8_lossy(&out).into_owned()
+    }
+    let mut found: Vec<PathBuf> = mountinfo
+        .lines()
+        .filter_map(|line| {
+            let (before, after) = line.split_once(" - ")?;
+            let point = PathBuf::from(unescape(before.split(' ').nth(4)?));
+            let fstype = after.split(' ').next()?;
+            (fstype == "tmpfs" && point.starts_with(dir)).then_some(point)
+        })
+        .collect();
+    found.sort_by_key(|p| std::cmp::Reverse(p.components().count()));
+    found.dedup();
+    found
+}
+
 #[async_trait]
 impl ContainerBackend for YoukiBackend {
     fn joins_kubelet_netns(&self) -> bool {
         true
+    }
+
+    fn memory_volumes_on_node(&self) -> bool {
+        true
+    }
+
+    fn mount_memory_volume(&self, dir: &Path, size_limit: Option<u64>) -> Result<()> {
+        // mountinfo has resolved paths.
+        let dir = &fs::canonicalize(dir)?;
+        let mountinfo = fs::read_to_string("/proc/self/mountinfo")?;
+        if tmpfs_mounts_below(&mountinfo, dir).contains(dir) {
+            return Ok(());
+        }
+        let mut data = "mode=0777".to_string();
+        if let Some(size) = size_limit {
+            data.push_str(&format!(",size={size}"));
+        }
+        nix::mount::mount(
+            Some("tmpfs"),
+            dir,
+            Some("tmpfs"),
+            nix::mount::MsFlags::MS_NOSUID | nix::mount::MsFlags::MS_NODEV,
+            Some(data.as_str()),
+        )
+        .with_context(|| format!("mounting tmpfs at {}", dir.display()))
+    }
+
+    fn unmount_memory_volumes(&self, pod_dir: &Path) -> Result<()> {
+        let pod_dir = fs::canonicalize(pod_dir)?;
+        let mountinfo = fs::read_to_string("/proc/self/mountinfo")?;
+        for point in tmpfs_mounts_below(&mountinfo, &pod_dir) {
+            nix::mount::umount2(&point, nix::mount::MntFlags::MNT_DETACH)
+                .with_context(|| format!("unmounting {}", point.display()))?;
+        }
+        Ok(())
     }
 
     async fn version_identity(&self) -> Result<String> {
@@ -1035,6 +1107,27 @@ mod tests {
         assert!(name_matches("web_app", "^/web"));
         assert!(name_matches("web_app", "web_"));
         assert!(!name_matches("myweb_app", "^/web"));
+    }
+
+    #[test]
+    fn tmpfs_mounts_below_a_pod_dir_deepest_first() {
+        let info = "\
+22 1 0:21 / / rw - ext4 /dev/vda1 rw
+40 22 0:50 / /v/pod rw - tmpfs tmpfs rw
+41 22 0:51 / /v/pod/sock\\040ets rw,nosuid - tmpfs tmpfs rw,mode=777
+42 41 0:52 / /v/pod/sock\\040ets/inner rw - tmpfs tmpfs rw
+43 22 0:53 / /v/pod/data rw - ext4 /dev/vdb rw
+44 22 0:54 / /v/podder rw - tmpfs tmpfs rw
+";
+        assert_eq!(
+            tmpfs_mounts_below(info, Path::new("/v/pod")),
+            [
+                PathBuf::from("/v/pod/sock ets/inner"),
+                PathBuf::from("/v/pod/sock ets"),
+                PathBuf::from("/v/pod"),
+            ]
+        );
+        assert!(tmpfs_mounts_below(info, Path::new("/other")).is_empty());
     }
 
     #[test]
