@@ -1724,6 +1724,62 @@ pub struct GRPCAction {
     pub service: Option<String>,
 }
 
+/// Standard Kubernetes container labels attached to pod containers so
+/// runtime tooling, GC, and pod subresources can identify containers
+/// unambiguously across namespaces and pod UIDs.
+pub const K8S_POD_NAMESPACE_LABEL: &str = "io.kubernetes.pod.namespace";
+pub const K8S_POD_NAME_LABEL: &str = "io.kubernetes.pod.name";
+pub const K8S_POD_UID_LABEL: &str = "io.kubernetes.pod.uid";
+pub const K8S_CONTAINER_NAME_LABEL: &str = "io.kubernetes.container.name";
+
+/// Effective namespace of a pod (`"default"` when unset).
+pub fn pod_namespace(pod: &Pod) -> &str {
+    pod.metadata.namespace.as_deref().unwrap_or("default")
+}
+
+/// Canonical pod key: `"{namespace}/{pod_name}"`.
+pub fn pod_key(namespace: &str, pod_name: &str) -> String {
+    format!("{namespace}/{pod_name}")
+}
+
+/// Split a canonical pod key (`"{namespace}/{pod_name}"`) into `(namespace, pod_name)`.
+pub fn parse_pod_key(key: &str) -> Option<(&str, &str)> {
+    key.split_once('/')
+        .filter(|(ns, name)| !ns.is_empty() && !name.is_empty() && !name.contains('/'))
+}
+
+/// Pod-scoped prefix used for container names and per-pod volume directories:
+/// `"{namespace}_{pod_name}"`.
+///
+/// Valid Kubernetes namespaces (DNS labels) and pod names (DNS subdomains)
+/// never contain `_`, so `{namespace}_{pod_name}_{container}` is uniquely
+/// reversible and valid across Docker, Podman, CRI, and OCI runtimes.
+pub fn pod_container_prefix(namespace: &str, pod_name: &str) -> String {
+    format!("{namespace}_{pod_name}")
+}
+
+/// Container name for a pod container: `"{namespace}_{pod_name}_{container_name}"`.
+pub fn pod_container_name(namespace: &str, pod_name: &str, container_name: &str) -> String {
+    format!("{namespace}_{pod_name}_{container_name}")
+}
+
+/// Container name for a pod's pause/sandbox container: `"{namespace}_{pod_name}_pause"`.
+pub fn pod_pause_container_name(namespace: &str, pod_name: &str) -> String {
+    format!("{namespace}_{pod_name}_pause")
+}
+
+/// Parse a container name (`"/{namespace}_{pod_name}_{container}"` or without a
+/// leading `/`) into `(namespace, pod_name, container_name)`.
+pub fn parse_pod_container_name(name: &str) -> Option<(&str, &str, &str)> {
+    let clean = name.trim_start_matches('/');
+    let (namespace, rest) = clean.split_once('_')?;
+    let (pod_name, container) = rest.split_once('_')?;
+    if namespace.is_empty() || pod_name.is_empty() || container.is_empty() {
+        return None;
+    }
+    Some((namespace, pod_name, container))
+}
+
 /// Resolve a probe port (which K8s spec'd as IntOrString) against a Container's
 /// declared ports. Integer values pass through; string values are looked up by
 /// `containerPort.name`. Returns None if a named port has no matching entry —
@@ -2995,5 +3051,28 @@ mod tests {
             resolve_probe_port(&IntOrString::String("9000".to_string()), &c),
             Some(9000)
         );
+    }
+
+    #[test]
+    fn pod_container_naming_round_trips_and_isolates_namespaces() {
+        let a = pod_container_name("ns-a", "web", "app");
+        let b = pod_container_name("ns-b", "web", "app");
+        assert_eq!(a, "ns-a_web_app");
+        assert_eq!(b, "ns-b_web_app");
+        assert_ne!(a, b);
+        assert_eq!(pod_pause_container_name("ns-a", "web"), "ns-a_web_pause");
+        assert_eq!(
+            parse_pod_container_name("/ns-a_web_app"),
+            Some(("ns-a", "web", "app"))
+        );
+        assert_eq!(
+            parse_pod_container_name("ns-a_web-0.svc_pause"),
+            Some(("ns-a", "web-0.svc", "pause"))
+        );
+        assert_eq!(parse_pod_container_name("web_app"), None);
+        assert_eq!(parse_pod_container_name("rusternetes-etcd"), None);
+        assert_eq!(parse_pod_key("ns-a/web"), Some(("ns-a", "web")));
+        assert_eq!(parse_pod_key("web"), None);
+        assert_eq!(parse_pod_key("ns-a/web/extra"), None);
     }
 }

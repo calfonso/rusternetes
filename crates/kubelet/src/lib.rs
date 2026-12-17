@@ -178,15 +178,11 @@ pub async fn run_with_backend(
 /// `pods/log` for pods on any node.
 async fn container_logs(
     backend: Arc<dyn backend::ContainerBackend>,
-    axum::extract::Path((_namespace, pod, container)): axum::extract::Path<(
-        String,
-        String,
-        String,
-    )>,
+    axum::extract::Path((namespace, pod, container)): axum::extract::Path<(String, String, String)>,
     axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>,
 ) -> std::result::Result<String, (axum::http::StatusCode, String)> {
     use futures::StreamExt;
-    let name = format!("{}_{}", pod, container);
+    let name = rusternetes_common::resources::pod::pod_container_name(&namespace, &pod, &container);
     let opts = backend::LogsOptions {
         stdout: true,
         stderr: true,

@@ -45,7 +45,11 @@ pub async fn handle_spdy_exec(
         pod.metadata.name, container_name, command, stdin, stdout, stderr, tty
     );
 
-    let container_id = format!("{}_{}", pod.metadata.name, container_name);
+    let container_id = rusternetes_common::resources::pod::pod_container_name(
+        rusternetes_common::resources::pod::pod_namespace(&pod),
+        &pod.metadata.name,
+        &container_name,
+    );
 
     debug!("Direct Docker exec for container: {}", container_id);
 

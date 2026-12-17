@@ -40,14 +40,15 @@ impl ListContainersOptions {
 }
 
 impl ContainerSummary {
-    /// Whether this container belongs to `pod_name` (`<pod>_<container>`).
+    /// Whether this container belongs to `namespace`/`pod_name`
+    /// (`<namespace>_<pod>_<container>`).
     /// Docker's `name` filter is a substring/regex match, so a filter of
-    /// `<pod>_` alone also matches `my<pod>_db`; callers re-check with this.
-    pub fn belongs_to_pod(&self, pod_name: &str) -> bool {
+    /// `<namespace>_<pod>_` alone also matches `my<namespace>_<pod>_db`;
+    /// callers re-check with this.
+    pub fn belongs_to_pod(&self, namespace: &str, pod_name: &str) -> bool {
         self.names.iter().flatten().any(|name| {
-            name.trim_start_matches('/')
-                .strip_prefix(pod_name)
-                .is_some_and(|rest| rest.starts_with('_'))
+            rusternetes_common::resources::pod::parse_pod_container_name(name)
+                .is_some_and(|(ns, pod, _)| ns == namespace && pod == pod_name)
         })
     }
 }
@@ -176,6 +177,8 @@ pub struct ContainerConfig {
     pub selinux: Option<SelinuxConfig>,
     pub seccomp: Option<SeccompConfig>,
     pub hostname: Option<String>,
+    /// Container metadata labels (e.g. `io.kubernetes.pod.*`).
+    pub labels: HashMap<String, String>,
     /// `"<port>/<proto>"` keys.
     pub exposed_ports: Option<HashMap<String, HashMap<(), ()>>>,
     pub host_config: Option<HostConfig>,

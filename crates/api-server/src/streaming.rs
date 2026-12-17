@@ -76,7 +76,11 @@ pub async fn handle_ws_exec(
     _stderr: bool,
     tty: bool,
 ) {
-    let container_id = format!("{}_{}", pod.metadata.name, container_name);
+    let container_id = rusternetes_common::resources::pod::pod_container_name(
+        rusternetes_common::resources::pod::pod_namespace(&pod),
+        &pod.metadata.name,
+        &container_name,
+    );
 
     debug!("WS exec direct Docker for container: {}", container_id);
 
