@@ -1025,6 +1025,7 @@ enum ConfigCommands {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    rusternetes_common::tls::ensure_crypto_provider();
     let cli = Cli::parse();
 
     // Load kubeconfig or use CLI flags

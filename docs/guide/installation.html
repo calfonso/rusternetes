@@ -255,6 +255,9 @@ cargo build <span class="flag">-p</span> <span class="value">rusternetes</span>
 <span class="comment"># Build without SQLite (etcd-only)</span>
 cargo build <span class="flag">-p</span> <span class="value">rusternetes</span> <span class="flag">--no-default-features</span>
 
+<span class="comment"># EXPERIMENTAL, not for production: TLS, keys and tokens on RustCrypto</span>
+cargo build <span class="flag">-p</span> <span class="value">rusternetes</span> <span class="flag">--features</span> <span class="value">rustcrypto</span>
+
 <span class="comment"># Explicitly enable SQLite</span>
 cargo build <span class="flag">-p</span> <span class="value">rusternetes</span> <span class="flag">--features</span> <span class="value">sqlite</span>
 

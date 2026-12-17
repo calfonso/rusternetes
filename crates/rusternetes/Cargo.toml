@@ -40,6 +40,8 @@ redb = [
 # Daemonless youki container backend for the embedded kubelet (Linux, root,
 # cgroup v2).
 youki = ["rusternetes-kubelet/youki"]
+# EXPERIMENTAL, NOT FOR PRODUCTION: see rusternetes-common.
+rustcrypto = ["rusternetes-common/rustcrypto", "rusternetes-kubelet/rustcrypto"]
 
 [dependencies]
 rusternetes-api-server = { path = "../api-server" }

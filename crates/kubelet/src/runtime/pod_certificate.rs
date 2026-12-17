@@ -1,6 +1,10 @@
 use anyhow::{Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use chrono::{DateTime, TimeDelta, Utc};
+#[cfg(not(feature = "rustcrypto"))]
+use rcgen::KeyPair;
+#[cfg(feature = "rustcrypto")]
+use rusternetes_common::keys::rustcrypto::PodKey as KeyPair;
 use rusternetes_common::resources::{
     pod::PodCertificateProjection, Node, Pod, PodCertificateRequest, PodCertificateRequestSpec,
     ServiceAccount, Volume,
@@ -23,11 +27,20 @@ struct ProjectionId {
 }
 
 struct KeyMaterial {
-    key: rcgen::KeyPair,
+    key: KeyPair,
     csr: String,
 }
 
 impl KeyMaterial {
+    #[cfg(feature = "rustcrypto")]
+    fn generate(key_type: &str) -> Result<Self> {
+        let key = KeyPair::generate(key_type)?
+            .with_context(|| format!("Unsupported PodCertificate key type {key_type:?}"))?;
+        let csr = STANDARD.encode(key.request_der());
+        Ok(Self { key, csr })
+    }
+
+    #[cfg(not(feature = "rustcrypto"))]
     fn generate(key_type: &str) -> Result<Self> {
         use rcgen::*;
         let key = match key_type {
@@ -316,6 +329,10 @@ mod tests {
             let (rest, request) = X509CertificationRequest::from_der(&der).unwrap();
 
             assert!(rest.is_empty(), "{key_type}");
+            // x509-parser has no P-521.
+            if key_type != "ECDSAP521" {
+                request.verify_signature().expect(key_type);
+            }
             let info = request.certification_request_info;
             assert!(info.subject.iter().next().is_none(), "{key_type}");
             assert_eq!(
