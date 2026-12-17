@@ -157,10 +157,13 @@ impl CriBackend {
         uid: &str,
         container: &str,
     ) -> Result<String> {
-        let name = format!("{pod}_{container}");
+        let name =
+            rusternetes_common::resources::pod::pod_container_name(namespace, pod, container);
+        let pause_name =
+            rusternetes_common::resources::pod::pod_pause_container_name(namespace, pod);
         let (sandboxes, containers) = tokio::try_join!(
             self.sandboxes(Some(p::PodSandboxFilter {
-                label_selector: name_labels(&format!("{pod}_pause")),
+                label_selector: name_labels(&pause_name),
                 ..Default::default()
             })),
             self.containers(Some(p::ContainerFilter {
@@ -304,11 +307,15 @@ impl CriBackend {
     }
 
     async fn create_sandbox(&self, name: &str, cfg: ContainerConfig) -> Result<String> {
-        let sandbox = cfg.sandbox.unwrap_or_else(|| SandboxConfig {
-            pod_name: name.trim_end_matches("_pause").into(),
-            namespace: "default".into(),
-            uid: name.into(),
-            ..Default::default()
+        let sandbox = cfg.sandbox.unwrap_or_else(|| {
+            let trimmed = name.trim_end_matches("_pause");
+            let (namespace, pod_name) = trimmed.split_once('_').unwrap_or(("default", trimmed));
+            SandboxConfig {
+                pod_name: pod_name.into(),
+                namespace: namespace.into(),
+                uid: name.into(),
+                ..Default::default()
+            }
         });
         let host = cfg.host_config.unwrap_or_default();
         let metadata = p::PodSandboxMetadata {
@@ -317,7 +324,8 @@ impl CriBackend {
             uid: sandbox.uid,
             attempt: 0,
         };
-        let mut labels = name_labels(name);
+        let mut labels = cfg.labels;
+        labels.extend(name_labels(name));
         labels.insert(PRIVILEGED_LABEL.into(), sandbox.privileged.to_string());
         if let Some(ip) = sandbox.host_ip {
             labels.insert(HOST_IP_LABEL.into(), ip);
@@ -370,11 +378,21 @@ impl CriBackend {
     }
 
     async fn create_workload(&self, name: &str, cfg: ContainerConfig) -> Result<String> {
-        let (pod_name, container_name) = name
-            .rsplit_once('_')
-            .with_context(|| format!("Missing pod prefix in container name {name}"))?;
+        let (pod_prefix, container_name) = if let Some((ns, pod, container)) =
+            rusternetes_common::resources::pod::parse_pod_container_name(name)
+        {
+            (
+                rusternetes_common::resources::pod::pod_container_prefix(ns, pod),
+                container,
+            )
+        } else {
+            let (pod, container) = name
+                .rsplit_once('_')
+                .with_context(|| format!("Missing pod prefix in container name {name}"))?;
+            (pod.to_string(), container)
+        };
         let host = cfg.host_config.clone().unwrap_or_default();
-        let pause_name = format!("{pod_name}_pause");
+        let pause_name = format!("{pod_prefix}_pause");
         let sandbox_key = host
             .network_mode
             .as_deref()
@@ -460,7 +478,11 @@ impl CriBackend {
                 })
                 .collect(),
             mounts: mounts(&host)?,
-            labels: name_labels(name),
+            labels: {
+                let mut labels = cfg.labels;
+                labels.extend(name_labels(name));
+                labels
+            },
             log_path: format!("{}-{}.log", path_component(container_name)?, cfg.attempt),
             linux: Some(p::LinuxContainerConfig {
                 resources: Some(p::LinuxContainerResources {

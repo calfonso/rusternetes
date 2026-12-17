@@ -595,8 +595,12 @@ async fn get_container_logs(
     let docker = Docker::connect_with_local_defaults()
         .map_err(|e| anyhow::anyhow!("Failed to connect to container runtime: {}", e))?;
 
-    // Container name format: {pod_name}_{container_name}
-    let full_container_name = format!("{}_{}", pod.metadata.name, container_name);
+    // Container name format: {namespace}_{pod_name}_{container_name}
+    let full_container_name = rusternetes_common::resources::pod::pod_container_name(
+        rusternetes_common::resources::pod::pod_namespace(pod),
+        &pod.metadata.name,
+        container_name,
+    );
 
     // Build log options based on query parameters
     let mut options = LogsOptions::<String> {
@@ -643,7 +647,10 @@ async fn get_container_logs(
     } else {
         // Search for the container by listing all (including exited)
         let mut filters = std::collections::HashMap::new();
-        filters.insert("name".to_string(), vec![full_container_name.clone()]);
+        filters.insert(
+            "name".to_string(),
+            vec![format!("^/{}$", full_container_name)],
+        );
         let list_opts = bollard::container::ListContainersOptions {
             all: true,
             filters,
@@ -651,8 +658,14 @@ async fn get_container_logs(
         };
         if let Ok(containers) = docker.list_containers(Some(list_opts)).await {
             containers
-                .first()
-                .and_then(|c| c.id.clone())
+                .into_iter()
+                .find(|c| {
+                    c.names
+                        .iter()
+                        .flatten()
+                        .any(|n| n.trim_start_matches('/') == full_container_name)
+                })
+                .and_then(|c| c.id)
                 .unwrap_or(full_container_name.clone())
         } else {
             full_container_name.clone()
@@ -1019,7 +1032,11 @@ pub async fn exec(
     let docker = Docker::connect_with_local_defaults()
         .map_err(|e| Error::Internal(format!("Docker: {}", e)))?;
 
-    let container_id = format!("{}_{}", pod.metadata.name, container_name);
+    let container_id = rusternetes_common::resources::pod::pod_container_name(
+        rusternetes_common::resources::pod::pod_namespace(&pod),
+        &pod.metadata.name,
+        &container_name,
+    );
     let exec_config = CreateExecOptions {
         cmd: Some(query.command.iter().map(|s| s.as_str()).collect()),
         attach_stdout: Some(true),

@@ -666,9 +666,11 @@ async fn get_pod_stats_async(
 
         if let Some(spec) = &pod.spec {
             for container in &spec.containers {
-                // Container name in runtime format: k8s_<container>_<pod>_<namespace>_<uid>_<attempt>
-                // For simplicity, we'll try to find containers by pod name prefix
-                let container_name = format!("k8s_{}_{}_", container.name, pod_name);
+                let container_name = rusternetes_common::resources::pod::pod_container_name(
+                    namespace,
+                    pod_name,
+                    &container.name,
+                );
 
                 // Try to get container stats
                 match get_container_stats(backend, &container_name).await {

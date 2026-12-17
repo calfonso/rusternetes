@@ -7,6 +7,11 @@ use crate::backend::{
 use anyhow::{Context, Result};
 use chrono::Utc;
 use futures_util::StreamExt;
+use rusternetes_common::resources::pod::{
+    parse_pod_container_name, parse_pod_key, pod_container_name, pod_container_prefix,
+    pod_key as format_pod_key, pod_namespace, pod_pause_container_name, K8S_CONTAINER_NAME_LABEL,
+    K8S_POD_NAMESPACE_LABEL, K8S_POD_NAME_LABEL, K8S_POD_UID_LABEL,
+};
 use rusternetes_common::resources::{
     ConfigMap, Container, ContainerState, ContainerStatus, ExecAction, GRPCAction, HTTPGetAction,
     LifecycleHandler, PersistentVolume, PersistentVolumeClaim, Pod, Probe, Secret, TCPSocketAction,
@@ -248,7 +253,7 @@ pub struct ContainerRuntime {
     token_requester: Option<TokenRequester>,
     /// Fallback local token manager when `token_requester` is `None` (standalone unit tests)
     token_manager: Option<rusternetes_common::auth::TokenManager>,
-    /// Probe state tracker: key is "{pod_name}/{container_name}/{probe_type}"
+    /// Probe state tracker: key is "{namespace}/{pod_name}/{container_name}/{probe_type}"
     probe_states: Mutex<HashMap<String, ProbeState>>,
     /// Cache of images known to exist locally (avoid repeated Docker API calls)
     image_cache: Mutex<std::collections::HashSet<String>>,
@@ -1137,6 +1142,19 @@ impl ContainerRuntime {
         &self.volumes_base_path
     }
 
+    fn pod_volume_dir(&self, namespace: &str, pod_name: &str) -> String {
+        format!(
+            "{}/{}",
+            self.volumes_base_path,
+            pod_container_prefix(namespace, pod_name)
+        )
+    }
+
+    fn pod_volume_dir_checked(&self, namespace: &str, pod_name: &str) -> Result<PathBuf> {
+        let dir = pod_container_prefix(volume_component(namespace)?, volume_component(pod_name)?);
+        Ok(Path::new(&self.volumes_base_path).join(dir))
+    }
+
     pub fn with_storage(mut self, storage: Arc<rusternetes_storage::StorageBackend>) -> Self {
         self.storage = Some(storage);
         self
@@ -1351,15 +1369,6 @@ impl ContainerRuntime {
         Some(netns_path)
     }
 
-    /// Teardown the CNI networking of the pods named `pod_name`, in any
-    /// namespace: for containers whose pod is gone, which carry only its name.
-    async fn teardown_orphan_networks(&self, pod_name: &str) {
-        let Some(cni) = &self.cni else { return };
-        for pod in cni.recorded_for(pod_name) {
-            let _ = self.teardown_pod_network(&pod).await;
-        }
-    }
-
     /// Teardown CNI networking for a pod (`namespace/name`)
     /// Removes CNI configuration and deletes the network namespace
     async fn teardown_pod_network(&self, pod_name: &str) -> Result<()> {
@@ -1535,10 +1544,9 @@ impl ContainerRuntime {
         // sandbox whose start failed, instead of holding the address until
         // a later start or the pod's deletion.
         if started.is_err() && self.use_cni && !is_host_network(pod) {
-            // Containers carry no namespace: one of a pod with the same name
-            // elsewhere only delays this to the next start or the deletion.
+            let namespace = pod_namespace(pod);
             let none_left = self
-                .list_pod_containers(&pod.metadata.name, true)
+                .list_pod_containers(namespace, &pod.metadata.name, true)
                 .await
                 .is_ok_and(|c| c.is_empty());
             let pod_name = &pod_key(pod);
@@ -1557,12 +1565,16 @@ impl ContainerRuntime {
     async fn start_pod_once(&self, pod: &Pod) -> Result<()> {
         validate_static_pod(pod)?;
         let pod_name = &pod.metadata.name;
-        let namespace = pod.metadata.namespace.as_deref().unwrap_or("default");
+        let namespace = pod_namespace(pod);
 
         // Guard: if the pod's containers are already running, skip the start.
         // This prevents duplicate container creation when sync_pod is called
         // multiple times in rapid succession (e.g., watch feedback loops).
-        if self.is_pod_running(pod_name).await.unwrap_or(false) {
+        if self
+            .is_pod_running(namespace, pod_name)
+            .await
+            .unwrap_or(false)
+        {
             debug!(
                 "Pod {}/{} containers already running, skipping start",
                 namespace, pod_name
@@ -1650,7 +1662,10 @@ impl ContainerRuntime {
                 all: true,
                 filters: {
                     let mut f = std::collections::HashMap::new();
-                    f.insert("name".to_string(), vec![format!("^/{}_", pod_name)]);
+                    f.insert(
+                        "name".to_string(),
+                        vec![format!("^/{}_", pod_container_prefix(namespace, pod_name))],
+                    );
                     f.insert(
                         "status".to_string(),
                         vec![
@@ -1667,9 +1682,13 @@ impl ContainerRuntime {
             // Remove old containers in parallel for faster cleanup
             let remove_futures: Vec<_> = containers
                 .iter()
+                .filter(|c| c.belongs_to_pod(namespace, pod_name))
                 .filter_map(|c| c.id.as_ref())
                 .map(|id| {
-                    debug!("Removing old container {} for pod {}", id, pod_name);
+                    debug!(
+                        "Removing old container {} for pod {}/{}",
+                        id, namespace, pod_name
+                    );
                     self.backend
                         .remove_container(id, RemoveContainerOptions { force: true })
                 })
@@ -1697,7 +1716,7 @@ impl ContainerRuntime {
         // Docker Desktop uses virtiofs which may cache writes. Instead of a global
         // sync (which flushes ALL filesystems), we sync_data just the pod's volume dir.
         {
-            let pod_vol_dir = format!("{}/{}", self.volumes_base_path, pod_name);
+            let pod_vol_dir = self.pod_volume_dir(namespace, pod_name);
             if let Ok(dir) = std::fs::File::open(&pod_vol_dir) {
                 let _ = dir.sync_all();
             }
@@ -1898,7 +1917,7 @@ impl ContainerRuntime {
 
                         // Wait for init container to complete
                         match self
-                            .wait_for_container_completion(pod_name, &container.name)
+                            .wait_for_container_completion(namespace, pod_name, &container.name)
                             .await
                         {
                             Ok(()) => {
@@ -1931,7 +1950,8 @@ impl ContainerRuntime {
                                         container.name, attempt, backoff, e
                                     );
                                     // Remove the failed container before retrying
-                                    let full_name = format!("{}_{}", pod_name, container.name);
+                                    let full_name =
+                                        pod_container_name(namespace, pod_name, &container.name);
                                     let _ = self
                                         .backend
                                         .remove_container(
@@ -2177,7 +2197,7 @@ impl ContainerRuntime {
             raw_hostname
         };
 
-        let pod_dir = format!("{}/{}", self.volumes_base_path, pod_name);
+        let pod_dir = self.pod_volume_dir(namespace, pod_name);
         std::fs::create_dir_all(&pod_dir)
             .context("Failed to create pod directory for /etc/hosts")?;
 
@@ -2248,7 +2268,7 @@ impl ContainerRuntime {
     /// be joined, and recreating it after an image pull is cheap compared to a
     /// pod that never starts.
     async fn ensure_pause_running(&self, pod_name: &str, pod: &Pod) -> Result<()> {
-        let pause_name = format!("{}_pause", pod_name);
+        let pause_name = pod_pause_container_name(pod_namespace(pod), pod_name);
         match self.backend.inspect_container(&pause_name).await {
             Ok(info) if info.state.as_ref().and_then(|s| s.running).unwrap_or(false) => Ok(()),
             _ => {
@@ -2262,7 +2282,7 @@ impl ContainerRuntime {
     }
 
     async fn start_pause_container(&self, pod_name: &str, pod: &Pod) -> Result<String> {
-        let pause_name = format!("{}_pause", pod_name);
+        let pause_name = pod_pause_container_name(pod_namespace(pod), pod_name);
 
         // Check if pause container already exists and is running — if so, just return its IP.
         // Recreating the pause container would destroy all containers sharing its network namespace.
@@ -2502,6 +2522,7 @@ impl ContainerRuntime {
                 .map(seccomp_config)
                 .transpose()?,
             hostname: Some(pause_hostname),
+            labels: pod_container_labels(pod, "POD"),
             exposed_ports: if exposed_ports.is_empty() {
                 None
             } else {
@@ -2737,10 +2758,11 @@ impl ContainerRuntime {
     /// Wait for a container to complete (used for init containers)
     async fn wait_for_container_completion(
         &self,
+        namespace: &str,
         pod_name: &str,
         container_name: &str,
     ) -> Result<()> {
-        let full_container_name = format!("{}_{}", pod_name, container_name);
+        let full_container_name = pod_container_name(namespace, pod_name, container_name);
         let timeout = Duration::from_secs(300); // 5 minute timeout
         let start_time = std::time::Instant::now();
 
@@ -2818,10 +2840,17 @@ impl ContainerRuntime {
         Ok(paths)
     }
 
-    fn pod_certificates_dir(&self, pod_name: &str, uid: Option<&str>) -> Result<PathBuf> {
+    fn pod_certificates_dir(
+        &self,
+        namespace: &str,
+        pod_name: &str,
+        uid: Option<&str>,
+    ) -> Result<PathBuf> {
+        let pod_dir =
+            pod_container_prefix(volume_component(namespace)?, volume_component(pod_name)?);
         let mut path = Path::new(&self.volumes_base_path)
             .join(".pod-certificates")
-            .join(volume_component(pod_name)?);
+            .join(pod_dir);
         if let Some(uid) = uid {
             path.push(volume_component(uid)?);
         }
@@ -2833,6 +2862,7 @@ impl ContainerRuntime {
         pod: &Pod,
         volume: &rusternetes_common::resources::Volume,
     ) -> Result<PathBuf> {
+        let namespace = pod_namespace(pod);
         let name = volume_component(&volume.name)?;
         if volume
             .projected
@@ -2841,11 +2871,11 @@ impl ContainerRuntime {
             .any(|source| source.pod_certificate.is_some())
         {
             return Ok(self
-                .pod_certificates_dir(&pod.metadata.name, Some(&pod.metadata.uid))?
+                .pod_certificates_dir(namespace, &pod.metadata.name, Some(&pod.metadata.uid))?
                 .join(name));
         }
-        Ok(Path::new(&self.volumes_base_path)
-            .join(volume_component(&pod.metadata.name)?)
+        Ok(self
+            .pod_volume_dir_checked(namespace, &pod.metadata.name)?
             .join(name))
     }
 
@@ -3044,8 +3074,11 @@ impl ContainerRuntime {
                     };
                     let key =
                         rusternetes_storage::build_key("secrets", Some(namespace), secret_name);
-                    let volume_dir =
-                        format!("{}/{}/{}", self.volumes_base_path, pod_name, volume.name);
+                    let volume_dir = format!(
+                        "{}/{}",
+                        self.pod_volume_dir(namespace, pod_name),
+                        volume.name
+                    );
                     if let Ok(secret) = storage
                         .get::<rusternetes_common::resources::Secret>(&key)
                         .await
@@ -3127,8 +3160,11 @@ impl ContainerRuntime {
                             .get::<rusternetes_common::resources::ConfigMap>(&key)
                             .await
                         {
-                            let volume_dir =
-                                format!("{}/{}/{}", self.volumes_base_path, pod_name, volume.name);
+                            let volume_dir = format!(
+                                "{}/{}",
+                                self.pod_volume_dir(namespace, pod_name),
+                                volume.name
+                            );
                             if let Some(ref items) = cm_source.items {
                                 // Only mount the specified keys at their mapped paths
                                 for item in items {
@@ -3475,8 +3511,11 @@ impl ContainerRuntime {
                 // Resync standalone downwardAPI volumes
                 if let Some(downward_api) = &volume.downward_api {
                     if let Some(items) = &downward_api.items {
-                        let volume_dir =
-                            format!("{}/{}/{}", self.volumes_base_path, pod_name, volume.name);
+                        let volume_dir = format!(
+                            "{}/{}",
+                            self.pod_volume_dir(namespace, pod_name),
+                            volume.name
+                        );
                         for item in items {
                             let file_path = format!("{}/{}", volume_dir, item.path);
                             let value = if let Some(ref field_ref) = item.field_ref {
@@ -3619,7 +3658,7 @@ impl ContainerRuntime {
         // ensures the directory exists with mode 0o777 and idempotently re-chmods even
         // when the directory pre-exists from a prior run.
         if volume.empty_dir.is_some() {
-            let mut base = PathBuf::from(&self.volumes_base_path).join(volume_component(pod_name)?);
+            let mut base = self.pod_volume_dir_checked(namespace, pod_name)?;
             #[cfg(target_os = "linux")]
             if self.backend.manages_pod_network()
                 && volume
@@ -3629,8 +3668,10 @@ impl ContainerRuntime {
                     == Some("Memory")
             {
                 base = memory_volume_root()?
-                    .join(pod_name)
-                    .join(volume_component(namespace)?)
+                    .join(pod_container_prefix(
+                        volume_component(namespace)?,
+                        volume_component(pod_name)?,
+                    ))
                     .join(volume_component(&pod.metadata.uid)?);
             }
             let volume_dir = base
@@ -3704,7 +3745,11 @@ impl ContainerRuntime {
             let configmap_result: Result<ConfigMap, _> = storage.get(&key).await;
 
             // Create volume directory
-            let volume_dir = format!("{}/{}/{}", self.volumes_base_path, pod_name, volume.name);
+            let volume_dir = format!(
+                "{}/{}",
+                self.pod_volume_dir(namespace, pod_name),
+                volume.name
+            );
             std::fs::create_dir_all(&volume_dir)
                 .context("Failed to create ConfigMap volume directory")?;
 
@@ -3863,7 +3908,11 @@ impl ContainerRuntime {
             let secret_result: Result<Secret, _> = storage.get(&key).await;
 
             // Create volume directory
-            let volume_dir = format!("{}/{}/{}", self.volumes_base_path, pod_name, volume.name);
+            let volume_dir = format!(
+                "{}/{}",
+                self.pod_volume_dir(namespace, pod_name),
+                volume.name
+            );
             std::fs::create_dir_all(&volume_dir)
                 .context("Failed to create Secret volume directory")?;
 
@@ -4069,7 +4118,11 @@ impl ContainerRuntime {
 
         // DownwardAPI: expose pod/container metadata as files
         if let Some(downward_api) = &volume.downward_api {
-            let volume_dir = format!("{}/{}/{}", self.volumes_base_path, pod_name, volume.name);
+            let volume_dir = format!(
+                "{}/{}",
+                self.pod_volume_dir(namespace, pod_name),
+                volume.name
+            );
             std::fs::create_dir_all(&volume_dir)
                 .context("Failed to create DownwardAPI volume directory")?;
 
@@ -4552,7 +4605,11 @@ impl ContainerRuntime {
             volume.csi.is_some(),
             volume.ephemeral.is_some(),
         );
-        let volume_dir = format!("{}/{}/{}", self.volumes_base_path, pod_name, volume.name);
+        let volume_dir = format!(
+            "{}/{}",
+            self.pod_volume_dir(namespace, pod_name),
+            volume.name
+        );
         std::fs::create_dir_all(&volume_dir)
             .context("Failed to create fallback volume directory")?;
         Ok(volume_dir)
@@ -4584,8 +4641,9 @@ impl ContainerRuntime {
             driver: csi.driver.clone(),
             volume_handle: crate::csi::ephemeral_volume_handle(&pod.metadata.uid, volume_name),
             volume_dir: PathBuf::from(format!(
-                "{}/{}/{}",
-                self.volumes_base_path, pod.metadata.name, volume_name
+                "{}/{}",
+                self.pod_volume_dir(namespace, &pod.metadata.name),
+                volume_name
             )),
             read_only: csi.read_only.unwrap_or(false),
             access_type: crate::csi::AccessType::Mount {
@@ -4670,8 +4728,9 @@ impl ContainerRuntime {
             driver: csi.driver.clone(),
             volume_handle,
             volume_dir: PathBuf::from(format!(
-                "{}/{}/{}",
-                self.volumes_base_path, pod.metadata.name, volume_name
+                "{}/{}",
+                self.pod_volume_dir(pod_namespace(pod), &pod.metadata.name),
+                volume_name
             )),
             read_only: claim_read_only || csi.read_only.unwrap_or(false),
             access_type,
@@ -4829,8 +4888,8 @@ impl ContainerRuntime {
 
         // Create volume directory
         let volume_dir = format!(
-            "{}/{}/serviceaccount-token",
-            self.volumes_base_path, pod_name
+            "{}/serviceaccount-token",
+            self.pod_volume_dir(namespace, pod_name)
         );
         std::fs::create_dir_all(&volume_dir)
             .context("Failed to create ServiceAccount token volume directory")?;
@@ -4914,8 +4973,8 @@ impl ContainerRuntime {
         pod_ip: Option<&str>,
     ) -> Result<()> {
         let pod_name = &pod.metadata.name;
-        let namespace = pod.metadata.namespace.as_deref().unwrap_or("default");
-        let container_name = format!("{}_{}", pod_name, container.name);
+        let namespace = pod_namespace(pod);
+        let container_name = pod_container_name(namespace, pod_name, &container.name);
 
         let Some(_start_in_flight) =
             StartInFlight::acquire(&self.starting_containers, &container_name)
@@ -5553,15 +5612,14 @@ impl ContainerRuntime {
                         } else {
                             // Single-file projections are read-only kubelet data
                             // too. Never request relabel for user-owned subPaths.
-                            let kubelet_owned = if let Some(data_volume) =
-                                volume.filter(|v| is_data_volume(v))
-                            {
-                                Path::new(host_path)
-                                    .starts_with(self.data_volume_path(pod, data_volume)?)
-                            } else {
-                                Path::new(host_path)
-                                    .starts_with(Path::new(&self.volumes_base_path).join(pod_name))
-                            };
+                            let kubelet_owned =
+                                if let Some(data_volume) = volume.filter(|v| is_data_volume(v)) {
+                                    Path::new(host_path)
+                                        .starts_with(self.data_volume_path(pod, data_volume)?)
+                                } else {
+                                    Path::new(host_path)
+                                        .starts_with(self.pod_volume_dir(namespace, pod_name))
+                                };
                             let relabel = self.relabel_pod_volumes
                                 && (expanded_sub_path.is_none()
                                     || volume.is_some_and(is_data_volume))
@@ -5601,7 +5659,7 @@ impl ContainerRuntime {
             && !self.backend.manages_pod_network()
             && !binds.iter().any(|b| b.contains(":/etc/resolv.conf"))
         {
-            let dir = PathBuf::from(&self.volumes_base_path).join(pod_name);
+            let dir = PathBuf::from(self.pod_volume_dir(namespace, pod_name));
             let path = dir.join("resolv.conf");
             let dns = DnsConfig::for_pod(pod, &self.cluster_dns, &self.cluster_domain);
 
@@ -5647,7 +5705,7 @@ impl ContainerRuntime {
                 .as_deref()
                 .filter(|path| !path.is_empty())
                 .unwrap_or("/dev/termination-log");
-            let term_host_dir = format!("{}/{}/termination", self.volumes_base_path, pod_name);
+            let term_host_dir = format!("{}/termination", self.pod_volume_dir(namespace, pod_name));
             std::fs::create_dir_all(&term_host_dir)?;
             let term_host_file = format!("{}/{}", term_host_dir, container.name);
             // Create an empty file
@@ -5844,6 +5902,7 @@ impl ContainerRuntime {
                 None
             },
             hostname: pod_hostname,
+            labels: pod_container_labels(pod, &container.name),
             exposed_ports: if exposed_ports.is_empty() {
                 None
             } else {
@@ -5888,14 +5947,20 @@ impl ContainerRuntime {
                     Some(format!("ns:{}", netns))
                 } else {
                     // Always use pause container's network namespace
-                    Some(format!("container:{}_pause", pod_name))
+                    Some(format!(
+                        "container:{}",
+                        pod_pause_container_name(namespace, pod_name)
+                    ))
                 },
                 // Share IPC and PID namespaces with pause container (K8s pod semantics),
                 // unless the pod explicitly asks for the host namespaces.
                 ipc_mode: if host_ipc {
                     Some("host".to_string())
                 } else if !self.use_cni {
-                    Some(format!("container:{}_pause", pod_name))
+                    Some(format!(
+                        "container:{}",
+                        pod_pause_container_name(namespace, pod_name)
+                    ))
                 } else {
                     None
                 },
@@ -5907,7 +5972,10 @@ impl ContainerRuntime {
                     .and_then(|s| s.share_process_namespace)
                     .unwrap_or(false)
                 {
-                    Some(format!("container:{}_pause", pod_name))
+                    Some(format!(
+                        "container:{}",
+                        pod_pause_container_name(namespace, pod_name)
+                    ))
                 } else {
                     None
                 },
@@ -5928,7 +5996,10 @@ impl ContainerRuntime {
                 uts_mode: if host_network {
                     Some("host".to_string())
                 } else if using_container_network && self.supports_uts_container_mode {
-                    Some(format!("container:{}_pause", pod_name))
+                    Some(format!(
+                        "container:{}",
+                        pod_pause_container_name(namespace, pod_name)
+                    ))
                 } else {
                     None
                 },
@@ -6431,35 +6502,41 @@ impl ContainerRuntime {
 
     /// Stop all containers for a pod
     #[allow(dead_code)]
-    pub async fn stop_pod(&self, pod_name: &str) -> Result<()> {
-        self.clear_probe_states_for_pod(pod_name);
-        self.stop_pod_with_grace_period(None, pod_name, 30).await
+    pub async fn stop_pod(&self, namespace: &str, pod_name: &str) -> Result<()> {
+        self.clear_probe_states_for_pod(namespace, pod_name);
+        self.stop_pod_with_grace_period(namespace, pod_name, 30)
+            .await
     }
 
-    /// Stop and force-remove all containers for a pod.
-    /// Used for orphaned container cleanup where logs are no longer needed.
-    /// Containers of `pod_name` (`<pod>_<container>`), including stopped ones when
-    /// `all`. The backend `name` filter is a substring match (`db_` also matches
-    /// `mongodb_app`), so results are re-checked for an exact pod prefix.
+    /// Containers of `namespace`/`pod_name` (`<namespace>_<pod>_<container>`),
+    /// including stopped ones when `all`. The backend `name` filter is a
+    /// substring match (`default_db_` also matches `mydefault_db_app`), so
+    /// results are re-checked for an exact `(namespace, pod_name)` match.
     async fn list_pod_containers(
         &self,
+        namespace: &str,
         pod_name: &str,
         all: bool,
     ) -> Result<Vec<ContainerSummary>> {
         let mut filters = HashMap::new();
-        filters.insert("name".to_string(), vec![format!("{}_", pod_name)]);
+        filters.insert(
+            "name".to_string(),
+            vec![format!("{}_", pod_container_prefix(namespace, pod_name))],
+        );
         let mut containers = self
             .backend
             .list_containers(ListContainersOptions { all, filters })
             .await?;
-        containers.retain(|c| c.belongs_to_pod(pod_name));
+        containers.retain(|c| c.belongs_to_pod(namespace, pod_name));
         Ok(containers)
     }
 
-    pub async fn stop_and_remove_pod(&self, pod_name: &str) -> Result<()> {
-        self.clear_probe_states_for_pod(pod_name);
+    /// Stop and force-remove all containers for a pod.
+    /// Used for orphaned container cleanup where logs are no longer needed.
+    pub async fn stop_and_remove_pod(&self, namespace: &str, pod_name: &str) -> Result<()> {
+        self.clear_probe_states_for_pod(namespace, pod_name);
 
-        let containers = self.list_pod_containers(pod_name, true).await?;
+        let containers = self.list_pod_containers(namespace, pod_name, true).await?;
 
         for container in containers {
             if let Some(id) = container.id {
@@ -6473,9 +6550,11 @@ impl ContainerRuntime {
         }
 
         if self.use_cni {
-            self.teardown_orphan_networks(pod_name).await;
+            let _ = self
+                .teardown_pod_network(&format_pod_key(namespace, pod_name))
+                .await;
         }
-        self.cleanup_pod_volumes(pod_name).await?;
+        self.cleanup_pod_volumes(namespace, pod_name).await?;
         Ok(())
     }
 
@@ -6483,17 +6562,17 @@ impl ContainerRuntime {
     /// Stops the pause container last to keep the network namespace alive.
     pub async fn stop_pod_with_grace_period(
         &self,
-        namespace: Option<&str>,
+        namespace: &str,
         pod_name: &str,
         grace_period_seconds: i64,
     ) -> Result<()> {
         info!(
-            "Stopping pod: {} (grace period: {}s)",
-            pod_name, grace_period_seconds
+            "Stopping pod: {}/{} (grace period: {}s)",
+            namespace, pod_name, grace_period_seconds
         );
 
         // List all containers with this pod prefix
-        let containers = self.list_pod_containers(pod_name, true).await?;
+        let containers = self.list_pod_containers(namespace, pod_name, true).await?;
 
         // Stop app containers first, then the pause container last.
         // The pause container owns the network namespace — stopping it first
@@ -6544,33 +6623,34 @@ impl ContainerRuntime {
 
         // Teardown CNI networking if enabled
         if self.use_cni {
-            if let Some(namespace) = namespace {
-                let _ = self
-                    .teardown_pod_network(&format!("{namespace}/{pod_name}"))
-                    .await;
-            } else {
-                self.teardown_orphan_networks(pod_name).await;
-            }
+            let _ = self
+                .teardown_pod_network(&format_pod_key(namespace, pod_name))
+                .await;
         }
 
         // Clean up emptyDir volumes (but keep container data for logs)
-        self.cleanup_pod_volumes(pod_name).await?;
+        self.cleanup_pod_volumes(namespace, pod_name).await?;
 
         Ok(())
     }
 
-    /// Clean up volumes created for a pod
-    /// Clean up volumes for a pod. Called by the TerminatedPod handler
+    /// Clean up volumes created for a pod. Called by the TerminatedPod handler
     /// after all containers are stopped, and by the container GC for
     /// orphaned pods. K8s ref: pkg/kubelet/kubelet.go:2484
-    pub async fn cleanup_pod_volumes(&self, pod_name: &str) -> Result<()> {
-        self.cleanup_pod_volumes_for(pod_name, None).await
+    pub async fn cleanup_pod_volumes(&self, namespace: &str, pod_name: &str) -> Result<()> {
+        self.cleanup_pod_volumes_for(namespace, pod_name, None)
+            .await
     }
 
-    async fn cleanup_pod_volumes_for(&self, pod_name: &str, pod: Option<&Pod>) -> Result<()> {
+    async fn cleanup_pod_volumes_for(
+        &self,
+        namespace: &str,
+        pod_name: &str,
+        pod: Option<&Pod>,
+    ) -> Result<()> {
         let uid = pod.map(|pod| pod.metadata.uid.as_str());
-        self.pod_certificates.forget(pod_name, uid);
-        match std::fs::remove_dir_all(self.pod_certificates_dir(pod_name, uid)?) {
+        self.pod_certificates.forget(namespace, pod_name, uid);
+        match std::fs::remove_dir_all(self.pod_certificates_dir(namespace, pod_name, uid)?) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(e.into()),
@@ -6578,13 +6658,12 @@ impl ContainerRuntime {
 
         #[cfg(target_os = "linux")]
         if self.backend.manages_pod_network() {
-            let mut path = memory_volume_root()?.join(volume_component(pod_name)?);
+            let mut path = memory_volume_root()?.join(pod_container_prefix(
+                volume_component(namespace)?,
+                volume_component(pod_name)?,
+            ));
             if let Some(pod) = pod {
-                path = path
-                    .join(volume_component(
-                        pod.metadata.namespace.as_deref().unwrap_or("default"),
-                    )?)
-                    .join(volume_component(&pod.metadata.uid)?);
+                path = path.join(volume_component(&pod.metadata.uid)?);
             }
             match std::fs::remove_dir_all(path) {
                 Ok(()) => {}
@@ -6593,7 +6672,7 @@ impl ContainerRuntime {
             }
         }
 
-        let volume_dir = format!("{}/{}", self.volumes_base_path, pod_name);
+        let volume_dir = self.pod_volume_dir(namespace, pod_name);
 
         // CSI volumes first. If one cannot be unpublished, its mount may
         // still be live, so keep the directory and retry on the next cleanup.
@@ -6626,13 +6705,16 @@ impl ContainerRuntime {
             if let Err(e) = std::fs::remove_dir_all(&volume_dir) {
                 warn!("Failed to remove volume directory {}: {}", volume_dir, e);
             } else {
-                info!("Cleaned up volumes for pod {}", pod_name);
+                info!("Cleaned up volumes for pod {}/{}", namespace, pod_name);
             }
         }
 
         // Clean up Docker named volumes created for emptyDir volumes.
-        // These are named rusternetes-emptydir-{pod_name}-{volume_name}.
-        let prefix = format!("rusternetes-emptydir-{}-", pod_name);
+        // These are named rusternetes-emptydir-{namespace}_{pod_name}-{volume_name}.
+        let prefix = format!(
+            "rusternetes-emptydir-{}-",
+            pod_container_prefix(namespace, pod_name)
+        );
         if let Ok(volume_names) = self.backend.list_volumes().await {
             for vol_name in volume_names {
                 if vol_name.starts_with(&prefix) {
@@ -6671,9 +6753,10 @@ impl ContainerRuntime {
     /// run any probes, unlike `get_container_statuses`.
     pub async fn has_terminated_containers(&self, pod: &Pod) -> bool {
         let pod_name = &pod.metadata.name;
+        let namespace = pod_namespace(pod);
         if let Some(spec) = &pod.spec {
             for container in &spec.containers {
-                let container_name = format!("{}_{}", pod_name, container.name);
+                let container_name = pod_container_name(namespace, pod_name, &container.name);
                 match self.backend.inspect_container(&container_name).await {
                     Ok(inspect) => {
                         let state = inspect.state.unwrap_or_default();
@@ -6700,16 +6783,20 @@ impl ContainerRuntime {
     }
 
     /// Check if a pod's containers are running
-    pub async fn is_pod_running(&self, pod_name: &str) -> Result<bool> {
-        let containers = self.list_pod_containers(pod_name, false).await?;
+    pub async fn is_pod_running(&self, namespace: &str, pod_name: &str) -> Result<bool> {
+        let containers = self.list_pod_containers(namespace, pod_name, false).await?;
         // Check that at least one non-pause container is running.
         // Just the pause container running doesn't count — the app containers may have
         // failed to start (e.g., CreateContainerConfigError from subpath validation).
-        let pause_suffix = format!("{}_pause", pod_name);
+        let pause_suffix = pod_pause_container_name(namespace, pod_name);
         let has_app_container = containers.iter().any(|c| {
             c.names
                 .as_ref()
-                .map(|names| names.iter().any(|n| !n.contains(&pause_suffix)))
+                .map(|names| {
+                    names
+                        .iter()
+                        .any(|n| n.trim_start_matches('/') != pause_suffix)
+                })
                 .unwrap_or(false)
         });
         Ok(has_app_container)
@@ -6720,7 +6807,8 @@ impl ContainerRuntime {
     /// If app containers exist, all init containers must have completed successfully.
     async fn has_any_app_container(&self, pod: &Pod) -> bool {
         let pod_name = &pod.metadata.name;
-        let containers = match self.list_pod_containers(pod_name, true).await {
+        let namespace = pod_namespace(pod);
+        let containers = match self.list_pod_containers(namespace, pod_name, true).await {
             Ok(c) => c,
             Err(_) => return false,
         };
@@ -6731,11 +6819,11 @@ impl ContainerRuntime {
             .and_then(|s| s.init_containers.as_ref())
             .map(|ics| {
                 ics.iter()
-                    .map(|ic| format!("{}_{}", pod_name, ic.name))
+                    .map(|ic| pod_container_name(namespace, pod_name, &ic.name))
                     .collect()
             })
             .unwrap_or_default();
-        let pause_name = format!("{}_pause", pod_name);
+        let pause_name = pod_pause_container_name(namespace, pod_name);
 
         containers.iter().any(|c| {
             c.names
@@ -6758,10 +6846,11 @@ impl ContainerRuntime {
         }
 
         let pod_name = &pod.metadata.name;
+        let namespace = pod_namespace(pod);
         let mut statuses = Vec::new();
 
         for ic in init_containers {
-            let container_name = format!("{}_{}", pod_name, ic.name);
+            let container_name = pod_container_name(namespace, pod_name, &ic.name);
 
             let container_state_info = self.backend.inspect_container(&container_name).await;
 
@@ -7091,6 +7180,7 @@ impl ContainerRuntime {
         };
 
         let pod_name = &pod.metadata.name;
+        let namespace = pod_namespace(pod);
         let restart_on_failure = pod
             .spec
             .as_ref()
@@ -7105,7 +7195,7 @@ impl ContainerRuntime {
                 continue; // Sidecar init containers are handled separately
             }
 
-            let container_name = format!("{}_{}", pod_name, ic.name);
+            let container_name = pod_container_name(namespace, pod_name, &ic.name);
             let inspect = self.backend.inspect_container(&container_name).await;
 
             match inspect {
@@ -7162,10 +7252,11 @@ impl ContainerRuntime {
         }
 
         let pod_name = &pod.metadata.name;
+        let namespace = pod_namespace(pod);
         let mut statuses = Vec::new();
 
         for ec in ecs {
-            let container_name = format!("{}_{}", pod_name, ec.name);
+            let container_name = pod_container_name(namespace, pod_name, &ec.name);
             let status = match self.backend.inspect_container(&container_name).await {
                 Ok(inspect) => {
                     let state = inspect.state.unwrap_or_default();
@@ -7263,9 +7354,10 @@ impl ContainerRuntime {
     pub async fn get_container_statuses(&self, pod: &Pod) -> Result<Vec<ContainerStatus>> {
         let mut statuses = Vec::new();
         let pod_name = &pod.metadata.name;
+        let namespace = pod_namespace(pod);
 
         for container in &pod.spec.as_ref().unwrap().containers {
-            let container_name = format!("{}_{}", pod_name, container.name);
+            let container_name = pod_container_name(namespace, pod_name, &container.name);
 
             let status = match self.backend.inspect_container(&container_name).await {
                 Ok(inspect) => {
@@ -7368,7 +7460,10 @@ impl ContainerRuntime {
                                 .await
                                 .unwrap_or(false);
                             let success_threshold = startup_probe.success_threshold.unwrap_or(1);
-                            let key = format!("{}/{}/startup_status", pod_name, container.name);
+                            let key = format!(
+                                "{}/{}/{}/startup_status",
+                                namespace, pod_name, container.name
+                            );
                             let mut states = self.probe_states.lock().unwrap();
                             let state = states.entry(key).or_default();
                             if raw {
@@ -7419,7 +7514,10 @@ impl ContainerRuntime {
                                     .unwrap_or(false);
                                 let _failure_threshold = probe.failure_threshold.unwrap_or(3);
                                 let success_threshold = probe.success_threshold.unwrap_or(1);
-                                let key = format!("{}/{}/readiness", pod_name, container.name);
+                                let key = format!(
+                                    "{}/{}/{}/readiness",
+                                    namespace, pod_name, container.name
+                                );
                                 let mut states = self.probe_states.lock().unwrap();
                                 let state = states.entry(key).or_default();
                                 if raw {
@@ -7590,14 +7688,15 @@ impl ContainerRuntime {
     /// so that a single probe failure does not immediately trigger a restart.
     pub async fn check_liveness(&self, pod: &Pod) -> Result<bool> {
         let pod_name = &pod.metadata.name;
+        let namespace = pod_namespace(pod);
 
         for container in &pod.spec.as_ref().unwrap().containers {
-            let container_name = format!("{}_{}", pod_name, container.name);
+            let container_name = pod_container_name(namespace, pod_name, &container.name);
 
             // If a startup probe is defined, check it first.
             // Liveness probes are disabled until the startup probe succeeds.
             if let Some(startup_probe) = &container.startup_probe {
-                let startup_key = format!("{}/{}/startup", pod_name, container.name);
+                let startup_key = format!("{}/{}/{}/startup", namespace, pod_name, container.name);
                 let raw_result = self
                     .check_probe(&container_name, container, startup_probe)
                     .await
@@ -7662,7 +7761,8 @@ impl ContainerRuntime {
                 let failure_threshold = probe.failure_threshold.unwrap_or(3);
                 // For liveness probes, Kubernetes requires successThreshold=1
                 let _success_threshold = probe.success_threshold.unwrap_or(1);
-                let liveness_key = format!("{}/{}/liveness", pod_name, container.name);
+                let liveness_key =
+                    format!("{}/{}/{}/liveness", namespace, pod_name, container.name);
 
                 let needs_restart = {
                     let mut states = self.probe_states.lock().unwrap();
@@ -7742,11 +7842,11 @@ impl ContainerRuntime {
     }
 
     /// Clear all probe states for a given pod (e.g., on restart or deletion).
-    pub fn clear_probe_states_for_pod(&self, pod_name: &str) {
-        let prefix = format!("{}/", pod_name);
+    pub fn clear_probe_states_for_pod(&self, namespace: &str, pod_name: &str) {
+        let prefix = format!("{}/{}/", namespace, pod_name);
         let mut states = self.probe_states.lock().unwrap();
         states.retain(|key, _| !key.starts_with(&prefix));
-        debug!("Cleared probe states for pod {}", pod_name);
+        debug!("Cleared probe states for pod {}/{}", namespace, pod_name);
     }
 
     /// Read the termination message from a stopped container.
@@ -7768,17 +7868,19 @@ impl ContainerRuntime {
             msg_path, container_name
         );
 
-        // Extract pod_name from container_name (format: {pod_name}_{container_name})
-        let pod_name = container_name
-            .rsplitn(2, '_')
-            .last()
-            .unwrap_or(container_name);
+        // Extract pod volume dir prefix from container_name (format: {namespace}_{pod_name}_{container_name})
+        let pod_dir = if let Some((ns, pod, _)) = parse_pod_container_name(container_name) {
+            self.pod_volume_dir(ns, pod)
+        } else {
+            let pod_name = container_name
+                .rsplitn(2, '_')
+                .last()
+                .unwrap_or(container_name);
+            format!("{}/{}", self.volumes_base_path, pod_name)
+        };
 
         // Try host-side file first (bind-mounted during container creation)
-        let term_host_file = format!(
-            "{}/{}/termination/{}",
-            self.volumes_base_path, pod_name, container.name
-        );
+        let term_host_file = format!("{}/termination/{}", pod_dir, container.name);
         if std::path::Path::new(&term_host_file).exists() {
             // Host file exists — read from it (authoritative, not docker cp)
             if let Ok(content) = std::fs::read_to_string(&term_host_file) {
@@ -8278,21 +8380,10 @@ impl ContainerRuntime {
                     if resolved.is_none() {
                         if let Some(ref storage) = self.storage {
                             use rusternetes_storage::Storage;
-                            // Derive namespace from the container name (pod_name -> pod -> namespace)
-                            let pod_name_from_container = container_name
-                                .rsplitn(2, '_')
-                                .last()
-                                .unwrap_or(container_name);
-                            // Search all pods to find our pod's namespace
-                            let ns = {
-                                let prefix = rusternetes_storage::build_prefix("pods", None);
-                                storage.list::<Pod>(&prefix).await.ok().and_then(|pods| {
-                                    pods.iter()
-                                        .find(|p| p.metadata.name == pod_name_from_container)
-                                        .and_then(|p| p.metadata.namespace.clone())
-                                })
-                            };
-                            let ns = ns.as_deref().unwrap_or("default");
+                            // Derive namespace directly from the container name ({namespace}_{pod}_{container}).
+                            let ns = parse_pod_container_name(container_name)
+                                .map(|(ns, _, _)| ns)
+                                .unwrap_or("default");
 
                             // Try as a service name first
                             let svc_key =
@@ -8351,14 +8442,17 @@ impl ContainerRuntime {
                     ip
                 } else {
                     // Container uses container: network mode — get IP from the pause container.
-                    // Container names have format "{pod_name}_{container_suffix}".
-                    // Use rsplitn(2, '_') to split at the last underscore, preserving
-                    // any underscores in the pod name itself.
-                    let pod_name = container_name
-                        .rsplitn(2, '_')
-                        .last()
-                        .unwrap_or(container_name);
-                    let pause_name = format!("{}_pause", pod_name);
+                    // Container names have format "{namespace}_{pod_name}_{container_suffix}".
+                    let pause_name =
+                        if let Some((ns, pod, _)) = parse_pod_container_name(container_name) {
+                            pod_pause_container_name(ns, pod)
+                        } else {
+                            let pod_name = container_name
+                                .rsplitn(2, '_')
+                                .last()
+                                .unwrap_or(container_name);
+                            format!("{}_pause", pod_name)
+                        };
                     info!(
                         "Lifecycle HTTP handler: resolving IP from pause container {} (container: {})",
                         pause_name, container_name
@@ -8474,10 +8568,12 @@ impl ContainerRuntime {
     /// allows preStop hooks to be executed before container termination.
     pub async fn stop_pod_for(&self, pod: &Pod, grace_period_seconds: i64) -> Result<()> {
         let pod_name = &pod.metadata.name;
-        self.clear_probe_states_for_pod(pod_name);
+        let namespace = pod_namespace(pod);
+        let pod_prefix = pod_container_prefix(namespace, pod_name);
+        self.clear_probe_states_for_pod(namespace, pod_name);
         info!(
-            "Stopping pod: {} (grace period: {}s, with lifecycle hooks)",
-            pod_name, grace_period_seconds
+            "Stopping pod: {}/{} (grace period: {}s, with lifecycle hooks)",
+            namespace, pod_name, grace_period_seconds
         );
 
         // Build a map of container name -> lifecycle for preStop hook lookup
@@ -8486,7 +8582,8 @@ impl ContainerRuntime {
             for container in &spec.containers {
                 if let Some(ref lifecycle) = container.lifecycle {
                     if lifecycle.pre_stop.is_some() {
-                        let container_name = format!("{}_{}", pod_name, container.name);
+                        let container_name =
+                            pod_container_name(namespace, pod_name, &container.name);
                         lifecycle_map.insert(container_name, lifecycle.clone());
                     }
                 }
@@ -8495,7 +8592,8 @@ impl ContainerRuntime {
                 for container in init_containers {
                     if let Some(ref lifecycle) = container.lifecycle {
                         if lifecycle.pre_stop.is_some() {
-                            let container_name = format!("{}_{}", pod_name, container.name);
+                            let container_name =
+                                pod_container_name(namespace, pod_name, &container.name);
                             lifecycle_map.insert(container_name, lifecycle.clone());
                         }
                     }
@@ -8505,14 +8603,15 @@ impl ContainerRuntime {
 
         if !lifecycle_map.is_empty() {
             info!(
-                "Pod {} has preStop hooks for containers: {:?}",
+                "Pod {}/{} has preStop hooks for containers: {:?}",
+                namespace,
                 pod_name,
                 lifecycle_map.keys().collect::<Vec<_>>()
             );
         }
 
         // List all containers with this pod prefix
-        let containers = self.list_pod_containers(pod_name, true).await?;
+        let containers = self.list_pod_containers(namespace, pod_name, true).await?;
 
         // First pass: execute preStop hooks on all running containers.
         // We must run ALL preStop hooks before stopping ANY containers, because
@@ -8558,7 +8657,7 @@ impl ContainerRuntime {
             }
             let lifecycle = lifecycle_map.get(&container_name).or_else(|| {
                 lifecycle_map.iter().find_map(|(key, val)| {
-                    if container_name.ends_with(&key[pod_name.len()..]) {
+                    if container_name.ends_with(&key[pod_prefix.len()..]) {
                         Some(val)
                     } else {
                         None
@@ -8567,9 +8666,9 @@ impl ContainerRuntime {
             });
             if let Some(lifecycle) = lifecycle {
                 if let Some(ref pre_stop) = lifecycle.pre_stop {
-                    // Derive the K8s container name (strip `{pod_name}_` prefix).
+                    // Derive the K8s container name (strip `{namespace}_{pod_name}_` prefix).
                     let k8s_name = container_name
-                        .strip_prefix(&format!("{}_", pod_name))
+                        .strip_prefix(&format!("{}_", pod_prefix))
                         .unwrap_or(&container_name);
                     let spec_container = spec_containers
                         .get(k8s_name)
@@ -8650,7 +8749,7 @@ impl ContainerRuntime {
         // K8s ref: pkg/kubelet/kuberuntime/kuberuntime_container.go —
         //   killContainersWithSyncResult stops app containers first, then
         //   StopPodSandbox tears down the sandbox (pause) container.
-        let pause_suffix = format!("{}_pause", pod_name);
+        let pause_suffix = pod_pause_container_name(namespace, pod_name);
         let mut pause_container_id: Option<String> = None;
 
         for container in &containers {
@@ -8702,7 +8801,8 @@ impl ContainerRuntime {
         // Keep CRI emptyDirs across sandbox restarts and keep the termination
         // files for completed pods. Orphan cleanup handles force deletion.
         if !self.backend.manages_pod_network() || pod.metadata.deletion_timestamp.is_some() {
-            self.cleanup_pod_volumes_for(pod_name, Some(pod)).await?;
+            self.cleanup_pod_volumes_for(namespace, pod_name, Some(pod))
+                .await?;
         }
 
         Ok(())
@@ -8758,7 +8858,11 @@ impl ContainerRuntime {
         };
 
         for volume in volumes {
-            let volume_dir = format!("{}/{}/{}", self.volumes_base_path, pod_name, volume.name);
+            let volume_dir = format!(
+                "{}/{}",
+                self.pod_volume_dir(namespace, pod_name),
+                volume.name
+            );
 
             // Refresh Secret volumes
             if let Some(secret_source) = &volume.secret {
@@ -8925,7 +9029,7 @@ impl ContainerRuntime {
 
         // Fallback to Docker/Podman network inspection
         // Look specifically for the pause container which owns the network namespace
-        let pause_name = format!("{}_pause", pod_name);
+        let pause_name = pod_pause_container_name(namespace, pod_name);
         let mut filters = HashMap::new();
         filters.insert("name".to_string(), vec![pause_name.clone()]);
 
@@ -8935,7 +9039,7 @@ impl ContainerRuntime {
         };
 
         let mut containers = self.backend.list_containers(options).await?;
-        // Substring filter: `db_pause` also matches `mongodb_pause`.
+        // Substring filter: `default_db_pause` also matches `mydefault_db_pause`.
         containers.retain(|c| {
             c.names
                 .iter()
@@ -8945,7 +9049,7 @@ impl ContainerRuntime {
 
         // If no pause container, try any container matching the pod name
         if containers.is_empty() {
-            containers = self.list_pod_containers(pod_name, false).await?;
+            containers = self.list_pod_containers(namespace, pod_name, false).await?;
         }
 
         // Get the IP from the pause container (or first matching)
@@ -9269,23 +9373,23 @@ impl ContainerRuntime {
 
         let containers = self.backend.list_containers(options).await?;
 
-        let mut pod_names = std::collections::HashSet::new();
+        let mut pod_keys = std::collections::HashSet::new();
         for container in containers {
             if let Some(names) = container.names {
                 for name in names {
-                    // Container names are in format: /{pod_name}_{container_name}
-                    let name = name.trim_start_matches('/');
-                    if let Some(pod_name) = name.split('_').next() {
-                        // Skip Rusternetes control plane containers
-                        if !pod_name.starts_with("rusternetes-") {
-                            pod_names.insert(pod_name.to_string());
-                        }
+                    // Container names are in format: /{namespace}_{pod_name}_{container_name}
+                    let clean = name.trim_start_matches('/');
+                    if clean.starts_with("rusternetes-") {
+                        continue;
+                    }
+                    if let Some((ns, pod_name, _)) = parse_pod_container_name(clean) {
+                        pod_keys.insert(format_pod_key(ns, pod_name));
                     }
                 }
             }
         }
 
-        Ok(pod_names.into_iter().collect())
+        Ok(pod_keys.into_iter().collect())
     }
 
     /// Container garbage collector — removes dead containers to prevent buildup.
@@ -9295,6 +9399,7 @@ impl ContainerRuntime {
     /// - Removes orphaned pause containers with no running app containers
     /// - Removes stale "created" containers older than 5 minutes
     ///
+    /// `existing_pods` contains canonical `"{namespace}/{pod_name}"` keys.
     /// K8s ref: pkg/kubelet/kuberuntime/kuberuntime_gc.go — evictContainers
     /// Returns the number of containers removed.
     pub async fn garbage_collect_containers(
@@ -9307,7 +9412,8 @@ impl ContainerRuntime {
             .list_containers(ListContainersOptions::all_managed())
             .await?;
 
-        // Group exited containers by pod name, track which pods have running containers
+        // Group exited containers by canonical pod key ("namespace/name"),
+        // track which pods have running containers
         let mut exited_by_pod: HashMap<String, Vec<(String, i64)>> = HashMap::new();
         let mut pods_with_running: std::collections::HashSet<String> =
             std::collections::HashSet::new();
@@ -9328,10 +9434,10 @@ impl ContainerRuntime {
                 continue;
             }
 
-            let pod_name = match name.split('_').next() {
-                Some(p) => p.to_string(),
-                None => continue,
+            let Some((ns, pod_name, _)) = parse_pod_container_name(name) else {
+                continue;
             };
+            let pod_key_str = format_pod_key(ns, pod_name);
 
             let state = container.state.as_deref().unwrap_or("");
             let container_id = match &container.id {
@@ -9342,11 +9448,11 @@ impl ContainerRuntime {
 
             match state {
                 "running" => {
-                    pods_with_running.insert(pod_name);
+                    pods_with_running.insert(pod_key_str);
                 }
                 "exited" | "dead" | "stopped" => {
                     exited_by_pod
-                        .entry(pod_name)
+                        .entry(pod_key_str)
                         .or_default()
                         .push((container_id, created));
                 }
@@ -9366,10 +9472,10 @@ impl ContainerRuntime {
         // 1. Remove exited containers.
         // K8s ref: evictContainers — for deleted pods (allSourcesReady), remove ALL.
         // For existing pods, keep at most MaxPerPodContainerCount (default 1).
-        for (pod_name, mut exited) in exited_by_pod {
+        for (pod_key_str, mut exited) in exited_by_pod {
             // Removing a CRI sandbox also removes its containers. Keep all
             // attempts available for logs while the Pod still exists.
-            if self.backend.manages_pod_network() && existing_pods.contains(&pod_name) {
+            if self.backend.manages_pod_network() && existing_pods.contains(&pod_key_str) {
                 continue;
             }
             // Sort by created time descending — keep the newest
@@ -9377,7 +9483,7 @@ impl ContainerRuntime {
 
             // For pods still in etcd, keep 1 dead container for log access.
             // For deleted pods, remove ALL dead containers.
-            let keep_count = if existing_pods.contains(&pod_name) {
+            let keep_count = if existing_pods.contains(&pod_key_str) {
                 1
             } else {
                 0
@@ -9396,7 +9502,7 @@ impl ContainerRuntime {
 
             // If the pod has no running containers, remove the last dead one too
             // and clean up the pause container (orphaned sandbox)
-            if !pods_with_running.contains(&pod_name) {
+            if !pods_with_running.contains(&pod_key_str) {
                 for (container_id, _) in exited.iter().take(1) {
                     let opts = RemoveContainerOptions { force: true };
                     if self
@@ -9408,23 +9514,25 @@ impl ContainerRuntime {
                         removed += 1;
                     }
                 }
-                // Remove orphaned pause container
-                let pause_name = format!("{}_pause", pod_name);
-                let _ = self
-                    .backend
-                    .stop_container(&pause_name, StopContainerOptions { t: 0 })
-                    .await;
-                let opts = RemoveContainerOptions { force: true };
-                if self
-                    .backend
-                    .remove_container(&pause_name, opts)
-                    .await
-                    .is_ok()
-                {
-                    removed += 1;
+                if let Some((ns, pod_name)) = parse_pod_key(&pod_key_str) {
+                    // Remove orphaned pause container
+                    let pause_name = pod_pause_container_name(ns, pod_name);
+                    let _ = self
+                        .backend
+                        .stop_container(&pause_name, StopContainerOptions { t: 0 })
+                        .await;
+                    let opts = RemoveContainerOptions { force: true };
+                    if self
+                        .backend
+                        .remove_container(&pause_name, opts)
+                        .await
+                        .is_ok()
+                    {
+                        removed += 1;
+                    }
+                    // Clean up volumes
+                    let _ = self.cleanup_pod_volumes(ns, pod_name).await;
                 }
-                // Clean up volumes
-                let _ = self.cleanup_pod_volumes(&pod_name).await;
             }
         }
 
@@ -9444,9 +9552,9 @@ impl ContainerRuntime {
         Ok(removed)
     }
 
-    /// List all pods with containers in Docker, including exited/stopped.
-    /// Used by orphan cleanup to find and remove stopped containers from
-    /// pods that have been deleted from storage.
+    /// List all pods (`"{namespace}/{pod_name}"`) with containers in Docker,
+    /// including exited/stopped. Used by orphan cleanup to find and remove
+    /// stopped containers from pods that have been deleted from storage.
     pub async fn list_all_pods(&self) -> Result<Vec<String>> {
         // Only containers this kubelet created: callers remove every pod in the
         // result that has no Pod object, and a shared Docker daemon also runs
@@ -9456,27 +9564,32 @@ impl ContainerRuntime {
             .list_containers(ListContainersOptions::all_managed())
             .await?;
 
-        let mut pod_names = std::collections::HashSet::new();
+        let mut pod_keys = std::collections::HashSet::new();
         for container in containers {
             if let Some(names) = container.names {
                 for name in names {
-                    let name = name.trim_start_matches('/');
-                    if let Some(pod_name) = name.split('_').next() {
-                        if !pod_name.starts_with("rusternetes-") {
-                            pod_names.insert(pod_name.to_string());
-                        }
+                    let clean = name.trim_start_matches('/');
+                    if clean.starts_with("rusternetes-") {
+                        continue;
+                    }
+                    if let Some((ns, pod_name, _)) = parse_pod_container_name(clean) {
+                        pod_keys.insert(format_pod_key(ns, pod_name));
                     }
                 }
             }
         }
 
-        Ok(pod_names.into_iter().collect())
+        Ok(pod_keys.into_iter().collect())
     }
 
     /// Get the age of a pod's pause container (time since creation).
     /// Returns Duration::ZERO if the container can't be found.
-    pub async fn get_container_age(&self, pod_name: &str) -> Result<std::time::Duration> {
-        let pause_name = format!("{}_pause", pod_name);
+    pub async fn get_container_age(
+        &self,
+        namespace: &str,
+        pod_name: &str,
+    ) -> Result<std::time::Duration> {
+        let pause_name = pod_pause_container_name(namespace, pod_name);
         match self.backend.inspect_container(&pause_name).await {
             Ok(info) => {
                 if let Some(state) = info.state {
@@ -9517,19 +9630,20 @@ impl ContainerRuntime {
             }
         };
 
-        // Match containers to pods by name prefix ({pod_name}_{container_name})
+        // Match containers to pods by canonical key ({namespace}/{pod_name})
         // Skip pause containers — they have minimal resource usage
+        let pod_key_set: std::collections::HashSet<&str> =
+            pod_names.iter().map(String::as_str).collect();
         let node_containers: Vec<_> = containers
             .iter()
             .filter(|c| {
                 if let Some(names) = &c.names {
                     for name in names {
-                        let clean = name.trim_start_matches('/');
-                        if clean.ends_with("_pause") {
-                            return false;
-                        }
-                        for pod_name in pod_names {
-                            if clean.starts_with(pod_name) {
+                        if let Some((ns, pod_name, container)) = parse_pod_container_name(name) {
+                            if container == "pause" {
+                                return false;
+                            }
+                            if pod_key_set.contains(format_pod_key(ns, pod_name).as_str()) {
                                 return true;
                             }
                         }
@@ -9778,6 +9892,25 @@ fn pod_network_ready(netns: Option<String>, namespace: &str, pod_name: &str) -> 
             namespace, pod_name
         )
     })
+}
+
+/// Standard Kubernetes metadata labels for a pod container.
+fn pod_container_labels(pod: &Pod, container_name: &str) -> HashMap<String, String> {
+    let mut labels = HashMap::from([
+        (
+            K8S_POD_NAMESPACE_LABEL.to_string(),
+            pod_namespace(pod).to_string(),
+        ),
+        (K8S_POD_NAME_LABEL.to_string(), pod.metadata.name.clone()),
+        (
+            K8S_CONTAINER_NAME_LABEL.to_string(),
+            container_name.to_string(),
+        ),
+    ]);
+    if !pod.metadata.uid.is_empty() {
+        labels.insert(K8S_POD_UID_LABEL.to_string(), pod.metadata.uid.clone());
+    }
+    labels
 }
 
 /// `namespace/name`: what a pod's network is kept as.
@@ -13394,7 +13527,7 @@ mod backend_tests {
             }
         }))
         .unwrap();
-        let mounted = dir.path().join("projected-test/ca");
+        let mounted = dir.path().join("demo_projected-test/ca");
 
         let error = runtime.start_pod(&pod).await.unwrap_err();
 
@@ -13487,7 +13620,9 @@ mod backend_tests {
             )
             .await
             .unwrap();
-        let mounted = dir.path().join(".pod-certificates/identity/pod-uid/tls");
+        let mounted = dir
+            .path()
+            .join(".pod-certificates/demo_identity/pod-uid/tls");
 
         for _ in 0..2 {
             let error = runtime.start_pod(&pod).await.unwrap_err();
@@ -13566,7 +13701,7 @@ mod backend_tests {
             assert_eq!(root.permissions().mode() & 0o777, 0o700);
         }
         let state = backend.state.lock().unwrap();
-        let config = &state.containers["identity_app"].config;
+        let config = &state.containers["demo_identity_app"].config;
         let binds = config.host_config.as_ref().unwrap().binds.as_ref().unwrap();
         assert!(binds.contains(&format!("{}:/tls:ro,z", mounted.display())));
         assert!(binds
@@ -13612,10 +13747,10 @@ mod backend_tests {
             .unwrap();
         assert_eq!(runtime.existing_volume_paths(&pod).await.unwrap(), paths);
 
-        assert!(!dir.path().join("image-test/artifact").exists());
+        assert!(!dir.path().join("default_image-test/artifact").exists());
         let state = backend.state.lock().unwrap();
         assert_eq!(state.pulls, [image]);
-        let mounts = state.containers["image-test_app"]
+        let mounts = state.containers["default_image-test_app"]
             .config
             .host_config
             .as_ref()
@@ -13709,7 +13844,7 @@ mod backend_tests {
         }))
         .unwrap();
         let paths = runtime.create_pod_volumes(&pod).await.unwrap();
-        let sockets = dir.path().join(name).join("sockets");
+        let sockets = dir.path().join(format!("default_{name}")).join("sockets");
         assert_eq!(paths["sockets"], sockets.to_string_lossy());
         assert!(
             backend.calls().contains(&format!(
@@ -13729,7 +13864,7 @@ mod backend_tests {
         {
             let state = backend.state.lock().unwrap();
             for c in ["server", "account"] {
-                let host = state.containers[&format!("{name}_{c}")]
+                let host = state.containers[&format!("default_{name}_{c}")]
                     .config
                     .host_config
                     .clone()
@@ -13748,11 +13883,11 @@ mod backend_tests {
                 );
             }
         }
-        runtime.cleanup_pod_volumes(name).await.unwrap();
+        runtime.cleanup_pod_volumes("default", name).await.unwrap();
         assert!(
             backend.calls().contains(&format!(
                 "unmount-memory {}",
-                dir.path().join(name).display()
+                dir.path().join(format!("default_{name}")).display()
             )),
             "{:?}",
             backend.calls()
@@ -13798,7 +13933,7 @@ mod backend_tests {
             .unwrap();
         {
             let state = backend.state.lock().unwrap();
-            let host = state.containers[&format!("{name}_app")]
+            let host = state.containers[&format!("default_{name}_app")]
                 .config
                 .host_config
                 .as_ref()
@@ -13806,14 +13941,14 @@ mod backend_tests {
             assert!(host.tmpfs.is_none());
             let binds = host.binds.as_ref().unwrap();
             assert!(binds.contains(&format!("{}:/cache:z", memory.display())));
-            let hosts = dir.path().join(&name).join("hosts");
+            let hosts = dir.path().join(format!("default_{name}")).join("hosts");
             assert!(binds.contains(&format!("{}:/etc/hosts:z", hosts.display())));
             let text = std::fs::read_to_string(hosts).unwrap();
             assert!(text.starts_with("# Kubernetes-managed hosts file.\n"));
             assert!(text.contains(&format!("10.0.0.2\t{name}\n")));
             assert!(text.contains("10.1.2.3\textra\n"));
         }
-        runtime.cleanup_pod_volumes(&name).await.unwrap();
+        runtime.cleanup_pod_volumes("default", &name).await.unwrap();
         assert!(!memory.exists());
     }
 
@@ -13900,7 +14035,7 @@ mod backend_tests {
         assert_eq!(prior_contents, "test");
         assert_eq!(std::fs::read(root.join("nested/key")).unwrap(), b"rotated");
         let state = backend.state.lock().unwrap();
-        let config = &state.containers["web_app"].config;
+        let config = &state.containers["default_web_app"].config;
         assert_eq!(config.user.as_deref(), Some("1000650000"));
         assert!(config.supplemental_groups.contains(&i64::from(group)));
         let binds = config.host_config.as_ref().unwrap().binds.as_ref().unwrap();
@@ -13954,7 +14089,7 @@ mod backend_tests {
             .await
             .unwrap();
 
-        let expected_resolv = docker_vols.path().join("web/resolv.conf");
+        let expected_resolv = docker_vols.path().join("demo_web/resolv.conf");
         assert_eq!(
             std::fs::read_to_string(&expected_resolv).unwrap(),
             "nameserver 10.96.0.10\n\
@@ -13963,7 +14098,7 @@ mod backend_tests {
         );
         {
             let st = docker.state.lock().unwrap();
-            let pause_hc = st.containers["web_pause"]
+            let pause_hc = st.containers["demo_web_pause"]
                 .config
                 .host_config
                 .as_ref()
@@ -13975,7 +14110,7 @@ mod backend_tests {
             assert!(pause_hc.dns_search.is_none());
             assert!(pause_hc.dns_options.is_none());
 
-            let app_binds = st.containers["web_app"]
+            let app_binds = st.containers["demo_web_app"]
                 .config
                 .host_config
                 .as_ref()
@@ -14017,13 +14152,13 @@ mod backend_tests {
             .await
             .unwrap();
 
-        let custom_resolv = podman_vols.path().join("custom/resolv.conf");
+        let custom_resolv = podman_vols.path().join("demo_custom/resolv.conf");
         assert_eq!(
             std::fs::read_to_string(&custom_resolv).unwrap(),
             "nameserver 192.0.2.53\nsearch edge.local\noptions ndots:2\n"
         );
         let st = podman.state.lock().unwrap();
-        let app_binds = st.containers["custom_app"]
+        let app_binds = st.containers["demo_custom_app"]
             .config
             .host_config
             .as_ref()
@@ -14043,26 +14178,26 @@ mod backend_tests {
     #[tokio::test]
     async fn pod_with_only_pause_running_is_not_running() {
         let backend = Arc::new(FakeBackend::new("fake"));
-        backend.add("web_pause", "running", 1);
-        backend.add("web_app", "exited", 1);
+        backend.add("default_web_pause", "running", 1);
+        backend.add("default_web_app", "exited", 1);
         let (runtime, _v) = runtime_with(backend.clone()).await;
-        assert!(!runtime.is_pod_running("web").await.unwrap());
+        assert!(!runtime.is_pod_running("default", "web").await.unwrap());
 
-        backend.add("web_app", "running", 2);
-        assert!(runtime.is_pod_running("web").await.unwrap());
+        backend.add("default_web_app", "running", 2);
+        assert!(runtime.is_pod_running("default", "web").await.unwrap());
     }
 
     #[tokio::test]
     async fn stop_pod_stops_app_containers_before_pause() {
         let backend = Arc::new(FakeBackend::new("fake"));
-        backend.add("web_pause", "running", 1);
-        backend.add("web_app", "running", 1);
-        backend.add("web_sidecar", "running", 1);
-        backend.add("other_app", "running", 1);
+        backend.add("default_web_pause", "running", 1);
+        backend.add("default_web_app", "running", 1);
+        backend.add("default_web_sidecar", "running", 1);
+        backend.add("default_other_app", "running", 1);
         let (runtime, _v) = runtime_with(backend.clone()).await;
 
         runtime
-            .stop_pod_with_grace_period(None, "web", 5)
+            .stop_pod_with_grace_period("default", "web", 5)
             .await
             .unwrap();
 
@@ -14072,7 +14207,7 @@ mod backend_tests {
             .filter(|c| c.starts_with("stop "))
             .collect();
         assert_eq!(stops.len(), 3, "{stops:?}");
-        assert_eq!(stops.last().unwrap(), "stop web_pause");
+        assert_eq!(stops.last().unwrap(), "stop default_web_pause");
         // Stopped containers are kept for log access.
         assert_eq!(backend.names().len(), 4);
     }
@@ -14080,18 +14215,21 @@ mod backend_tests {
     #[tokio::test]
     async fn gc_removes_dead_containers_of_deleted_pods_and_keeps_newest_for_live_pods() {
         let backend = Arc::new(FakeBackend::new("fake"));
-        backend.add("gone_pause", "exited", 1);
-        backend.add("gone_app", "exited", 1);
-        backend.add("kept_app", "running", 1);
-        backend.add("kept_old", "exited", 1);
-        backend.add("kept_newer", "exited", 2);
+        backend.add("default_gone_pause", "exited", 1);
+        backend.add("default_gone_app", "exited", 1);
+        backend.add("default_kept_app", "running", 1);
+        backend.add("default_kept_old", "exited", 1);
+        backend.add("default_kept_newer", "exited", 2);
         let (runtime, _v) = runtime_with(backend.clone()).await;
 
-        let existing: HashSet<String> = ["kept".to_string()].into_iter().collect();
+        let existing: HashSet<String> = ["default/kept".to_string()].into_iter().collect();
         let removed = runtime.garbage_collect_containers(&existing).await.unwrap();
 
         assert_eq!(removed, 3);
-        assert_eq!(backend.names(), vec!["kept_app", "kept_newer"]);
+        assert_eq!(
+            backend.names(),
+            vec!["default_kept_app", "default_kept_newer"]
+        );
     }
 
     /// The Docker daemon is shared with other workloads (Compose stacks, buildx
@@ -14100,14 +14238,14 @@ mod backend_tests {
     #[tokio::test]
     async fn gc_and_orphan_detection_ignore_containers_the_kubelet_did_not_create() {
         let backend = Arc::new(FakeBackend::new("fake"));
-        backend.add("gone_app", "exited", 1);
+        backend.add("default_gone_app", "exited", 1);
         backend.add_unmanaged("buildx_buildkit_builder0", "running", 1);
         backend.add_unmanaged("myproject_db_1", "exited", 1);
         backend.add_unmanaged("grafana", "exited", 1);
         backend.add_unmanaged("stuck", "created", 1);
         let (runtime, _v) = runtime_with(backend.clone()).await;
 
-        assert_eq!(runtime.list_all_pods().await.unwrap(), vec!["gone"]);
+        assert_eq!(runtime.list_all_pods().await.unwrap(), vec!["default/gone"]);
 
         let removed = runtime
             .garbage_collect_containers(&HashSet::new())
@@ -14126,32 +14264,43 @@ mod backend_tests {
         );
     }
 
-    /// Docker's `name` filter matches substrings: `db_` also matches
-    /// `mongodb_app`. Removing pod `db` must leave pod `mongodb` alone.
+    /// Docker's `name` filter matches substrings: `default_db_` also matches
+    /// `mydefault_db_app`. Removing pod `default/db` must leave `default/mongodb`
+    /// and `other/db` alone.
     #[tokio::test]
     async fn stop_and_remove_pod_only_touches_that_pods_containers() {
         let backend = Arc::new(FakeBackend::new("fake"));
-        backend.add("db_pause", "running", 1);
-        backend.add("db_app", "running", 1);
-        backend.add("mongodb_pause", "running", 1);
-        backend.add("mongodb_app", "running", 1);
+        backend.add("default_db_pause", "running", 1);
+        backend.add("default_db_app", "running", 1);
+        backend.add("default_mongodb_pause", "running", 1);
+        backend.add("default_mongodb_app", "running", 1);
+        backend.add("other_db_pause", "running", 1);
+        backend.add("other_db_app", "running", 1);
         let (runtime, _v) = runtime_with(backend.clone()).await;
 
-        runtime.stop_and_remove_pod("db").await.unwrap();
+        runtime.stop_and_remove_pod("default", "db").await.unwrap();
 
-        assert_eq!(backend.names(), vec!["mongodb_app", "mongodb_pause"]);
+        assert_eq!(
+            backend.names(),
+            vec![
+                "default_mongodb_app",
+                "default_mongodb_pause",
+                "other_db_app",
+                "other_db_pause"
+            ]
+        );
     }
 
     #[tokio::test]
     async fn is_pod_running_ignores_pods_whose_name_ends_with_it() {
         let backend = Arc::new(FakeBackend::new("fake"));
-        backend.add("db_pause", "running", 1);
-        backend.add("mongodb_pause", "running", 1);
-        backend.add("mongodb_app", "running", 1);
+        backend.add("default_db_pause", "running", 1);
+        backend.add("default_mongodb_pause", "running", 1);
+        backend.add("default_mongodb_app", "running", 1);
         let (runtime, _v) = runtime_with(backend.clone()).await;
 
-        assert!(!runtime.is_pod_running("db").await.unwrap());
-        assert!(runtime.is_pod_running("mongodb").await.unwrap());
+        assert!(!runtime.is_pod_running("default", "db").await.unwrap());
+        assert!(runtime.is_pod_running("default", "mongodb").await.unwrap());
     }
 
     #[tokio::test]
@@ -14283,9 +14432,9 @@ mod backend_tests {
         assert!(backend
             .calls()
             .iter()
-            .any(|call| call == "create multus-pod_pause"));
+            .any(|call| call == "create telco_multus-pod_pause"));
         let state = backend.state.lock().unwrap();
-        let sandbox = state.containers["multus-pod_pause"]
+        let sandbox = state.containers["telco_multus-pod_pause"]
             .config
             .sandbox
             .as_ref()
@@ -14548,7 +14697,7 @@ mod backend_tests {
             .unwrap();
 
         let state = backend.state.lock().unwrap();
-        let binds = state.containers["empty-subpath-pod_app"]
+        let binds = state.containers["default_empty-subpath-pod_app"]
             .config
             .host_config
             .as_ref()
@@ -14563,6 +14712,162 @@ mod backend_tests {
             "expected whole volume bind mount without subPath error, got binds: {:?}",
             binds
         );
+    }
+
+    #[tokio::test]
+    async fn same_name_pods_in_different_namespaces_are_isolated() {
+        use rusternetes_common::resources::Pod;
+        use serde_json::json;
+
+        let backend = Arc::new(FakeBackend::new("Docker Engine - Community Engine"));
+        let (runtime, volumes) = runtime_with(backend.clone()).await;
+
+        let make = |ns: &str, uid: &str| -> Pod {
+            serde_json::from_value(json!({
+                "apiVersion": "v1",
+                "kind": "Pod",
+                "metadata": {"name": "web", "namespace": ns, "uid": uid},
+                "spec": {
+                    "automountServiceAccountToken": false,
+                    "containers": [{
+                        "name": "app",
+                        "image": "example",
+                        "volumeMounts": [{"name": "data", "mountPath": "/data"}]
+                    }],
+                    "volumes": [{"name": "data", "emptyDir": {}}]
+                }
+            }))
+            .unwrap()
+        };
+
+        let pod_a = make("ns-a", "uid-a");
+        let pod_b = make("ns-b", "uid-b");
+
+        let paths_a = runtime.create_pod_volumes(&pod_a).await.unwrap();
+        let paths_b = runtime.create_pod_volumes(&pod_b).await.unwrap();
+        assert_ne!(paths_a["data"], paths_b["data"]);
+        std::fs::write(std::path::Path::new(&paths_a["data"]).join("owner"), "ns-a").unwrap();
+        std::fs::write(std::path::Path::new(&paths_b["data"]).join("owner"), "ns-b").unwrap();
+
+        let _ = runtime.start_pause_container("web", &pod_a).await;
+        let _ = runtime.start_pause_container("web", &pod_b).await;
+        runtime
+            .start_container(
+                &pod_a,
+                &pod_a.spec.as_ref().unwrap().containers[0],
+                &paths_a,
+                None,
+                None,
+                Some("10.0.0.1"),
+            )
+            .await
+            .unwrap();
+        runtime
+            .start_container(
+                &pod_b,
+                &pod_b.spec.as_ref().unwrap().containers[0],
+                &paths_b,
+                None,
+                None,
+                Some("10.0.0.2"),
+            )
+            .await
+            .unwrap();
+
+        // Both pods have distinct containers, pause sandboxes, K8s labels, hosts, and resolv.conf.
+        assert!(runtime.is_pod_running("ns-a", "web").await.unwrap());
+        assert!(runtime.is_pod_running("ns-b", "web").await.unwrap());
+        let mut all_pods = runtime.list_all_pods().await.unwrap();
+        all_pods.sort();
+        assert_eq!(all_pods, vec!["ns-a/web", "ns-b/web"]);
+
+        {
+            let st = backend.state.lock().unwrap();
+            let a_cfg = &st.containers["ns-a_web_app"].config;
+            let b_cfg = &st.containers["ns-b_web_app"].config;
+            assert_eq!(
+                a_cfg
+                    .labels
+                    .get("io.kubernetes.pod.namespace")
+                    .map(String::as_str),
+                Some("ns-a")
+            );
+            assert_eq!(
+                a_cfg
+                    .labels
+                    .get("io.kubernetes.pod.uid")
+                    .map(String::as_str),
+                Some("uid-a")
+            );
+            assert_eq!(
+                b_cfg
+                    .labels
+                    .get("io.kubernetes.pod.namespace")
+                    .map(String::as_str),
+                Some("ns-b")
+            );
+            assert_eq!(
+                b_cfg
+                    .labels
+                    .get("io.kubernetes.pod.uid")
+                    .map(String::as_str),
+                Some("uid-b")
+            );
+            assert_eq!(
+                a_cfg.host_config.as_ref().unwrap().network_mode.as_deref(),
+                Some("container:ns-a_web_pause")
+            );
+            assert_eq!(
+                b_cfg.host_config.as_ref().unwrap().network_mode.as_deref(),
+                Some("container:ns-b_web_pause")
+            );
+        }
+
+        // Probe states are isolated per namespace/pod.
+        {
+            let mut states = runtime.probe_states.lock().unwrap();
+            states.insert(
+                "ns-a/web/app/readiness".to_string(),
+                super::ProbeState {
+                    consecutive_successes: 3,
+                    consecutive_failures: 0,
+                },
+            );
+            states.insert(
+                "ns-b/web/app/readiness".to_string(),
+                super::ProbeState {
+                    consecutive_successes: 1,
+                    consecutive_failures: 0,
+                },
+            );
+        }
+
+        // Removing ns-b/web leaves ns-a/web's containers, volumes, hosts, and probes intact.
+        runtime.stop_and_remove_pod("ns-b", "web").await.unwrap();
+
+        assert!(runtime.is_pod_running("ns-a", "web").await.unwrap());
+        assert!(!runtime.is_pod_running("ns-b", "web").await.unwrap());
+        assert_eq!(runtime.list_all_pods().await.unwrap(), vec!["ns-a/web"]);
+        assert_eq!(
+            std::fs::read_to_string(std::path::Path::new(&paths_a["data"]).join("owner")).unwrap(),
+            "ns-a"
+        );
+        assert!(volumes.path().join("ns-a_web/hosts").exists());
+        assert!(!volumes.path().join("ns-b_web").exists());
+        {
+            let states = runtime.probe_states.lock().unwrap();
+            assert!(states.contains_key("ns-a/web/app/readiness"));
+            assert!(!states.contains_key("ns-b/web/app/readiness"));
+        }
+
+        // GC only collects exited pods whose canonical "namespace/name" key is absent.
+        backend.add("ns-a_web_old", "exited", 1);
+        backend.add("ns-b_web_old", "exited", 1);
+        let existing: HashSet<String> = ["ns-a/web".to_string()].into_iter().collect();
+        let removed = runtime.garbage_collect_containers(&existing).await.unwrap();
+        assert_eq!(removed, 1);
+        assert!(backend.names().contains(&"ns-a_web_old".to_string()));
+        assert!(!backend.names().contains(&"ns-b_web_old".to_string()));
     }
 }
 
@@ -14681,7 +14986,7 @@ mod csi_volume_tests {
         let pod = pod(json!({"name": "data", "persistentVolumeClaim": {"claimName": "claim"}}));
 
         let paths = e.runtime.create_pod_volumes(&pod).await.unwrap();
-        let target = e.volumes.path().join("web/data/mount");
+        let target = e.volumes.path().join("ns_web/data/mount");
         assert_eq!(paths["data"], target.to_string_lossy());
         assert_eq!(ops(&e.plugin), vec!["NodeStageVolume", "NodePublishVolume"]);
         e.plugin.recorded(|r| {
@@ -14691,7 +14996,7 @@ mod csi_volume_tests {
             assert!(!r.publish[0].readonly);
         });
 
-        e.runtime.cleanup_pod_volumes("web").await.unwrap();
+        e.runtime.cleanup_pod_volumes("ns", "web").await.unwrap();
         assert_eq!(
             ops(&e.plugin),
             vec![
@@ -14701,7 +15006,7 @@ mod csi_volume_tests {
                 "NodeUnstageVolume"
             ]
         );
-        assert!(!e.volumes.path().join("web").exists());
+        assert!(!e.volumes.path().join("ns_web").exists());
     }
 
     #[tokio::test]
@@ -14720,7 +15025,7 @@ mod csi_volume_tests {
             "volumeAttributes": {"size": "1Mi"}}}));
 
         let paths = e.runtime.create_pod_volumes(&pod).await.unwrap();
-        assert!(paths["eph"].ends_with("/web/eph/mount"));
+        assert!(paths["eph"].ends_with("/ns_web/eph/mount"));
         assert_eq!(ops(&e.plugin), vec!["NodePublishVolume"]);
         e.plugin.recorded(|r| {
             let p = &r.publish[0];
@@ -14735,7 +15040,7 @@ mod csi_volume_tests {
             assert_eq!(p.volume_context["csi.storage.k8s.io/pod.uid"], "uid-1");
         });
 
-        e.runtime.cleanup_pod_volumes("web").await.unwrap();
+        e.runtime.cleanup_pod_volumes("ns", "web").await.unwrap();
         assert_eq!(
             ops(&e.plugin),
             vec!["NodePublishVolume", "NodeUnpublishVolume"]
@@ -14749,12 +15054,12 @@ mod csi_volume_tests {
         e.runtime.create_pod_volumes(&pod).await.unwrap();
         e.plugin
             .set_fail("NodeUnpublishVolume", Some(tonic::Code::Unavailable));
-        e.runtime.cleanup_pod_volumes("web").await.unwrap();
-        assert!(e.volumes.path().join("web/eph/vol_data.json").exists());
+        e.runtime.cleanup_pod_volumes("ns", "web").await.unwrap();
+        assert!(e.volumes.path().join("ns_web/eph/vol_data.json").exists());
 
         e.plugin.set_fail("NodeUnpublishVolume", None);
-        e.runtime.cleanup_pod_volumes("web").await.unwrap();
-        assert!(!e.volumes.path().join("web").exists());
+        e.runtime.cleanup_pod_volumes("ns", "web").await.unwrap();
+        assert!(!e.volumes.path().join("ns_web").exists());
     }
 
     #[tokio::test]

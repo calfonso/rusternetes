@@ -11,6 +11,9 @@ use anyhow::Result;
 use rusternetes_common::{
     kubernetes_version::NODE_VERSION,
     resources::{
+        pod::{
+            parse_pod_key, pod_container_name, pod_key, pod_namespace, pod_pause_container_name,
+        },
         ContainerState, ContainerStatus, Node, NodeAddress, NodeCondition, NodeSpec, NodeStatus,
         Pod, PodCondition, PodIP, PodStatus,
     },
@@ -427,13 +430,17 @@ impl Kubelet {
                                                 .pointer("/metadata/name")
                                                 .and_then(|v| v.as_str())
                                             {
+                                                let pod_ns = pod
+                                                    .pointer("/metadata/namespace")
+                                                    .and_then(|v| v.as_str())
+                                                    .unwrap_or("default");
                                                 let cached_pod =
                                                     serde_json::from_value::<Pod>(pod.clone()).ok();
                                                 watch_kubelet
                                                     .recently_deleted
                                                     .lock()
                                                     .unwrap()
-                                                    .insert(pod_name.to_string(), cached_pod);
+                                                    .insert(pod_key(pod_ns, pod_name), cached_pod);
                                             }
                                             if let Some((ns, name)) = parse_pod_watch_key(&key) {
                                                 watch_kubelet.ensure_pod_worker(ns, name);
@@ -1114,7 +1121,7 @@ impl Kubelet {
                     .map(|n| n == self.node_name)
                     .unwrap_or(false)
             })
-            .map(|p| p.metadata.name.clone())
+            .map(|p| pod_key(pod_namespace(p), &p.metadata.name))
             .collect();
 
         let (cpu_millicores, memory_bytes) = self.runtime.collect_node_metrics(&pod_names).await;
@@ -1252,8 +1259,10 @@ impl Kubelet {
             }
         };
 
-        let existing_pod_names: std::collections::HashSet<String> =
-            all_pods.iter().map(|p| p.metadata.name.clone()).collect();
+        let existing_pod_keys: std::collections::HashSet<String> = all_pods
+            .iter()
+            .map(|p| pod_key(pod_namespace(p), &p.metadata.name))
+            .collect();
 
         // Get all containers from Docker (including exited) so orphan cleanup
         // can remove stopped containers from deleted pods
@@ -1268,7 +1277,7 @@ impl Kubelet {
         // Find orphans — running in Docker but not in etcd
         let orphans: Vec<String> = running_pods
             .into_iter()
-            .filter(|name| !existing_pod_names.contains(name))
+            .filter(|key| !existing_pod_keys.contains(key))
             .collect();
 
         if orphans.is_empty() {
@@ -1290,7 +1299,10 @@ impl Kubelet {
             let sem = semaphore.clone();
             handles.push(tokio::spawn(async move {
                 let _permit = sem.acquire().await;
-                if let Err(e) = runtime.stop_and_remove_pod(&orphan).await {
+                let Some((ns, name)) = parse_pod_key(&orphan) else {
+                    return;
+                };
+                if let Err(e) = runtime.stop_and_remove_pod(ns, name).await {
                     warn!("Startup cleanup: failed to remove {}: {}", orphan, e);
                 } else {
                     info!("Startup cleanup: removed stale container {}", orphan);
@@ -1317,14 +1329,14 @@ impl Kubelet {
         // (container_gc method), which runs independently every 60 seconds and removes
         // exited containers. This orphan cleanup only handles containers whose pods
         // have been fully removed from etcd.
-        let existing_pod_names: std::collections::HashSet<String> = all_existing_pods
+        let existing_pod_keys: std::collections::HashSet<String> = all_existing_pods
             .iter()
-            .map(|p| p.metadata.name.clone())
+            .map(|p| pod_key(pod_namespace(p), &p.metadata.name))
             .collect();
 
-        debug!("Found {} pods in etcd", existing_pod_names.len());
+        debug!("Found {} pods in etcd", existing_pod_keys.len());
 
-        // Get all pod names from the container runtime (including exited)
+        // Get all pod keys ("namespace/name") from the container runtime (including exited)
         // so orphan cleanup removes stopped containers from deleted pods
         let running_pods = self.runtime.list_all_pods().await?;
         debug!(
@@ -1339,15 +1351,18 @@ impl Kubelet {
         //
         // IMPORTANT: In a shared Docker daemon, ALL kubelets see ALL containers.
         // We must not kill containers belonging to other nodes' pods.
-        let known_pod_names: std::collections::HashSet<String> = {
+        let known_pod_keys: std::collections::HashSet<String> = {
             let states = self.pod_states.lock().unwrap();
             states.keys().cloned().collect()
         };
-        for running_pod_name in &running_pods {
-            if existing_pod_names.contains(running_pod_name) {
+        for running_pod_key in &running_pods {
+            let Some((orphan_ns, orphan_name)) = parse_pod_key(running_pod_key) else {
+                continue;
+            };
+            if existing_pod_keys.contains(running_pod_key) {
                 continue; // Pod exists in etcd — not an orphan
             }
-            if known_pod_names.contains(running_pod_name) {
+            if known_pod_keys.contains(running_pod_key) {
                 continue; // Pod worker is still tracking this pod
             }
             // Fast path: if this pod was explicitly deleted (via watch event),
@@ -1356,7 +1371,7 @@ impl Kubelet {
                 .recently_deleted
                 .lock()
                 .unwrap()
-                .get(running_pod_name)
+                .get(running_pod_key)
                 .cloned()
                 .flatten();
             let is_recently_deleted = cached_pod.is_some()
@@ -1364,18 +1379,18 @@ impl Kubelet {
                     .recently_deleted
                     .lock()
                     .unwrap()
-                    .contains_key(running_pod_name);
+                    .contains_key(running_pod_key);
             if !is_recently_deleted {
                 // Check container age — don't kill containers younger than 30s
                 let container_age = self
                     .runtime
-                    .get_container_age(running_pod_name)
+                    .get_container_age(orphan_ns, orphan_name)
                     .await
                     .unwrap_or(std::time::Duration::from_secs(0));
                 if container_age < std::time::Duration::from_secs(30) {
                     debug!(
                         "Skipping recently started orphan {} (age {:?})",
-                        running_pod_name, container_age
+                        running_pod_key, container_age
                     );
                     continue;
                 }
@@ -1384,10 +1399,10 @@ impl Kubelet {
                 self.recently_deleted
                     .lock()
                     .unwrap()
-                    .remove(running_pod_name.as_str());
+                    .remove(running_pod_key.as_str());
                 info!(
                     "Fast-path cleanup for explicitly deleted pod {} — skipping grace period",
-                    running_pod_name
+                    running_pod_key
                 );
             }
             // Re-check etcd before cleanup — a new pod with the same name may have
@@ -1401,19 +1416,19 @@ impl Kubelet {
                     .unwrap_or_default();
                 !fresh_pods
                     .iter()
-                    .any(|p| p.metadata.name == *running_pod_name)
+                    .any(|p| pod_namespace(p) == orphan_ns && p.metadata.name == orphan_name)
             };
             if !still_orphaned {
                 debug!(
                     "Pod {} was recreated in etcd — skipping cleanup",
-                    running_pod_name
+                    running_pod_key
                 );
                 continue;
             }
 
             info!(
                 "Found orphaned pod {} - not in etcd, stopping and removing containers",
-                running_pod_name
+                running_pod_key
             );
             // Stop orphaned containers. K8s HandlePodCleanups kills orphaned
             // runtime pods with a 1-second grace period unless a container has
@@ -1437,16 +1452,16 @@ impl Kubelet {
                     1
                 };
                 if let Err(e) = self.runtime.stop_pod_for(pod, grace).await {
-                    warn!("Failed to stop orphaned pod {}: {}", running_pod_name, e);
+                    warn!("Failed to stop orphaned pod {}: {}", running_pod_key, e);
                 }
             } else {
                 // No cached spec — stop with 1s grace, no preStop hooks
                 if let Err(e) = self
                     .runtime
-                    .stop_pod_with_grace_period(None, running_pod_name, 1)
+                    .stop_pod_with_grace_period(orphan_ns, orphan_name, 1)
                     .await
                 {
-                    warn!("Failed to stop orphaned pod {}: {}", running_pod_name, e);
+                    warn!("Failed to stop orphaned pod {}: {}", running_pod_key, e);
                 }
             }
         }
@@ -1467,13 +1482,16 @@ impl Kubelet {
     ///
     /// K8s ref: pkg/kubelet/kuberuntime/kuberuntime_gc.go — GarbageCollect
     async fn container_gc(&self) {
-        // Get pod names from etcd to distinguish deleted vs existing pods
+        // Get pod keys ("namespace/name") from etcd to distinguish deleted vs existing pods
         // K8s ref: evictContainers checks allSourcesReady
         let Ok(pods) = self.storage.list::<Pod>("/registry/pods/").await else {
             warn!("Skipping container GC: pod list unavailable");
             return;
         };
-        let existing_pods: HashSet<String> = pods.iter().map(|p| p.metadata.name.clone()).collect();
+        let existing_pods: HashSet<String> = pods
+            .iter()
+            .map(|p| pod_key(pod_namespace(p), &p.metadata.name))
+            .collect();
 
         match self
             .runtime
@@ -1947,10 +1965,15 @@ impl Kubelet {
                             }
                             let _ = self.storage.update(&key, &failed_pod).await;
                             // Stop the pod
-                            if self.runtime.is_pod_running(pod_name).await.unwrap_or(false) {
+                            if self
+                                .runtime
+                                .is_pod_running(namespace, pod_name)
+                                .await
+                                .unwrap_or(false)
+                            {
                                 let _ = self
                                     .runtime
-                                    .stop_pod_with_grace_period(Some(namespace), pod_name, 0)
+                                    .stop_pod_with_grace_period(namespace, pod_name, 0)
                                     .await;
                             }
                             return Ok(());
@@ -1970,7 +1993,7 @@ impl Kubelet {
         );
         let is_running = match tokio::time::timeout(
             std::time::Duration::from_secs(15),
-            self.runtime.is_pod_running(pod_name),
+            self.runtime.is_pod_running(namespace, pod_name),
         )
         .await
         {
@@ -2144,7 +2167,7 @@ impl Kubelet {
                     // For pods with init containers, use the state machine approach.
                     // K8s ref: pkg/kubelet/kuberuntime/kuberuntime_container.go — computeInitContainerActions
                     // Check if the pause container exists (pod sandbox created).
-                    let pause_name = format!("{}_pause", pod_name);
+                    let pause_name = pod_pause_container_name(namespace, pod_name);
                     let sandbox_exists = if has_init_containers {
                         self.runtime
                             .is_container_running(&pause_name)
@@ -2177,7 +2200,7 @@ impl Kubelet {
                                 // Update status with CrashLoopBackOff
                                 let init_statuses =
                                     self.runtime.get_init_container_statuses(pod).await;
-                                let cname = format!("{}_{}", pod_name, ic.name);
+                                let cname = pod_container_name(namespace, pod_name, &ic.name);
                                 let _ = self.runtime.remove_terminated_container(&cname).await;
                                 let key = build_key("pods", Some(namespace), pod_name);
                                 if let Ok(mut p) = self.storage.get::<Pod>(&key).await {
@@ -2687,7 +2710,9 @@ impl Kubelet {
                                 let failed_conditions = Self::init_failed_pod_conditions(
                                     &incomplete_inits,
                                     self.runtime
-                                        .is_container_running(&format!("{pod_name}_pause"))
+                                        .is_container_running(&pod_pause_container_name(
+                                            namespace, pod_name,
+                                        ))
                                         .await
                                         .unwrap_or(false),
                                 );
@@ -2926,7 +2951,8 @@ impl Kubelet {
                     if let Some(spec) = &fresh_pod.spec {
                         for container in &spec.containers {
                             if let Some(resources) = &container.resources {
-                                let container_name = format!("{}_{}", pod_name, container.name);
+                                let container_name =
+                                    pod_container_name(namespace, pod_name, &container.name);
                                 let mut cpu_period = None;
                                 let mut cpu_quota = None;
                                 let mut memory = None;
@@ -3047,7 +3073,8 @@ impl Kubelet {
                 // started (e.g., after a StatefulSet PATCH recreates the pod) or was removed.
                 if let Some(ref spec) = pod.spec {
                     for container in &spec.containers {
-                        let container_name = format!("{}_{}", pod_name, container.name);
+                        let container_name =
+                            pod_container_name(namespace, pod_name, &container.name);
                         if !self.runtime.container_exists(&container_name).await {
                             info!(
                                 "Container {} missing for running pod {}/{}, creating",
@@ -3304,7 +3331,8 @@ impl Kubelet {
                                     let volume_paths =
                                         self.runtime.existing_volume_paths(pod).await?;
                                     for c in &spec.containers {
-                                        let cname = format!("{}_{}", pod_name, c.name);
+                                        let cname =
+                                            pod_container_name(namespace, pod_name, &c.name);
                                         // Check if this specific container is terminated
                                         if !self
                                             .runtime
@@ -3398,7 +3426,8 @@ impl Kubelet {
                         if let Some(ecs) = &spec.ephemeral_containers {
                             let mut started_any = false;
                             for ec in ecs {
-                                let ec_container_name = format!("{}_{}", pod_name, ec.name);
+                                let ec_container_name =
+                                    pod_container_name(namespace, pod_name, &ec.name);
                                 // Ephemeral containers are one-shot — never restart them.
                                 // Skip if the container already exists in any state (running,
                                 // exited, created). Only start truly new ephemeral containers.
@@ -4675,7 +4704,10 @@ impl Kubelet {
         if phase == Phase::Pending {
             let ready = self
                 .runtime
-                .is_container_running(&format!("{}_pause", pod.metadata.name))
+                .is_container_running(&pod_pause_container_name(
+                    pod_namespace(pod),
+                    &pod.metadata.name,
+                ))
                 .await?;
             Self::set_sandbox_condition(&mut status, ready);
         }
@@ -5528,7 +5560,8 @@ mod tests {
         use rusternetes_storage::Storage;
 
         let (_volumes, kubelet, backend) = worker_fixture().await;
-        backend.add("web_app", "running", 0);
+        backend.add("ns-a_web_app", "running", 0);
+        backend.add("ns-b_web_app", "running", 0);
 
         // A worker that lists /registry/pods/ cannot deserialize this unrelated value.
         kubelet
@@ -5578,7 +5611,7 @@ mod tests {
         use rusternetes_storage::Storage;
 
         let (_volumes, kubelet, backend) = worker_fixture().await;
-        backend.add("web_app", "running", 0);
+        backend.add("ns-a_web_app", "running", 0);
 
         let mut pod = make_pod("web", "ns-a", None);
         pod.spec.as_mut().unwrap().node_name = Some("node-1".into());
@@ -5625,7 +5658,7 @@ mod tests {
 
         let key = "/registry/pods/demo/ss-0";
         let pod = kubelet.storage.create(key, &pod).await.unwrap();
-        backend.add("ss-0_app", "running", 0);
+        backend.add("demo_ss-0_app", "running", 0);
 
         // First sync: transitions SyncPod -> TerminatingPod -> TerminatedPod and stops running containers.
         Box::pin(kubelet.sync_pod(&pod, true)).await.unwrap();
@@ -5634,7 +5667,7 @@ mod tests {
         let status = after_first.status.as_ref().unwrap();
         assert_eq!(status.phase, Some(Phase::Failed));
         assert_eq!(
-            backend.state.lock().unwrap().containers["ss-0_app"].state,
+            backend.state.lock().unwrap().containers["demo_ss-0_app"].state,
             "exited"
         );
         let conditions = status.conditions.as_ref().unwrap();
@@ -5707,7 +5740,7 @@ mod tests {
             }))
             .unwrap(),
         );
-        backend.add("web_app", "running", 0);
+        backend.add("ns-a_web_app", "running", 0);
         kubelet.storage.create(key, &pod).await.unwrap();
 
         kubelet.ensure_pod_worker("ns-a", "web");
@@ -5837,7 +5870,7 @@ mod tests {
             ..Default::default()
         });
 
-        backend.add("web_app", "running", 0);
+        backend.add("ns-a_web_app", "running", 0);
         kubelet.storage.create(key, &pod).await.unwrap();
 
         kubelet.ensure_pod_worker("ns-a", "web");
@@ -5956,13 +5989,13 @@ mod tests {
             });
             let key = "/registry/pods/demo/exited";
             let pod = kubelet.storage.create(key, &pod).await.unwrap();
-            backend.add("exited_app", "exited", 0);
+            backend.add("demo_exited_app", "exited", 0);
             backend
                 .state
                 .lock()
                 .unwrap()
                 .containers
-                .get_mut("exited_app")
+                .get_mut("demo_exited_app")
                 .unwrap()
                 .exit_code = Some(code);
 
@@ -5994,7 +6027,7 @@ mod tests {
                     Some(ContainerState::Terminated { exit_code, .. }) if i64::from(exit_code) == code
                 ));
                 assert_eq!(
-                    backend.state.lock().unwrap().containers["exited_app"]
+                    backend.state.lock().unwrap().containers["demo_exited_app"]
                         .config
                         .attempt,
                     restarts
@@ -6142,5 +6175,50 @@ mod tests {
         assert_eq!(ready.status, "True");
         assert!(ready.last_heartbeat_time.unwrap() > now - chrono::Duration::seconds(1));
         assert!(ready.last_transition_time.unwrap() > now - chrono::Duration::seconds(1));
+    }
+
+    #[tokio::test]
+    async fn orphan_and_startup_cleanup_distinguish_same_name_pods_by_namespace() {
+        use rusternetes_storage::Storage;
+
+        let (_volumes, kubelet, backend) = worker_fixture().await;
+
+        let mut pod_a = make_pod("web", "ns-a", None);
+        pod_a.spec.as_mut().unwrap().node_name = Some("node-1".into());
+        let pod_a = kubelet
+            .storage
+            .create("/registry/pods/ns-a/web", &pod_a)
+            .await
+            .unwrap();
+
+        // Both ns-a/web and ns-b/web have containers, but only ns-a/web exists in storage.
+        backend.add("ns-a_web_pause", "running", 1);
+        backend.add("ns-a_web_app", "running", 1);
+        backend.add("ns-b_web_pause", "running", 1);
+        backend.add("ns-b_web_app", "running", 1);
+
+        // Simulate watch deletion of ns-b/web (recently_deleted keyed by namespace/name).
+        kubelet
+            .recently_deleted
+            .lock()
+            .unwrap()
+            .insert("ns-b/web".to_string(), None);
+
+        kubelet
+            .cleanup_orphaned_containers(&[pod_a.clone()], &[pod_a.clone()])
+            .await
+            .unwrap();
+
+        {
+            let st = backend.state.lock().unwrap();
+            assert_eq!(st.containers["ns-a_web_app"].state, "running");
+            assert_eq!(st.containers["ns-a_web_pause"].state, "running");
+            assert_eq!(st.containers["ns-b_web_app"].state, "exited");
+            assert_eq!(st.containers["ns-b_web_pause"].state, "exited");
+        }
+
+        // Startup cleanup removes orphaned ns-b/web containers while keeping ns-a/web intact.
+        kubelet.startup_cleanup().await;
+        assert_eq!(backend.names(), vec!["ns-a_web_app", "ns-a_web_pause"]);
     }
 }

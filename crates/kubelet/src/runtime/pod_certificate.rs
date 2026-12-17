@@ -88,11 +88,10 @@ pub(super) struct Manager {
 }
 
 impl Manager {
-    pub(super) fn forget(&self, pod_name: &str, uid: Option<&str>) {
-        self.projections
-            .lock()
-            .unwrap()
-            .retain(|id, _| id.pod != pod_name || uid.is_some_and(|uid| uid != id.uid));
+    pub(super) fn forget(&self, namespace: &str, pod_name: &str, uid: Option<&str>) {
+        self.projections.lock().unwrap().retain(|id, _| {
+            id.namespace != namespace || id.pod != pod_name || uid.is_some_and(|uid| uid != id.uid)
+        });
     }
 
     #[allow(clippy::too_many_arguments)]

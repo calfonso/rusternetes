@@ -348,6 +348,7 @@ fn to_bollard_config(c: ContainerConfig) -> bc::Config<String> {
         working_dir: c.working_dir,
         user: c.user,
         hostname: c.hostname,
+        labels: (!c.labels.is_empty()).then_some(c.labels),
         exposed_ports: c.exposed_ports,
         host_config: c.host_config.map(|h| bm::HostConfig {
             binds: h.binds,

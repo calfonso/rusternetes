@@ -108,7 +108,7 @@ impl<const IMAGE: bool> Service<http::Request<tonic::body::BoxBody>> for Mock<IM
                             host_port: 8080,
                             host_ip: "127.0.0.1".into(),
                         }]);
-                        assert_eq!(config.labels[NAME], "web_pause");
+                        assert_eq!(config.labels[NAME], "demo_web_pause");
                         assert_eq!(
                             config.annotations.get("k8s.v1.cni.cncf.io/networks").map(String::as_str),
                             Some("default/bridge-conf")
@@ -179,7 +179,7 @@ impl<const IMAGE: bool> Service<http::Request<tonic::body::BoxBody>> for Mock<IM
                         let config = input.config.unwrap();
                         let image = config.image.as_ref().unwrap();
                         assert_eq!(image.user_specified_image, "quay.io/fedora/fedora:latest");
-                        assert_eq!(config.labels[NAME], "web_app");
+                        assert_eq!(config.labels[NAME], "demo_web_app");
                         assert_eq!(config.metadata.unwrap().name, "app");
                         assert_eq!(config.command, ["/bin/app"]);
                         assert_eq!(config.args, ["serve"]);
@@ -373,7 +373,7 @@ async fn cri_lifecycle_over_unix_socket() {
 
     let sandbox_id = backend
         .create_container(
-            "web_pause",
+            "demo_web_pause",
             ContainerConfig {
                 sandbox: Some(SandboxConfig {
                     pod_name: "web".into(),
@@ -413,7 +413,7 @@ async fn cri_lifecycle_over_unix_socket() {
         )
         .await
         .unwrap();
-    backend.start_container("web_pause").await.unwrap();
+    backend.start_container("demo_web_pause").await.unwrap();
     let pause = backend.inspect_container(&sandbox_id).await.unwrap();
     let network = pause.network_settings.unwrap();
     assert_eq!(network.ip_address.as_deref(), Some("10.88.0.2"));
@@ -463,18 +463,18 @@ async fn cri_lifecycle_over_unix_socket() {
     let mut root = cfg.clone();
     root.user = Some("0".into());
     assert!(backend
-        .create_container("web_app", root)
+        .create_container("demo_web_app", root)
         .await
         .unwrap_err()
         .to_string()
         .contains("runAsNonRoot"));
     let container_id = backend
-        .create_container("web_app", cfg.clone())
+        .create_container("demo_web_app", cfg.clone())
         .await
         .unwrap();
     assert_eq!(
         backend
-            .inspect_container("web_app")
+            .inspect_container("demo_web_app")
             .await
             .unwrap()
             .state
@@ -482,7 +482,7 @@ async fn cri_lifecycle_over_unix_socket() {
             .status,
         Some(ContainerStateStatus::Created)
     );
-    backend.start_container("web_app").await.unwrap();
+    backend.start_container("demo_web_app").await.unwrap();
     let app = backend.inspect_container(&container_id).await.unwrap();
     assert_eq!(
         app.state.unwrap().status,
@@ -507,7 +507,7 @@ async fn cri_lifecycle_over_unix_socket() {
         .is_err());
     backend
         .update_container(
-            "web_app",
+            "demo_web_app",
             UpdateContainerOptions {
                 memory: Some(2048),
                 ..Default::default()
@@ -516,7 +516,7 @@ async fn cri_lifecycle_over_unix_socket() {
         .await
         .unwrap();
     let stats = backend
-        .stats("web_app", StatsOptions::default())
+        .stats("demo_web_app", StatsOptions::default())
         .next()
         .await
         .unwrap()
@@ -527,7 +527,7 @@ async fn cri_lifecycle_over_unix_socket() {
 
     let exec_id = backend
         .create_exec(
-            "web_app",
+            "demo_web_app",
             CreateExecOptions {
                 cmd: Some(vec!["printf".into(), "value with spaces".into()]),
                 attach_stdout: Some(true),
@@ -560,7 +560,7 @@ async fn cri_lifecycle_over_unix_socket() {
 
     let logs = backend
         .logs(
-            "web_app",
+            "demo_web_app",
             LogsOptions {
                 stdout: true,
                 stderr: true,
@@ -583,7 +583,7 @@ async fn cri_lifecycle_over_unix_socket() {
     );
     let tail = backend
         .logs(
-            "web_app",
+            "demo_web_app",
             LogsOptions {
                 stdout: false,
                 stderr: true,
@@ -620,24 +620,21 @@ async fn cri_lifecycle_over_unix_socket() {
     .unwrap();
     assert_eq!(runtime.cri_identity(), Some("cri-o://1.34.0"));
     assert_eq!(
-        runtime
-            .get_pod_ip("default", "web")
-            .await
-            .unwrap()
-            .as_deref(),
+        runtime.get_pod_ip("demo", "web").await.unwrap().as_deref(),
         Some("10.88.0.2")
     );
-    assert!(runtime.is_pod_running("web").await.unwrap());
+    assert!(runtime.is_pod_running("demo", "web").await.unwrap());
+    assert!(!runtime.is_pod_running("default", "web").await.unwrap());
     let list = backend
         .list_containers(ListContainersOptions {
-            filters: [("name".into(), vec!["^/web_".into()])].into(),
+            filters: [("name".into(), vec!["^/demo_web_".into()])].into(),
             ..Default::default()
         })
         .await
         .unwrap();
     assert_eq!(list.len(), 2);
-    assert_eq!(list[0].names.as_ref().unwrap(), &["/web_pause"]);
-    assert_eq!(list[1].names.as_ref().unwrap(), &["/web_app"]);
+    assert_eq!(list[0].names.as_ref().unwrap(), &["/demo_web_pause"]);
+    assert_eq!(list[1].names.as_ref().unwrap(), &["/demo_web_app"]);
     assert_eq!(
         list[1]
             .host_config
@@ -645,7 +642,7 @@ async fn cri_lifecycle_over_unix_socket() {
             .unwrap()
             .network_mode
             .as_deref(),
-        Some("container:web_pause")
+        Some("container:demo_web_pause")
     );
 
     backend
@@ -653,7 +650,7 @@ async fn cri_lifecycle_over_unix_socket() {
         .await
         .unwrap();
     let state = backend
-        .inspect_container("web_app")
+        .inspect_container("demo_web_app")
         .await
         .unwrap()
         .state
@@ -662,13 +659,13 @@ async fn cri_lifecycle_over_unix_socket() {
     assert_eq!(state.exit_code, Some(137));
     assert!(state.finished_at.is_some());
     let removed = runtime
-        .garbage_collect_containers(&["web".to_owned()].into())
+        .garbage_collect_containers(&["demo/web".to_owned()].into())
         .await
         .unwrap();
     assert_eq!(removed, 0);
     let completed: Vec<_> = backend
         .timestamped_logs(
-            "web_app",
+            "demo_web_app",
             LogsOptions {
                 stdout: true,
                 stderr: false,
@@ -684,27 +681,27 @@ async fn cri_lifecycle_over_unix_socket() {
         }
     );
     backend
-        .remove_container("web_app", RemoveContainerOptions::default())
+        .remove_container("demo_web_app", RemoveContainerOptions::default())
         .await
         .unwrap();
     let mut from_image_user = cfg;
     from_image_user.user = None;
     from_image_user.run_as_group = Some(2000);
     backend
-        .create_container("web_app", from_image_user)
+        .create_container("demo_web_app", from_image_user)
         .await
         .unwrap();
-    backend.start_container("web_app").await.unwrap();
+    backend.start_container("demo_web_app").await.unwrap();
     backend
-        .stop_container("web_app", StopContainerOptions { t: 2 })
-        .await
-        .unwrap();
-    backend
-        .remove_container("web_app", RemoveContainerOptions::default())
+        .stop_container("demo_web_app", StopContainerOptions { t: 2 })
         .await
         .unwrap();
     backend
-        .stop_container("web_pause", StopContainerOptions::default())
+        .remove_container("demo_web_app", RemoveContainerOptions::default())
+        .await
+        .unwrap();
+    backend
+        .stop_container("demo_web_pause", StopContainerOptions::default())
         .await
         .unwrap();
     backend
