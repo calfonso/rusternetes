@@ -1666,6 +1666,11 @@ impl ContainerRuntime {
         // projections (e.g. optional=false ClusterTrustBundle) fail fast with FailedMount.
         let volume_binds = Box::pin(self.create_pod_volumes(pod)).await?;
 
+        // Init containers that already ran to completion in this sandbox (a
+        // start that outlived the kubelet's start timeout leaves them) are kept
+        // and not run again: this start continues after them.
+        let completed_init = self.completed_init_containers(pod).await;
+
         // Proactively remove any old exited containers for this pod.
         // K8s does this in SyncPod before creating new containers.
         // Without this, Docker returns 409 Conflict for container name reuse.
@@ -1697,6 +1702,12 @@ impl ContainerRuntime {
             let remove_futures: Vec<_> = containers
                 .iter()
                 .filter(|c| c.belongs_to_pod(namespace, pod_name))
+                .filter(|c| {
+                    !c.names.iter().flatten().any(|n| {
+                        parse_pod_container_name(n)
+                            .is_some_and(|(_, _, name)| completed_init.contains(name))
+                    })
+                })
                 .filter_map(|c| c.id.as_ref())
                 .map(|id| {
                     debug!(
@@ -1826,6 +1837,10 @@ impl ContainerRuntime {
                 let is_sidecar = container.restart_policy.as_deref() == Some("Always");
 
                 if !is_sidecar {
+                    if completed_init.contains(&container.name) {
+                        debug!("Init container {} already completed", container.name);
+                        continue;
+                    }
                     // Regular init container - run to completion
                     info!("Running init container: {}", container.name);
 
@@ -6814,6 +6829,49 @@ impl ContainerRuntime {
                 .unwrap_or(false)
         });
         Ok(has_app_container)
+    }
+
+    /// Whether the pod is still running its init containers: no app container
+    /// has been created and a regular init container has not completed.
+    pub async fn is_initializing(&self, pod: &Pod) -> bool {
+        !self.has_any_app_container(pod).await && !self.compute_init_container_actions(pod).await.0
+    }
+
+    /// The regular init containers, in order, that exited 0 while the pod's
+    /// sandbox is still running. A new sandbox runs them all again, as upstream.
+    async fn completed_init_containers(&self, pod: &Pod) -> std::collections::HashSet<String> {
+        let namespace = pod_namespace(pod);
+        let pod_name = &pod.metadata.name;
+        let mut done = std::collections::HashSet::new();
+        let sandbox = pod_pause_container_name(namespace, pod_name);
+        if !self.is_container_running(&sandbox).await.unwrap_or(false) {
+            return done;
+        }
+        let init_containers = pod
+            .spec
+            .as_ref()
+            .and_then(|s| s.init_containers.as_deref())
+            .unwrap_or_default();
+        for ic in init_containers {
+            if ic.restart_policy.as_deref() == Some("Always") {
+                continue;
+            }
+            let name = pod_container_name(namespace, pod_name, &ic.name);
+            let succeeded = self
+                .backend
+                .inspect_container(&name)
+                .await
+                .ok()
+                .and_then(|i| i.state)
+                .is_some_and(|s| {
+                    matches!(s.status, Some(ContainerStateStatus::Exited)) && s.exit_code == Some(0)
+                });
+            if !succeeded {
+                break;
+            }
+            done.insert(ic.name.clone());
+        }
+        done
     }
 
     /// Check if any app (non-init, non-pause) container has been created for a pod.

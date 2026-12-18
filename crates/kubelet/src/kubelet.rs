@@ -2787,6 +2787,20 @@ impl Kubelet {
             // If pod is Pending but containers are already running, update to Running.
             // If a container has CreateContainerError/CreateContainerConfigError, retry starting it first.
             Phase::Pending if is_running => {
+                // is_running counts any container but the sandbox, so it may be
+                // an init container that outlived the start timeout. Until the
+                // init containers complete the pod is initializing: promoting it
+                // to Running here marked it Initialized and let the "missing
+                // container" path start its app containers. The !is_running path
+                // continues the start once the init container exits.
+                if self.runtime.is_initializing(pod).await {
+                    debug!(
+                        "Pod {}/{} is still running init containers",
+                        namespace, pod_name
+                    );
+                    return Ok(());
+                }
+
                 // Check if any container is in CreateContainerError or CreateContainerConfigError
                 let has_create_error = pod.status.as_ref()
                     .and_then(|s| s.container_statuses.as_ref())
@@ -5553,6 +5567,56 @@ mod tests {
             matches!(&waiting, Some(ContainerState::Waiting { reason: Some(r), .. }) if r == "ImagePullBackOff"),
             "{waiting:?}"
         );
+    }
+
+    /// Regression: an init container still running after the 30s start
+    /// timeout made is_pod_running true, so the pod was promoted to Running
+    /// (Initialized) and its app container created before init finished; and
+    /// the start after init finished ran every init container again.
+    #[tokio::test]
+    async fn app_containers_wait_for_a_slow_init_container() {
+        use rusternetes_storage::Storage;
+
+        let (_volumes, kubelet, backend) = worker_fixture().await;
+        let key = "/registry/pods/demo/web";
+        let mut pod = make_pod("web", "demo", None);
+        pod.metadata.uid = "web-uid".into();
+        let spec = pod.spec.as_mut().unwrap();
+        spec.node_name = Some("node-1".into());
+        spec.automount_service_account_token = Some(false);
+        spec.init_containers = Some(vec![make_container("wait-a"), make_container("wait-b")]);
+        pod.status = Some(PodStatus {
+            phase: Some(Phase::Pending),
+            ..Default::default()
+        });
+        kubelet.storage.create(key, &pod).await.unwrap();
+        backend.add("demo_web_pause", "running", 0);
+        backend.add("demo_web_wait-a", "exited", 0);
+        backend.add("demo_web_wait-b", "running", 0);
+
+        let pod: Pod = kubelet.storage.get(key).await.unwrap();
+        Box::pin(kubelet.sync_pod(&pod, false)).await.unwrap();
+
+        let pod: Pod = kubelet.storage.get(key).await.unwrap();
+        assert_eq!(pod.status.as_ref().unwrap().phase, Some(Phase::Pending));
+        assert!(!backend.names().contains(&"demo_web_app".to_string()));
+
+        {
+            let mut state = backend.state.lock().unwrap();
+            let wait_b = state.containers.get_mut("demo_web_wait-b").unwrap();
+            wait_b.state = "exited";
+            wait_b.exit_code = Some(0);
+        }
+        Box::pin(kubelet.sync_pod(&pod, false)).await.unwrap();
+
+        let state = backend.state.lock().unwrap();
+        assert_eq!(state.containers["demo_web_app"].state, "running");
+        let reruns: Vec<&String> = state
+            .calls
+            .iter()
+            .filter(|c| c.contains("wait-a") || c.contains("wait-b"))
+            .collect();
+        assert!(reruns.is_empty(), "init containers ran again: {reruns:?}");
     }
 
     #[tokio::test]
