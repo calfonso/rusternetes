@@ -11,6 +11,49 @@ use std::time::Duration;
 use tokio::time;
 use tracing::{debug, error, info, warn};
 
+/// Whether `pod` is one of `statefulset`'s pods: its ownerReference points to
+/// the set, or it is an orphan named `<set>-<ordinal>` whose labels match the
+/// set's selector (upstream claims such pods).
+fn owns_pod(statefulset: &StatefulSet, pod: &Pod) -> bool {
+    let refs = pod.metadata.owner_references.as_deref().unwrap_or_default();
+    if refs.iter().any(|r| r.uid == statefulset.metadata.uid) {
+        return true;
+    }
+    let orphan = !refs.iter().any(|r| r.controller == Some(true));
+    let member = pod
+        .metadata
+        .name
+        .rsplit_once('-')
+        .is_some_and(|(parent, ordinal)| {
+            parent == statefulset.metadata.name && ordinal.parse::<u32>().is_ok()
+        });
+    orphan && member && selector_matches(&statefulset.spec.selector, pod.metadata.labels.as_ref())
+}
+
+fn selector_matches(
+    selector: &rusternetes_common::types::LabelSelector,
+    labels: Option<&std::collections::HashMap<String, String>>,
+) -> bool {
+    let empty = std::collections::HashMap::new();
+    let labels = labels.unwrap_or(&empty);
+    let match_labels = selector
+        .match_labels
+        .iter()
+        .flatten()
+        .all(|(k, v)| labels.get(k) == Some(v));
+    let match_expressions = selector.match_expressions.iter().flatten().all(|e| {
+        let values = e.values.as_deref().unwrap_or_default();
+        match e.operator.as_str() {
+            "In" => labels.get(&e.key).is_some_and(|v| values.contains(v)),
+            "NotIn" => labels.get(&e.key).is_none_or(|v| !values.contains(v)),
+            "Exists" => labels.contains_key(&e.key),
+            "DoesNotExist" => !labels.contains_key(&e.key),
+            _ => false,
+        }
+    });
+    match_labels && match_expressions
+}
+
 fn rolling_update_limit(value: Option<&str>, replicas: i32) -> i32 {
     let count = value.and_then(|value| {
         if let Some(percent) = value.strip_suffix('%') {
@@ -351,33 +394,9 @@ impl<S: Storage + 'static> StatefulSetController<S> {
         let pod_prefix = format!("/registry/pods/{}/", namespace);
         let all_pods: Vec<Pod> = self.storage.list(&pod_prefix).await?;
 
-        // Filter pods that belong to this StatefulSet via ownerReferences (authoritative)
-        // Fall back to label matching for backwards compatibility
-        let statefulset_uid = &statefulset.metadata.uid;
         let statefulset_pods: Vec<Pod> = all_pods
             .into_iter()
-            .filter(|pod| {
-                let owned_by_ref = pod
-                    .metadata
-                    .owner_references
-                    .as_ref()
-                    .map(|refs| refs.iter().any(|r| &r.uid == statefulset_uid))
-                    .unwrap_or(false);
-                let owned_by_label = pod
-                    .metadata
-                    .labels
-                    .as_ref()
-                    .and_then(|labels| labels.get("app"))
-                    .map(|app| app == name)
-                    .unwrap_or(false)
-                    && pod
-                        .metadata
-                        .labels
-                        .as_ref()
-                        .and_then(|labels| labels.get("statefulset.kubernetes.io/pod-name"))
-                        .is_some();
-                owned_by_ref || owned_by_label
-            })
+            .filter(|pod| owns_pod(statefulset, pod))
             .collect();
 
         // K8s processReplica(): delete Failed/Succeeded pods so they get recreated.
@@ -786,28 +805,7 @@ impl<S: Storage + 'static> StatefulSetController<S> {
 
         let statefulset_pods_after: Vec<Pod> = all_pods_after
             .into_iter()
-            .filter(|pod| {
-                let owned_by_ref = pod
-                    .metadata
-                    .owner_references
-                    .as_ref()
-                    .map(|refs| refs.iter().any(|r| &r.uid == statefulset_uid))
-                    .unwrap_or(false);
-                let owned_by_label = pod
-                    .metadata
-                    .labels
-                    .as_ref()
-                    .and_then(|labels| labels.get("statefulset.kubernetes.io/pod-name"))
-                    .is_some()
-                    && pod
-                        .metadata
-                        .labels
-                        .as_ref()
-                        .and_then(|labels| labels.get("app"))
-                        .map(|app| app == name)
-                        .unwrap_or(false);
-                owned_by_ref || owned_by_label
-            })
+            .filter(|pod| owns_pod(statefulset, pod))
             .collect();
 
         // K8s computeReplicaStatus() counts differently per field:
@@ -1156,7 +1154,6 @@ impl<S: Storage + 'static> StatefulSetController<S> {
             .as_ref()
             .and_then(|m| m.labels.clone())
             .unwrap_or_default();
-        labels.insert("app".to_string(), statefulset_name.clone());
         labels.insert(
             "statefulset.kubernetes.io/pod-name".to_string(),
             pod_name.clone(),
@@ -1249,7 +1246,6 @@ impl<S: Storage + 'static> StatefulSetController<S> {
             .as_ref()
             .and_then(|m| m.labels.clone())
             .unwrap_or_default();
-        labels.insert("app".to_string(), statefulset_name.clone());
         labels.insert(
             "statefulset.kubernetes.io/pod-name".to_string(),
             pod_name.clone(),
@@ -1525,6 +1521,81 @@ mod tests {
                 let _ = storage.delete(&key).await;
             }
         }
+    }
+
+    /// A set named `web` whose pods are labelled `app: nginx`, the usual
+    /// shape of a StatefulSet behind a headless Service.
+    fn nginx_statefulset(replicas: i32) -> StatefulSet {
+        let labels: HashMap<String, String> = [("app".to_string(), "nginx".to_string())].into();
+        let mut set = make_statefulset("web", "default", replicas, "nginx");
+        set.spec.selector.match_labels = Some(labels.clone());
+        set.spec.template.metadata = Some(ObjectMeta::new("").with_labels(labels));
+        set
+    }
+
+    /// Regression: pods got `app: <set name>` in place of the template's `app`
+    /// label, so the set's selector and a Service selecting the template
+    /// labels matched none of them.
+    #[tokio::test]
+    async fn pods_keep_the_template_labels() {
+        let storage = Arc::new(MemoryStorage::new());
+        let controller = StatefulSetController::new(storage.clone());
+        storage
+            .create("/registry/statefulsets/default/web", &nginx_statefulset(2))
+            .await
+            .unwrap();
+
+        controller.reconcile_all().await.unwrap();
+
+        let pods: Vec<Pod> = storage.list("/registry/pods/default/").await.unwrap();
+        assert_eq!(pods.len(), 2);
+        for pod in &pods {
+            let labels = pod.metadata.labels.as_ref().unwrap();
+            assert_eq!(labels["app"], "nginx");
+            assert_eq!(
+                labels["statefulset.kubernetes.io/pod-name"],
+                pod.metadata.name
+            );
+            assert!(labels.contains_key("controller-revision-hash"));
+        }
+        let set: StatefulSet = storage
+            .get("/registry/statefulsets/default/web")
+            .await
+            .unwrap();
+        assert_eq!(set.status.unwrap().replicas, 2);
+    }
+
+    /// An orphan named `<set>-<ordinal>` whose labels match the selector is
+    /// one of the set's pods; one whose labels do not match is not.
+    #[test]
+    fn orphans_belong_to_the_set_by_name_and_selector() {
+        let set = nginx_statefulset(1);
+        let pod = |name: &str, app: &str| Pod {
+            type_meta: TypeMeta {
+                kind: "Pod".to_string(),
+                api_version: "v1".to_string(),
+            },
+            metadata: ObjectMeta::new(name)
+                .with_namespace("default".to_string())
+                .with_labels([("app".to_string(), app.to_string())].into()),
+            spec: None,
+            status: None,
+        };
+        assert!(owns_pod(&set, &pod("web-0", "nginx")));
+        assert!(!owns_pod(&set, &pod("web-0", "web")));
+        assert!(!owns_pod(&set, &pod("webapp-0", "nginx")));
+        assert!(!owns_pod(&set, &pod("web-x", "nginx")));
+
+        let mut owned_elsewhere = pod("web-0", "nginx");
+        owned_elsewhere.metadata.owner_references = Some(vec![OwnerReference {
+            api_version: "apps/v1".to_string(),
+            kind: "StatefulSet".to_string(),
+            name: "web".to_string(),
+            uid: "another-set".to_string(),
+            controller: Some(true),
+            block_owner_deletion: None,
+        }]);
+        assert!(!owns_pod(&set, &owned_elsewhere));
     }
 
     #[tokio::test]
