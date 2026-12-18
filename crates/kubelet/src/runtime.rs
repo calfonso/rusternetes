@@ -270,6 +270,18 @@ pub struct ContainerRuntime {
     pod_certificates: pod_certificate::Manager,
 }
 
+/// `image` with `:latest` appended when it has neither a tag nor a digest, as
+/// the kubelet's applyDefaultImageTag does before pulling. Docker's pull API
+/// reads a missing tag as "every tag of the repository".
+fn with_default_tag(image: &str) -> String {
+    let last = image.rsplit('/').next().unwrap_or(image);
+    if image.contains('@') || last.contains(':') {
+        image.to_string()
+    } else {
+        format!("{image}:latest")
+    }
+}
+
 fn is_data_volume(volume: &rusternetes_common::resources::Volume) -> bool {
     volume.host_path.is_none()
         && volume.persistent_volume_claim.is_none()
@@ -1403,6 +1415,8 @@ impl ContainerRuntime {
     /// Pull an image if necessary based on the pull policy
     pub async fn ensure_image(&self, image: &str, pull_policy: Option<&str>) -> Result<()> {
         let policy = pull_policy.unwrap_or("IfNotPresent");
+        let tagged = with_default_tag(image);
+        let image = tagged.as_str();
 
         // Normalize image name to include registry if not specified
         let normalized_image = self.normalize_image_name(image);
@@ -13472,6 +13486,37 @@ mod backend_tests {
         .await
         .unwrap();
         (runtime, volumes)
+    }
+
+    /// Regression: `busybox` was pulled as `docker.io/library/busybox`, which
+    /// Docker's pull API reads as every tag of the repository; the pull
+    /// failed on the first tag without an image for the node's platform and
+    /// the pod never started.
+    #[tokio::test]
+    async fn ensure_image_pulls_untagged_images_as_latest() {
+        let backend = Arc::new(FakeBackend::new("Docker Engine - Community Engine"));
+        let (runtime, _v) = runtime_with(backend.clone()).await;
+        let digest = "sha256:0000000000000000000000000000000000000000000000000000000000000000";
+        let pinned = format!("alpine@{digest}");
+        for image in [
+            "busybox",
+            "library/redis",
+            "localhost:5000/team/app",
+            "nginx:1.27",
+            pinned.as_str(),
+        ] {
+            runtime.ensure_image(image, Some("Always")).await.unwrap();
+        }
+        assert_eq!(
+            backend.state.lock().unwrap().pulls,
+            [
+                "docker.io/library/busybox:latest".to_string(),
+                "docker.io/library/redis:latest".to_string(),
+                "localhost:5000/team/app:latest".to_string(),
+                "docker.io/library/nginx:1.27".to_string(),
+                format!("docker.io/library/alpine@{digest}"),
+            ]
+        );
     }
 
     /// Regression: the pre-flight used to enable CNI exactly when
