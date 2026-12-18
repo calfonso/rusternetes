@@ -2,8 +2,10 @@
 ///
 /// This module implements the Table output format that kubectl uses to display
 /// resources in a human-readable table format.
-use rusternetes_common::types::ObjectMeta;
+use rusternetes_common::resources::{Deployment, Service, ServicePort, ServiceType};
+use rusternetes_common::types::{LabelSelector, ObjectMeta};
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// Table is the response format for kubectl get requests with Accept: application/json;as=Table
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -236,6 +238,274 @@ where
     table.with_metadata(resource_version, None, None)
 }
 
+/// Table for Services with the columns of upstream's printService.
+/// SELECTOR has priority 1, so kubectl shows it only with `-o wide`.
+pub fn services_table(services: Vec<Service>, resource_version: Option<String>) -> Table {
+    let mut table = Table::new()
+        .add_column(
+            "NAME",
+            "string",
+            "name",
+            "Name must be unique within a namespace",
+            0,
+        )
+        .add_column(
+            "TYPE",
+            "string",
+            "",
+            "Type determines how the Service is exposed",
+            0,
+        )
+        .add_column(
+            "CLUSTER-IP",
+            "string",
+            "",
+            "The IP address assigned to the service",
+            0,
+        )
+        .add_column(
+            "EXTERNAL-IP",
+            "string",
+            "",
+            "The external addresses the service is reachable on",
+            0,
+        )
+        .add_column(
+            "PORT(S)",
+            "string",
+            "",
+            "The ports exposed by the service",
+            0,
+        )
+        .add_column("AGE", "string", "", "Age of the service", 0)
+        .add_column(
+            "SELECTOR",
+            "string",
+            "",
+            "Route traffic to pods with labels matching this selector",
+            1,
+        );
+
+    for svc in services {
+        let service_type = svc
+            .spec
+            .service_type
+            .clone()
+            .unwrap_or(ServiceType::ClusterIP);
+        let cluster_ip = svc
+            .spec
+            .cluster_ips
+            .as_ref()
+            .and_then(|ips| ips.first())
+            .or(svc.spec.cluster_ip.as_ref())
+            .filter(|ip| !ip.is_empty())
+            .cloned()
+            .unwrap_or_else(|| "<none>".to_string());
+        let ports = match service_ports(&svc.spec.ports) {
+            p if p.is_empty() => "<none>".to_string(),
+            p => p,
+        };
+        let selector = format_labels(svc.spec.selector.as_ref());
+
+        let cells = vec![
+            serde_json::Value::String(svc.metadata.name.clone()),
+            serde_json::Value::String(format!("{:?}", service_type)),
+            serde_json::Value::String(cluster_ip),
+            serde_json::Value::String(service_external_ip(&svc, &service_type)),
+            serde_json::Value::String(ports),
+            serde_json::Value::String(format_age(&svc.metadata)),
+            serde_json::Value::String(selector),
+        ];
+        let object = serde_json::to_value(&svc).ok();
+        table = table.add_row(cells, object);
+    }
+
+    table.with_metadata(resource_version, None, None)
+}
+
+/// Table for Deployments with the columns of upstream's printDeployment.
+/// CONTAINERS, IMAGES and SELECTOR have priority 1 (`-o wide` only).
+pub fn deployments_table(deployments: Vec<Deployment>, resource_version: Option<String>) -> Table {
+    let mut table = Table::new()
+        .add_column(
+            "NAME",
+            "string",
+            "name",
+            "Name must be unique within a namespace",
+            0,
+        )
+        .add_column(
+            "READY",
+            "string",
+            "",
+            "Number of the pod with ready state",
+            0,
+        )
+        .add_column(
+            "UP-TO-DATE",
+            "integer",
+            "",
+            "Total number of non-terminated pods targeted by this deployment that have the desired template spec",
+            0,
+        )
+        .add_column(
+            "AVAILABLE",
+            "integer",
+            "",
+            "Total number of available pods (ready for at least minReadySeconds) targeted by this deployment",
+            0,
+        )
+        .add_column("AGE", "string", "", "Age of the deployment", 0)
+        .add_column(
+            "CONTAINERS",
+            "string",
+            "",
+            "Names of each container in the template",
+            1,
+        )
+        .add_column(
+            "IMAGES",
+            "string",
+            "",
+            "Images referenced by each container in the template",
+            1,
+        )
+        .add_column(
+            "SELECTOR",
+            "string",
+            "",
+            "Label selector for pods",
+            1,
+        );
+
+    for deployment in deployments {
+        let desired = deployment.spec.replicas.unwrap_or(1);
+        let status = deployment.status.as_ref();
+        let ready = status.and_then(|s| s.ready_replicas).unwrap_or(0);
+        let updated = status.and_then(|s| s.updated_replicas).unwrap_or(0);
+        let available = status.and_then(|s| s.available_replicas).unwrap_or(0);
+        let containers = &deployment.spec.template.spec.containers;
+        let names: Vec<&str> = containers.iter().map(|c| c.name.as_str()).collect();
+        let images: Vec<&str> = containers.iter().map(|c| c.image.as_str()).collect();
+
+        let cells = vec![
+            serde_json::Value::String(deployment.metadata.name.clone()),
+            serde_json::Value::String(format!("{}/{}", ready, desired)),
+            serde_json::Value::Number(updated.into()),
+            serde_json::Value::Number(available.into()),
+            serde_json::Value::String(format_age(&deployment.metadata)),
+            serde_json::Value::String(names.join(",")),
+            serde_json::Value::String(images.join(",")),
+            serde_json::Value::String(format_label_selector(&deployment.spec.selector)),
+        ];
+        let object = serde_json::to_value(&deployment).ok();
+        table = table.add_row(cells, object);
+    }
+
+    table.with_metadata(resource_version, None, None)
+}
+
+/// "80/TCP,443:30443/TCP", as upstream's makePortString
+fn service_ports(ports: &[ServicePort]) -> String {
+    ports
+        .iter()
+        .map(|p| {
+            let protocol = p.protocol.as_deref().unwrap_or("TCP");
+            match p.node_port {
+                Some(node_port) if node_port > 0 => {
+                    format!("{}:{}/{}", p.port, node_port, protocol)
+                }
+                _ => format!("{}/{}", p.port, protocol),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// As upstream's getServiceExternalIP
+fn service_external_ip(svc: &Service, service_type: &ServiceType) -> String {
+    let external_ips = svc.spec.external_ips.clone().unwrap_or_default();
+    match service_type {
+        ServiceType::ClusterIP | ServiceType::NodePort => {
+            if external_ips.is_empty() {
+                "<none>".to_string()
+            } else {
+                external_ips.join(",")
+            }
+        }
+        ServiceType::LoadBalancer => {
+            let ingress: BTreeSet<&str> = svc
+                .status
+                .as_ref()
+                .and_then(|s| s.load_balancer.as_ref())
+                .map(|lb| {
+                    lb.ingress
+                        .iter()
+                        .filter_map(|i| {
+                            i.ip.as_deref()
+                                .filter(|ip| !ip.is_empty())
+                                .or(i.hostname.as_deref().filter(|h| !h.is_empty()))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let all: Vec<&str> = ingress
+                .into_iter()
+                .chain(external_ips.iter().map(String::as_str))
+                .collect();
+            if all.is_empty() {
+                "<pending>".to_string()
+            } else {
+                all.join(",")
+            }
+        }
+        ServiceType::ExternalName => svc.spec.external_name.clone().unwrap_or_default(),
+    }
+}
+
+/// "a=1,b=2" sorted by key, or "<none>", as upstream's labels.FormatLabels
+fn format_labels(labels: Option<&HashMap<String, String>>) -> String {
+    let sorted: BTreeMap<&String, &String> = labels.into_iter().flatten().collect();
+    if sorted.is_empty() {
+        return "<none>".to_string();
+    }
+    sorted
+        .iter()
+        .map(|(k, v)| format!("{}={}", k, v))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// A LabelSelector in selector syntax ("app=web,tier in (a,b)"), as upstream's
+/// LabelSelectorAsSelector(...).String(): requirements sorted by key, values sorted
+fn format_label_selector(selector: &LabelSelector) -> String {
+    let mut requirements: Vec<(&str, String)> = selector
+        .match_labels
+        .iter()
+        .flatten()
+        .map(|(k, v)| (k.as_str(), format!("{}={}", k, v)))
+        .collect();
+    for expr in selector.match_expressions.iter().flatten() {
+        let mut values: Vec<&str> = expr.values.iter().flatten().map(String::as_str).collect();
+        values.sort_unstable();
+        let values = values.join(",");
+        let requirement = match expr.operator.as_str() {
+            "In" => format!("{} in ({})", expr.key, values),
+            "NotIn" => format!("{} notin ({})", expr.key, values),
+            "Exists" => expr.key.clone(),
+            "DoesNotExist" => format!("!{}", expr.key),
+            _ => return "<invalid>".to_string(),
+        };
+        requirements.push((expr.key.as_str(), requirement));
+    }
+    requirements.sort_by(|a, b| a.0.cmp(b.0));
+    requirements
+        .into_iter()
+        .map(|(_, r)| r)
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
 /// Trait for extracting metadata from resources
 pub trait HasMetadata {
     fn metadata(&self) -> &ObjectMeta;
@@ -389,5 +659,253 @@ mod tests {
         assert!(wants_table(Some("application/json;as=Table;v=v1")));
         assert!(!wants_table(Some("application/json")));
         assert!(!wants_table(None));
+    }
+
+    fn service(spec: serde_json::Value, status: serde_json::Value) -> Service {
+        serde_json::from_value(serde_json::json!({
+            "apiVersion": "v1",
+            "kind": "Service",
+            "metadata": {"name": "svc"},
+            "spec": spec,
+            "status": status,
+        }))
+        .unwrap()
+    }
+
+    fn cells(table: &Table) -> Vec<Vec<String>> {
+        table
+            .rows
+            .iter()
+            .map(|r| {
+                r.cells
+                    .iter()
+                    .map(|c| match c {
+                        serde_json::Value::String(s) => s.clone(),
+                        other => other.to_string(),
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn test_services_table_columns() {
+        let table = services_table(
+            vec![service(serde_json::json!({}), serde_json::json!({}))],
+            None,
+        );
+        let columns: Vec<(&str, i32)> = table
+            .column_definitions
+            .iter()
+            .map(|c| (c.name.as_str(), c.priority))
+            .collect();
+        assert_eq!(
+            columns,
+            vec![
+                ("NAME", 0),
+                ("TYPE", 0),
+                ("CLUSTER-IP", 0),
+                ("EXTERNAL-IP", 0),
+                ("PORT(S)", 0),
+                ("AGE", 0),
+                ("SELECTOR", 1),
+            ]
+        );
+        assert_eq!(table.rows[0].cells.len(), columns.len());
+        assert!(table.rows[0].object.is_some());
+    }
+
+    #[test]
+    fn test_services_table_cells() {
+        let services = vec![
+            service(
+                serde_json::json!({
+                    "clusterIP": "10.96.0.12",
+                    "clusterIPs": ["10.96.0.12"],
+                    "selector": {"tier": "cache", "app": "redis"},
+                    "ports": [{"port": 6379}, {"port": 53, "protocol": "UDP"}],
+                }),
+                serde_json::json!({}),
+            ),
+            service(
+                serde_json::json!({
+                    "type": "NodePort",
+                    "clusterIP": "10.96.0.13",
+                    "externalIPs": ["192.0.2.1"],
+                    "ports": [{"port": 80, "nodePort": 30080, "protocol": "TCP"}],
+                }),
+                serde_json::json!({}),
+            ),
+            service(
+                serde_json::json!({"type": "LoadBalancer", "ports": [{"port": 443}]}),
+                serde_json::json!({}),
+            ),
+            service(
+                serde_json::json!({"type": "LoadBalancer", "externalIPs": ["192.0.2.9"]}),
+                serde_json::json!({"loadBalancer": {"ingress": [
+                    {"hostname": "lb.example.com"},
+                    {"ip": "203.0.113.7"},
+                ]}}),
+            ),
+            service(
+                serde_json::json!({"type": "ExternalName", "externalName": "db.example.com"}),
+                serde_json::json!({}),
+            ),
+            service(
+                serde_json::json!({"clusterIP": "None"}),
+                serde_json::json!({}),
+            ),
+        ];
+        let rows: Vec<Vec<String>> = cells(&services_table(services, None))
+            .into_iter()
+            .map(|mut r| {
+                r.remove(5); // AGE
+                r.remove(0); // NAME
+                r
+            })
+            .collect();
+        let expected = [
+            [
+                "ClusterIP",
+                "10.96.0.12",
+                "<none>",
+                "6379/TCP,53/UDP",
+                "app=redis,tier=cache",
+            ],
+            [
+                "NodePort",
+                "10.96.0.13",
+                "192.0.2.1",
+                "80:30080/TCP",
+                "<none>",
+            ],
+            ["LoadBalancer", "<none>", "<pending>", "443/TCP", "<none>"],
+            [
+                "LoadBalancer",
+                "<none>",
+                "203.0.113.7,lb.example.com,192.0.2.9",
+                "<none>",
+                "<none>",
+            ],
+            [
+                "ExternalName",
+                "<none>",
+                "db.example.com",
+                "<none>",
+                "<none>",
+            ],
+            ["ClusterIP", "None", "<none>", "<none>", "<none>"],
+        ];
+        assert_eq!(
+            rows,
+            expected.map(|r| r.map(String::from).to_vec()).to_vec()
+        );
+    }
+
+    #[test]
+    fn test_deployments_table() {
+        let deployment: Deployment = serde_json::from_value(serde_json::json!({
+            "apiVersion": "apps/v1",
+            "kind": "Deployment",
+            "metadata": {"name": "web"},
+            "spec": {
+                "replicas": 3,
+                "selector": {
+                    "matchLabels": {"app": "web"},
+                    "matchExpressions": [
+                        {"key": "tier", "operator": "In", "values": ["front", "edge"]},
+                        {"key": "canary", "operator": "DoesNotExist"},
+                    ],
+                },
+                "template": {"spec": {"containers": [
+                    {"name": "nginx", "image": "nginx:1.27"},
+                    {"name": "sidecar", "image": "busybox"},
+                ]}},
+            },
+            "status": {"replicas": 3, "updatedReplicas": 3, "readyReplicas": 2, "availableReplicas": 2},
+        }))
+        .unwrap();
+        let mut unscaled = deployment.clone();
+        unscaled.metadata.name = "new".to_string();
+        unscaled.spec.replicas = None;
+        unscaled.status = None;
+
+        let table = deployments_table(vec![deployment, unscaled], Some("7".to_string()));
+        let columns: Vec<(&str, i32)> = table
+            .column_definitions
+            .iter()
+            .map(|c| (c.name.as_str(), c.priority))
+            .collect();
+        assert_eq!(
+            columns,
+            vec![
+                ("NAME", 0),
+                ("READY", 0),
+                ("UP-TO-DATE", 0),
+                ("AVAILABLE", 0),
+                ("AGE", 0),
+                ("CONTAINERS", 1),
+                ("IMAGES", 1),
+                ("SELECTOR", 1),
+            ]
+        );
+        assert_eq!(table.metadata.resource_version, Some("7".to_string()));
+        assert_eq!(table.rows[0].cells[2], serde_json::json!(3));
+
+        let rows: Vec<Vec<String>> = cells(&table)
+            .into_iter()
+            .map(|mut r| {
+                r.remove(4); // AGE
+                r
+            })
+            .collect();
+        let selector = "app=web,!canary,tier in (edge,front)";
+        assert_eq!(
+            rows[0],
+            [
+                "web",
+                "2/3",
+                "3",
+                "2",
+                "nginx,sidecar",
+                "nginx:1.27,busybox",
+                selector
+            ]
+        );
+        assert_eq!(
+            rows[1],
+            [
+                "new",
+                "0/1",
+                "0",
+                "0",
+                "nginx,sidecar",
+                "nginx:1.27,busybox",
+                selector
+            ]
+        );
+    }
+
+    #[test]
+    fn test_format_label_selector() {
+        let selector =
+            |v: serde_json::Value| -> LabelSelector { serde_json::from_value(v).unwrap() };
+        assert_eq!(format_label_selector(&selector(serde_json::json!({}))), "");
+        assert_eq!(
+            format_label_selector(&selector(serde_json::json!({
+                "matchLabels": {"b": "2", "a": "1"},
+                "matchExpressions": [
+                    {"key": "c", "operator": "NotIn", "values": ["y", "x"]},
+                    {"key": "aa", "operator": "Exists"},
+                ],
+            }))),
+            "a=1,aa,b=2,c notin (x,y)"
+        );
+        assert_eq!(
+            format_label_selector(&selector(serde_json::json!({
+                "matchExpressions": [{"key": "a", "operator": "Bogus"}],
+            }))),
+            "<invalid>"
+        );
     }
 }
