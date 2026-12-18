@@ -13,7 +13,7 @@ pub const SERVICE_ACCOUNT_ISSUER: &str = "https://kubernetes.default.svc.cluster
 /// Nested kubernetes.io claim in JWT tokens (matches K8s pkg/serviceaccount/claims.go)
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct KubernetesClaims {
-    #[serde(skip_serializing_if = "String::is_empty")]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub namespace: String,
     #[serde(rename = "serviceaccount")]
     pub svcacct: KubeRef,
@@ -26,9 +26,9 @@ pub struct KubernetesClaims {
 /// Name+UID reference used in kubernetes.io JWT claims
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct KubeRef {
-    #[serde(skip_serializing_if = "String::is_empty")]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub name: String,
-    #[serde(skip_serializing_if = "String::is_empty")]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub uid: String,
 }
 
@@ -1024,6 +1024,41 @@ impl WebhookTokenAuthenticator {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Empty name/uid/namespace are left out of the kubernetes.io claim when
+    /// signing; reading the token must not require them.
+    #[test]
+    fn a_token_with_an_empty_uid_validates() {
+        let manager = TokenManager::new(b"secret");
+        let claims = ServiceAccountClaims::new("sa".into(), "default".into(), "".into(), 1);
+        let validated = manager
+            .validate_token(&manager.generate_token(claims).unwrap())
+            .unwrap();
+        assert_eq!(validated.sub, "system:serviceaccount:default:sa");
+        assert_eq!(validated.kubernetes.unwrap().svcacct.uid, "");
+    }
+
+    /// Regression: new_rsa's key-pair check signs a token with an empty uid,
+    /// which could not be read back, so sa.key/sa.pub were never used.
+    #[test]
+    fn new_rsa_loads_a_matching_key_pair_and_rejects_a_mismatched_one() {
+        let key = || {
+            rcgen::KeyPair::generate_rsa_for(&rcgen::PKCS_RSA_SHA256, rcgen::RsaKeySize::_2048)
+                .unwrap()
+        };
+        let (a, b) = (key(), key());
+
+        let manager =
+            TokenManager::new_rsa(a.serialize_pem().as_bytes(), a.public_key_pem().as_bytes())
+                .unwrap();
+        assert_eq!(manager.algorithm, Algorithm::RS256);
+        assert_eq!(manager.public_jwk().unwrap()["alg"], "RS256");
+
+        assert!(
+            TokenManager::new_rsa(a.serialize_pem().as_bytes(), b.public_key_pem().as_bytes(),)
+                .is_err()
+        );
+    }
 
     #[test]
     fn separate_components_use_the_same_persistent_es256_key() {
