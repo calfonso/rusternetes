@@ -1,6 +1,6 @@
 use chrono::Utc;
 use rusternetes_common::{
-    resources::{Node, Pod, PriorityClass},
+    resources::{Event, EventSource, EventType, Node, ObjectReference, Pod, PriorityClass},
     types::Phase,
 };
 use rusternetes_storage::{
@@ -380,32 +380,14 @@ impl<S: Storage + Send + Sync + 'static> Scheduler<S> {
                     pod.metadata.name,
                     chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0) as u64
                 );
-                let event = serde_json::json!({
-                    "apiVersion": "v1",
-                    "kind": "Event",
-                    "metadata": {
-                        "name": event_name,
-                        "namespace": pod_ns,
-                    },
-                    "involvedObject": {
-                        "apiVersion": "v1",
-                        "kind": "Pod",
-                        "name": pod.metadata.name,
-                        "namespace": pod_ns,
-                        "uid": pod.metadata.uid,
-                    },
-                    "reason": "FailedScheduling",
-                    "message": sched_message,
-                    "type": "Warning",
-                    "source": {
-                        "component": "default-scheduler",
-                    },
-                    "firstTimestamp": chrono::Utc::now().to_rfc3339(),
-                    "lastTimestamp": chrono::Utc::now().to_rfc3339(),
-                    "count": 1,
-                });
-                let event_key = build_key("events", Some(pod_ns), &event_name);
-                let _ = self.storage.create(&event_key, &event).await;
+                self.record_pod_event(
+                    pod,
+                    &event_name,
+                    "FailedScheduling",
+                    sched_message.clone(),
+                    EventType::Warning,
+                )
+                .await;
             }
         }
     }
@@ -858,39 +840,7 @@ impl<S: Storage + Send + Sync + 'static> Scheduler<S> {
             Ok(_) => {
                 info!("Successfully bound pod to node {}", node_name);
 
-                // Create a Scheduled event (K8s scheduler always creates this)
-                let pod_ns = pod.metadata.namespace.as_deref().unwrap_or("default");
-                let event_name = format!(
-                    "{}.sched.{}",
-                    pod.metadata.name,
-                    chrono::Utc::now().format("%Y%m%d%H%M%S")
-                );
-                let event = serde_json::json!({
-                    "apiVersion": "v1",
-                    "kind": "Event",
-                    "metadata": {
-                        "name": event_name,
-                        "namespace": pod_ns,
-                    },
-                    "involvedObject": {
-                        "apiVersion": "v1",
-                        "kind": "Pod",
-                        "name": pod.metadata.name,
-                        "namespace": pod_ns,
-                        "uid": pod.metadata.uid,
-                    },
-                    "reason": "Scheduled",
-                    "message": format!("Successfully assigned {}/{} to {}", pod_ns, pod.metadata.name, node_name),
-                    "type": "Normal",
-                    "source": {
-                        "component": "default-scheduler",
-                    },
-                    "firstTimestamp": chrono::Utc::now().to_rfc3339(),
-                    "lastTimestamp": chrono::Utc::now().to_rfc3339(),
-                    "count": 1,
-                });
-                let event_key = rusternetes_storage::build_key("events", Some(pod_ns), &event_name);
-                let _ = self.storage.create(&event_key, &event).await;
+                self.record_scheduled_event(&pod, node_name).await;
 
                 Ok(())
             }
@@ -925,9 +875,67 @@ impl<S: Storage + Send + Sync + 'static> Scheduler<S> {
                 }
                 self.storage.update(&key, &fresh_pod).await?;
                 info!("Successfully bound pod to node {} (retry)", node_name);
+                self.record_scheduled_event(&fresh_pod, node_name).await;
                 Ok(())
             }
             Err(e) => Err(e),
+        }
+    }
+
+    /// Record the Scheduled event for a pod just bound to `node_name`.
+    async fn record_scheduled_event(&self, pod: &Pod, node_name: &str) {
+        let namespace = pod.metadata.namespace.as_deref().unwrap_or("default");
+        let name = format!(
+            "{}.sched.{}",
+            pod.metadata.name,
+            Utc::now().format("%Y%m%d%H%M%S")
+        );
+        let message = format!(
+            "Successfully assigned {}/{} to {}",
+            namespace, pod.metadata.name, node_name
+        );
+        self.record_pod_event(pod, &name, "Scheduled", message, EventType::Normal)
+            .await;
+    }
+
+    /// Store an event about `pod` from default-scheduler. `Event::new` sets
+    /// metadata.creationTimestamp, which kubectl needs for the event's AGE.
+    async fn record_pod_event(
+        &self,
+        pod: &Pod,
+        name: &str,
+        reason: &str,
+        message: String,
+        event_type: EventType,
+    ) {
+        let namespace = pod.metadata.namespace.as_deref().unwrap_or("default");
+        let involved_object = ObjectReference {
+            kind: Some("Pod".to_string()),
+            namespace: Some(namespace.to_string()),
+            name: Some(pod.metadata.name.clone()),
+            uid: Some(pod.metadata.uid.clone()),
+            api_version: Some("v1".to_string()),
+            resource_version: None,
+            field_path: None,
+        };
+        let mut event = Event::new(
+            name.to_string(),
+            namespace.to_string(),
+            involved_object,
+            reason.to_string(),
+            message,
+            event_type,
+        );
+        event.source = EventSource {
+            component: "default-scheduler".to_string(),
+            host: None,
+        };
+        let key = build_key("events", Some(namespace), name);
+        if let Err(e) = self.storage.create(&key, &event).await {
+            debug!(
+                "Failed to record {} event for pod {}: {}",
+                reason, pod.metadata.name, e
+            );
         }
     }
 
@@ -1752,6 +1760,10 @@ mod tests {
             has_failed_event,
             "Should have a FailedScheduling event for unschedulable pod"
         );
+        assert!(events
+            .iter()
+            .filter(|e| e["reason"] == "FailedScheduling")
+            .all(|e| e["metadata"]["creationTimestamp"].is_string()));
     }
 
     #[tokio::test]
@@ -2481,6 +2493,44 @@ mod tests {
             bound.spec.as_ref().and_then(|s| s.node_name.as_deref()),
             Some("node-1")
         );
+    }
+
+    async fn bind_and_list_scheduled_events(conflicts: usize) -> Vec<Event> {
+        let storage = Arc::new(MemoryStorage::new());
+        let scheduler =
+            Scheduler::new_with_name(storage.clone(), 1, "default-scheduler".to_string());
+        let pod = make_pending_pod("web", "default");
+        storage
+            .create(&build_key("pods", Some("default"), "web"), &pod)
+            .await
+            .unwrap();
+        storage.inject_conflicts(conflicts);
+
+        scheduler.bind_pod_to_node(pod, "node-1").await.unwrap();
+
+        let events: Vec<Event> = storage.list("/registry/events/default/").await.unwrap();
+        events
+            .into_iter()
+            .filter(|e| e.reason == "Scheduled")
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn bind_records_one_scheduled_event_with_a_creation_timestamp() {
+        let events = bind_and_list_scheduled_events(0).await;
+        assert_eq!(events.len(), 1);
+        let event = &events[0];
+        assert_eq!(event.message, "Successfully assigned default/web to node-1");
+        assert_eq!(event.source.component, "default-scheduler");
+        assert_eq!(event.involved_object.name.as_deref(), Some("web"));
+        assert!(event.metadata.creation_timestamp.is_some());
+    }
+
+    #[tokio::test]
+    async fn bind_retried_after_a_conflict_still_records_scheduled() {
+        let events = bind_and_list_scheduled_events(1).await;
+        assert_eq!(events.len(), 1);
+        assert!(events[0].metadata.creation_timestamp.is_some());
     }
 
     #[tokio::test]

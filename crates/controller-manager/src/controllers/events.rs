@@ -134,26 +134,8 @@ impl<S: Storage + 'static> EventsController<S> {
             use rusternetes_common::types::Phase;
 
             match &status.phase {
-                Some(Phase::Pending) => {
-                    // Check if pod is scheduled
-                    if let Some(spec) = &pod.spec {
-                        if spec.node_name.as_deref().is_some_and(|n| !n.is_empty()) {
-                            self.create_event_if_new(
-                                namespace,
-                                &pod_ref,
-                                "Scheduled",
-                                &format!(
-                                    "Successfully assigned {} to {}",
-                                    pod_name,
-                                    spec.node_name.as_deref().unwrap_or("node")
-                                ),
-                                EventType::Normal,
-                                Some("scheduler".to_string()),
-                            )
-                            .await?;
-                        }
-                    }
-                }
+                // The scheduler records Scheduled itself when it binds the pod.
+                Some(Phase::Pending) => {}
                 Some(Phase::Running) => {
                     self.create_event_if_new(
                         namespace,
@@ -502,6 +484,33 @@ mod tests {
         assert_eq!(event.reason, "Started");
         assert_eq!(event.message, "Pod started successfully");
         assert_eq!(event.count, 1);
+    }
+
+    #[tokio::test]
+    async fn test_scheduled_pod_gets_no_second_scheduled_event() {
+        use rusternetes_storage::MemoryStorage;
+
+        let storage = Arc::new(MemoryStorage::new());
+        let controller = EventsController::new(storage.clone(), 5);
+        let pod = create_test_pod(
+            "bound-pod",
+            "default",
+            "Pending",
+            Some("node-1".to_string()),
+        );
+        storage
+            .create("/registry/pods/default/bound-pod", &pod)
+            .await
+            .unwrap();
+
+        controller.reconcile_all().await.unwrap();
+
+        let events: Vec<Event> = storage.list("/registry/events/default/").await.unwrap();
+        assert!(
+            events.iter().all(|e| e.reason != "Scheduled"),
+            "the scheduler records Scheduled; events: {:?}",
+            events.iter().map(|e| &e.reason).collect::<Vec<_>>()
+        );
     }
 
     #[tokio::test]
