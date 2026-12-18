@@ -142,11 +142,12 @@ impl Default for Table {
     }
 }
 
-/// Helper function to create a table for Pods
-pub fn pods_table<T>(pods: Vec<T>, resource_version: Option<String>) -> Table
-where
-    T: Serialize + HasPodInfo,
-{
+/// Table for Pods with the columns and cells of upstream's printPod.
+/// IP, NODE, NOMINATED NODE and READINESS GATES have priority 1 (`-o wide`).
+pub fn pods_table(
+    pods: Vec<rusternetes_common::resources::Pod>,
+    resource_version: Option<String>,
+) -> Table {
     let mut table = Table::new()
         .add_column(
             "NAME",
@@ -166,27 +167,36 @@ where
             "STATUS",
             "string",
             "",
-            "The aggregate state of the containers in this pod",
+            "The aggregate status of the containers in this pod",
             0,
         )
         .add_column(
             "RESTARTS",
-            "integer",
+            "string",
             "",
-            "The number of times the containers in this pod have been restarted",
+            "The number of times the containers in this pod have been restarted and when the last container in this pod has restarted",
             0,
         )
-        .add_column("AGE", "string", "", "Age of the pod", 0);
+        .add_column("AGE", "string", "", "Age of the pod", 0)
+        .add_column("IP", "string", "", "IP address allocated to the pod", 1)
+        .add_column("NODE", "string", "", "The node the pod is bound to", 1)
+        .add_column(
+            "NOMINATED NODE",
+            "string",
+            "",
+            "The node preemption nominated for the pod",
+            1,
+        )
+        .add_column(
+            "READINESS GATES",
+            "string",
+            "",
+            "How many of the pod's readiness gates are true",
+            1,
+        );
 
     for pod in pods {
-        let info = pod.pod_info();
-        let cells = vec![
-            serde_json::Value::String(info.name),
-            serde_json::Value::String(info.ready),
-            serde_json::Value::String(info.status),
-            serde_json::Value::Number(info.restarts.into()),
-            serde_json::Value::String(info.age),
-        ];
+        let cells = pod_cells(&pod);
         let object = serde_json::to_value(&pod).ok();
         table = table.add_row(cells, object);
     }
@@ -511,37 +521,25 @@ pub trait HasMetadata {
     fn metadata(&self) -> &ObjectMeta;
 }
 
-/// Pod-specific information for table display
-pub struct PodInfo {
-    pub name: String,
-    pub ready: String,
-    pub status: String,
-    pub restarts: i32,
-    pub age: String,
-}
-
-/// Trait for extracting pod information
-pub trait HasPodInfo {
-    fn pod_info(&self) -> PodInfo;
-}
-
 /// Format age from metadata
 fn format_age(metadata: &ObjectMeta) -> String {
-    if let Some(creation_time) = &metadata.creation_timestamp {
-        let now = chrono::Utc::now();
-        let duration = now.signed_duration_since(*creation_time);
+    match metadata.creation_timestamp {
+        Some(created) => format_since(created),
+        None => "<unknown>".to_string(),
+    }
+}
 
-        if duration.num_days() > 0 {
-            format!("{}d", duration.num_days())
-        } else if duration.num_hours() > 0 {
-            format!("{}h", duration.num_hours())
-        } else if duration.num_minutes() > 0 {
-            format!("{}m", duration.num_minutes())
-        } else {
-            format!("{}s", duration.num_seconds().max(0))
-        }
+/// Time since `t` in its largest whole unit: "3d", "5h", "2m", "9s"
+fn format_since(t: chrono::DateTime<chrono::Utc>) -> String {
+    let duration = chrono::Utc::now().signed_duration_since(t);
+    if duration.num_days() > 0 {
+        format!("{}d", duration.num_days())
+    } else if duration.num_hours() > 0 {
+        format!("{}h", duration.num_hours())
+    } else if duration.num_minutes() > 0 {
+        format!("{}m", duration.num_minutes())
     } else {
-        "<unknown>".to_string()
+        format!("{}s", duration.num_seconds().max(0))
     }
 }
 
@@ -586,55 +584,485 @@ impl HasMetadata for rusternetes_common::resources::ReplicaSet {
     }
 }
 
-impl HasPodInfo for rusternetes_common::resources::Pod {
-    fn pod_info(&self) -> PodInfo {
-        use rusternetes_common::types::Phase;
+/// One pod's cells, as upstream's printPod computes them
+fn pod_cells(pod: &rusternetes_common::resources::Pod) -> Vec<serde_json::Value> {
+    use rusternetes_common::resources::ContainerState;
+    use rusternetes_common::types::Phase;
 
-        let name = self.metadata.name.clone();
-        let age = format_age(&self.metadata);
+    let spec = pod.spec.as_ref();
+    let status = pod.status.as_ref();
+    let init_specs = spec
+        .and_then(|s| s.init_containers.as_deref())
+        .unwrap_or_default();
+    let restartable = |name: &str| {
+        init_specs
+            .iter()
+            .any(|c| c.name == name && c.restart_policy.as_deref() == Some("Always"))
+    };
+    let conditions = status
+        .and_then(|s| s.conditions.as_deref())
+        .unwrap_or_default();
+    let condition_true = |kind: &str| {
+        conditions
+            .iter()
+            .any(|c| c.condition_type == kind && c.status == "True")
+    };
 
-        // Calculate ready count and status
-        let (ready_count, total_count, status, restarts) = if let Some(pod_status) = &self.status {
-            let status_str = match &pod_status.phase {
-                Some(Phase::Pending) => "Pending",
-                Some(Phase::Running) => "Running",
-                Some(Phase::Succeeded) => "Succeeded",
-                Some(Phase::Failed) => "Failed",
-                Some(Phase::Unknown) => "Unknown",
-                Some(Phase::Active) => "Active",
-                Some(Phase::Terminating) => "Terminating",
-                None => "Pending",
+    let phase = status.and_then(|s| s.phase.as_ref());
+    let phase_name = match phase {
+        Some(Phase::Pending) | None => "Pending",
+        Some(Phase::Running) => "Running",
+        Some(Phase::Succeeded) => "Succeeded",
+        Some(Phase::Failed) => "Failed",
+        Some(Phase::Unknown) => "Unknown",
+        Some(Phase::Active) => "Active",
+        Some(Phase::Terminating) => "Terminating",
+    };
+    let mut reason = status
+        .and_then(|s| s.reason.clone())
+        .filter(|r| !r.is_empty())
+        .unwrap_or_else(|| phase_name.to_string());
+    if conditions.iter().any(|c| {
+        c.condition_type == "PodScheduled" && c.reason.as_deref() == Some("SchedulingGated")
+    }) {
+        reason = "SchedulingGated".to_string();
+    }
+
+    let total = spec.map_or(0, |s| s.containers.len())
+        + init_specs
+            .iter()
+            .filter(|c| c.restart_policy.as_deref() == Some("Always"))
+            .count();
+    let mut ready = 0;
+    let mut restarts = 0;
+    let mut restartable_restarts = 0;
+    let mut last_restart = None;
+    let mut last_restartable_restart = None;
+
+    let mut initializing = false;
+    let init_statuses = status
+        .and_then(|s| s.init_container_statuses.as_deref())
+        .unwrap_or_default();
+    for (i, c) in init_statuses.iter().enumerate() {
+        let finished = last_finished_at(c);
+        restarts += c.restart_count;
+        last_restart = last_restart.max(finished);
+        if restartable(&c.name) {
+            restartable_restarts += c.restart_count;
+            last_restartable_restart = last_restartable_restart.max(finished);
+        }
+        match &c.state {
+            Some(ContainerState::Terminated { exit_code: 0, .. }) => continue,
+            _ if restartable(&c.name) && c.started == Some(true) => {
+                if c.ready {
+                    ready += 1;
+                }
+                continue;
+            }
+            Some(ContainerState::Terminated {
+                reason: r,
+                signal,
+                exit_code,
+                ..
+            }) => {
+                reason = match r.as_deref().filter(|r| !r.is_empty()) {
+                    Some(r) => format!("Init:{r}"),
+                    None => match signal.filter(|s| *s != 0) {
+                        Some(s) => format!("Init:Signal:{s}"),
+                        None => format!("Init:ExitCode:{exit_code}"),
+                    },
+                };
+            }
+            Some(ContainerState::Waiting {
+                reason: Some(r), ..
+            }) if !r.is_empty() && r != "PodInitializing" => {
+                reason = format!("Init:{r}");
+            }
+            _ => reason = format!("Init:{}/{}", i, init_specs.len()),
+        }
+        initializing = true;
+        break;
+    }
+
+    if !initializing || condition_true("Initialized") {
+        restarts = restartable_restarts;
+        last_restart = last_restartable_restart;
+        let mut has_running = false;
+        let statuses = status
+            .and_then(|s| s.container_statuses.as_deref())
+            .unwrap_or_default();
+        for c in statuses.iter().rev() {
+            restarts += c.restart_count;
+            last_restart = last_restart.max(last_finished_at(c));
+            match &c.state {
+                Some(ContainerState::Waiting {
+                    reason: Some(r), ..
+                }) if !r.is_empty() => {
+                    reason = r.clone();
+                }
+                Some(ContainerState::Terminated {
+                    reason: Some(r), ..
+                }) if !r.is_empty() => {
+                    reason = r.clone();
+                }
+                Some(ContainerState::Terminated {
+                    signal, exit_code, ..
+                }) => {
+                    reason = match signal.filter(|s| *s != 0) {
+                        Some(s) => format!("Signal:{s}"),
+                        None => format!("ExitCode:{exit_code}"),
+                    };
+                }
+                Some(ContainerState::Running { .. }) if c.ready => {
+                    has_running = true;
+                    ready += 1;
+                }
+                _ => {}
+            }
+        }
+        if reason == "Completed" && has_running {
+            reason = if condition_true("Ready") {
+                "Running"
+            } else {
+                "NotReady"
             }
             .to_string();
-
-            // Count ready containers
-            let container_statuses = pod_status.container_statuses.as_ref();
-            let ready = container_statuses
-                .map(|statuses| statuses.iter().filter(|s| s.ready).count())
-                .unwrap_or(0);
-            let total = container_statuses
-                .map(|statuses| statuses.len())
-                .unwrap_or(0);
-
-            // Calculate total restarts
-            let restart_count = container_statuses
-                .map(|statuses| statuses.iter().map(|s| s.restart_count).sum::<u32>())
-                .unwrap_or(0);
-
-            (ready, total, status_str, restart_count as i32)
-        } else {
-            (0, 0, "Pending".to_string(), 0)
-        };
-
-        let ready = format!("{}/{}", ready_count, total_count);
-
-        PodInfo {
-            name,
-            ready,
-            status,
-            restarts,
-            age,
         }
+    }
+
+    if pod.metadata.deletion_timestamp.is_some() {
+        if status.and_then(|s| s.reason.as_deref()) == Some("NodeLost") {
+            reason = "Unknown".to_string();
+        } else if !matches!(phase, Some(Phase::Succeeded) | Some(Phase::Failed)) {
+            reason = "Terminating".to_string();
+        }
+    }
+
+    let restarts = match last_restart {
+        Some(t) if restarts != 0 => format!("{} ({} ago)", restarts, format_since(t)),
+        _ => restarts.to_string(),
+    };
+    let none = || "<none>".to_string();
+    let ip = status
+        .and_then(|s| {
+            s.pod_i_ps
+                .as_ref()
+                .and_then(|ips| ips.first())
+                .map(|ip| ip.ip.clone())
+                .or_else(|| s.pod_ip.clone())
+        })
+        .filter(|ip| !ip.is_empty())
+        .unwrap_or_else(none);
+    let node = spec
+        .and_then(|s| s.node_name.clone())
+        .filter(|n| !n.is_empty())
+        .unwrap_or_else(none);
+    let nominated = status
+        .and_then(|s| s.nominated_node_name.clone())
+        .filter(|n| !n.is_empty())
+        .unwrap_or_else(none);
+    let gates = spec
+        .and_then(|s| s.readiness_gates.as_deref())
+        .unwrap_or_default();
+    let readiness_gates = if gates.is_empty() {
+        none()
+    } else {
+        let met = gates
+            .iter()
+            .filter(|g| {
+                conditions
+                    .iter()
+                    .find(|c| c.condition_type == g.condition_type)
+                    .is_some_and(|c| c.status == "True")
+            })
+            .count();
+        format!("{}/{}", met, gates.len())
+    };
+
+    [
+        pod.metadata.name.clone(),
+        format!("{}/{}", ready, total),
+        reason,
+        restarts,
+        format_age(&pod.metadata),
+        ip,
+        node,
+        nominated,
+        readiness_gates,
+    ]
+    .into_iter()
+    .map(serde_json::Value::String)
+    .collect()
+}
+
+/// When the container last terminated, from its lastState
+fn last_finished_at(
+    c: &rusternetes_common::resources::ContainerStatus,
+) -> Option<chrono::DateTime<chrono::Utc>> {
+    match &c.last_state {
+        Some(rusternetes_common::resources::ContainerState::Terminated { finished_at, .. }) => {
+            *finished_at
+        }
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod pod_table_tests {
+    use super::*;
+
+    fn pod_row(spec: serde_json::Value, status: serde_json::Value) -> Vec<String> {
+        let pod: rusternetes_common::resources::Pod = serde_json::from_value(serde_json::json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": {"name": "p"},
+            "spec": spec,
+            "status": status,
+        }))
+        .unwrap();
+        let mut cells: Vec<String> = pod_cells(&pod)
+            .into_iter()
+            .map(|c| c.as_str().unwrap().to_string())
+            .collect();
+        cells.remove(4); // AGE
+        cells.remove(0); // NAME
+        cells
+    }
+
+    fn containers(names: &[&str]) -> serde_json::Value {
+        names
+            .iter()
+            .map(|n| serde_json::json!({"name": n, "image": "busybox"}))
+            .collect()
+    }
+
+    fn waiting(name: &str, reason: &str) -> serde_json::Value {
+        serde_json::json!({"name": name, "ready": false, "restartCount": 0,
+            "state": {"waiting": {"reason": reason}}})
+    }
+
+    fn running(name: &str, ready: bool) -> serde_json::Value {
+        serde_json::json!({"name": name, "ready": ready, "restartCount": 0,
+            "state": {"running": {}}})
+    }
+
+    fn terminated(name: &str, exit_code: i32, reason: Option<&str>) -> serde_json::Value {
+        serde_json::json!({"name": name, "ready": false, "restartCount": 0,
+            "state": {"terminated": {"exitCode": exit_code, "reason": reason}}})
+    }
+
+    #[test]
+    fn test_pods_table_columns() {
+        let table = pods_table(Vec::new(), None);
+        let columns: Vec<(&str, &str, i32)> = table
+            .column_definitions
+            .iter()
+            .map(|c| (c.name.as_str(), c.column_type.as_str(), c.priority))
+            .collect();
+        assert_eq!(
+            columns,
+            vec![
+                ("NAME", "string", 0),
+                ("READY", "string", 0),
+                ("STATUS", "string", 0),
+                ("RESTARTS", "string", 0),
+                ("AGE", "string", 0),
+                ("IP", "string", 1),
+                ("NODE", "string", 1),
+                ("NOMINATED NODE", "string", 1),
+                ("READINESS GATES", "string", 1),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_pod_ready_and_status() {
+        let two = || serde_json::json!({"containers": containers(&["a", "b"])});
+        let one = || serde_json::json!({"containers": containers(&["a"])});
+        let cases = [
+            // Not started yet: READY counts the spec's containers.
+            (
+                two(),
+                serde_json::json!({"phase": "Pending"}),
+                "0/2",
+                "Pending",
+            ),
+            (
+                one(),
+                serde_json::json!({"phase": "Pending", "reason": "ImagePullBackOff",
+                    "containerStatuses": [waiting("a", "ImagePullBackOff")]}),
+                "0/1",
+                "ImagePullBackOff",
+            ),
+            (
+                two(),
+                serde_json::json!({"phase": "Running",
+                    "containerStatuses": [running("a", true), waiting("b", "CrashLoopBackOff")]}),
+                "1/2",
+                "CrashLoopBackOff",
+            ),
+            (
+                one(),
+                serde_json::json!({"phase": "Failed",
+                    "containerStatuses": [terminated("a", 3, Some("Error"))]}),
+                "0/1",
+                "Error",
+            ),
+            (
+                one(),
+                serde_json::json!({"phase": "Failed",
+                    "containerStatuses": [terminated("a", 137, None)]}),
+                "0/1",
+                "ExitCode:137",
+            ),
+            (
+                one(),
+                serde_json::json!({"phase": "Succeeded",
+                    "containerStatuses": [terminated("a", 0, Some("Completed"))]}),
+                "0/1",
+                "Completed",
+            ),
+            // One container completed, one still running.
+            (
+                two(),
+                serde_json::json!({"phase": "Running",
+                    "conditions": [{"type": "Ready", "status": "False"}],
+                    "containerStatuses": [terminated("a", 0, Some("Completed")), running("b", true)]}),
+                "1/2",
+                "NotReady",
+            ),
+            (
+                two(),
+                serde_json::json!({"phase": "Running",
+                    "containerStatuses": [running("a", true), running("b", true)]}),
+                "2/2",
+                "Running",
+            ),
+            (
+                one(),
+                serde_json::json!({"phase": "Pending",
+                    "conditions": [{"type": "PodScheduled", "status": "False", "reason": "SchedulingGated"}]}),
+                "0/1",
+                "SchedulingGated",
+            ),
+        ];
+        for (spec, status, ready, reason) in cases {
+            let row = pod_row(spec, status.clone());
+            assert_eq!(
+                (row[0].as_str(), row[1].as_str()),
+                (ready, reason),
+                "{status}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_pod_init_container_status() {
+        let spec = serde_json::json!({
+            "initContainers": containers(&["init-a", "init-b"]),
+            "containers": containers(&["app"]),
+        });
+        let cases = [
+            (
+                serde_json::json!([
+                    terminated("init-a", 0, Some("Completed")),
+                    running("init-b", false)
+                ]),
+                "Init:1/2",
+            ),
+            (
+                serde_json::json!([waiting("init-a", "ErrImagePull")]),
+                "Init:ErrImagePull",
+            ),
+            (
+                serde_json::json!([terminated("init-a", 1, Some("Error"))]),
+                "Init:Error",
+            ),
+            (
+                serde_json::json!([terminated("init-a", 2, None)]),
+                "Init:ExitCode:2",
+            ),
+        ];
+        for (init_statuses, reason) in cases {
+            let row = pod_row(
+                spec.clone(),
+                serde_json::json!({"phase": "Pending", "initContainerStatuses": init_statuses}),
+            );
+            assert_eq!((row[0].as_str(), row[1].as_str()), ("0/1", reason));
+        }
+
+        // A sidecar (restartable init container) counts toward READY.
+        let row = pod_row(
+            serde_json::json!({
+                "initContainers": [{"name": "sidecar", "image": "envoy", "restartPolicy": "Always"}],
+                "containers": containers(&["app"]),
+            }),
+            serde_json::json!({
+                "phase": "Running",
+                "conditions": [{"type": "Initialized", "status": "True"}],
+                "initContainerStatuses": [{"name": "sidecar", "ready": true, "restartCount": 0,
+                    "started": true, "state": {"running": {}}}],
+                "containerStatuses": [running("app", true)],
+            }),
+        );
+        assert_eq!((row[0].as_str(), row[1].as_str()), ("2/2", "Running"));
+    }
+
+    #[test]
+    fn test_pod_restarts_terminating_and_wide_cells() {
+        let finished = (chrono::Utc::now() - chrono::Duration::seconds(125)).to_rfc3339();
+        let pod: rusternetes_common::resources::Pod = serde_json::from_value(serde_json::json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": {"name": "web", "deletionTimestamp": chrono::Utc::now().to_rfc3339()},
+            "spec": {
+                "containers": containers(&["a"]),
+                "nodeName": "node-1",
+                "readinessGates": [{"conditionType": "example.com/lb"}, {"conditionType": "example.com/dns"}],
+            },
+            "status": {
+                "phase": "Running",
+                "podIPs": [{"ip": "10.0.0.7"}],
+                "nominatedNodeName": "node-2",
+                "conditions": [{"type": "example.com/lb", "status": "True"},
+                               {"type": "example.com/dns", "status": "False"}],
+                "containerStatuses": [{"name": "a", "ready": true, "restartCount": 4,
+                    "state": {"running": {}},
+                    "lastState": {"terminated": {"exitCode": 1, "finishedAt": finished}}}],
+            },
+        }))
+        .unwrap();
+        let table = pods_table(vec![pod], Some("9".to_string()));
+        let mut cells: Vec<&str> = table.rows[0]
+            .cells
+            .iter()
+            .map(|c| c.as_str().unwrap())
+            .collect();
+        cells.remove(4); // AGE
+        assert_eq!(
+            cells,
+            [
+                "web",
+                "1/1",
+                "Terminating",
+                "4 (2m ago)",
+                "10.0.0.7",
+                "node-1",
+                "node-2",
+                "1/2"
+            ]
+        );
+        assert_eq!(table.metadata.resource_version, Some("9".to_string()));
+        assert!(table.rows[0].object.is_some());
+
+        let row = pod_row(
+            serde_json::json!({"containers": containers(&["a"])}),
+            serde_json::json!({}),
+        );
+        assert_eq!(
+            row,
+            ["0/1", "Pending", "0", "<none>", "<none>", "<none>", "<none>"]
+        );
     }
 }
 
