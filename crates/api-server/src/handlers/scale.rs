@@ -152,15 +152,13 @@ pub async fn update_scale(
     let key = build_key(&resource, Some(&namespace), &name);
     let mut resource_obj: Value = state.storage.get(&key).await?;
 
-    // Update the replicas in the spec
-    if let Some(spec) = resource_obj.get_mut("spec") {
-        if let Some(spec_obj) = spec.as_object_mut() {
-            spec_obj.insert(
-                "replicas".to_string(),
-                Value::Number(scale.spec.replicas.into()),
-            );
-        }
-    }
+    // The Scale's resourceVersion is the parent object's: a stale one is a conflict.
+    check_precondition(
+        &resource_obj,
+        scale.metadata.resource_version.as_deref(),
+        &name,
+    )?;
+    set_replicas(&mut resource_obj, scale.spec.replicas);
 
     // Save the updated resource
     let updated_resource: Value = state.storage.update(&key, &resource_obj).await?;
@@ -222,17 +220,17 @@ pub async fn patch_scale(
         .and_then(|r| r.as_i64())
         .map(|r| r as i32);
 
+    let precondition = patch
+        .pointer("/metadata/resourceVersion")
+        .and_then(Value::as_str);
+
     let mut updated_resource: Value = Value::Null;
     for _retry in 0..5 {
         let mut resource_obj: Value = state.storage.get(&key).await?;
+        check_precondition(&resource_obj, precondition, &name)?;
 
         if let Some(replicas) = new_replicas {
-            // Update the replicas in the resource spec
-            if let Some(spec) = resource_obj.get_mut("spec") {
-                if let Some(spec_obj) = spec.as_object_mut() {
-                    spec_obj.insert("replicas".to_string(), Value::Number(replicas.into()));
-                }
-            }
+            set_replicas(&mut resource_obj, replicas);
         }
 
         // Save the updated resource — retry on conflict
@@ -265,6 +263,40 @@ pub async fn patch_scale(
 }
 
 /// Extract scale information from a resource object
+/// Err(Conflict) when `resource_version`, if given, is not the parent's.
+fn check_precondition(resource: &Value, resource_version: Option<&str>, name: &str) -> Result<()> {
+    crate::handlers::lifecycle::check_resource_version(
+        resource
+            .pointer("/metadata/resourceVersion")
+            .and_then(Value::as_str),
+        resource_version.filter(|rv| !rv.is_empty()),
+        name,
+    )
+}
+
+/// Set spec.replicas and, when it changes, bump metadata.generation as any
+/// other spec change does: clients compare it with status.observedGeneration.
+fn set_replicas(resource: &mut Value, replicas: i32) {
+    let Some(spec) = resource.get_mut("spec").and_then(Value::as_object_mut) else {
+        return;
+    };
+    let changed = spec.get("replicas").and_then(Value::as_i64) != Some(replicas.into());
+    spec.insert("replicas".to_string(), Value::Number(replicas.into()));
+    if !changed {
+        return;
+    }
+    if let Some(metadata) = resource.get_mut("metadata").and_then(Value::as_object_mut) {
+        let generation = metadata
+            .get("generation")
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
+        metadata.insert(
+            "generation".to_string(),
+            Value::Number((generation + 1).into()),
+        );
+    }
+}
+
 fn extract_scale(
     resource: &Value,
     namespace: &str,
