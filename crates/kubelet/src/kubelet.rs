@@ -6269,7 +6269,7 @@ mod tests {
             .insert("ns-b/web".to_string(), None);
 
         kubelet
-            .cleanup_orphaned_containers(&[pod_a.clone()], &[pod_a.clone()])
+            .cleanup_orphaned_containers(std::slice::from_ref(&pod_a), std::slice::from_ref(&pod_a))
             .await
             .unwrap();
 
