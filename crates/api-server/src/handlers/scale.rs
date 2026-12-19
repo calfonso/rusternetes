@@ -20,20 +20,25 @@ use serde_json::Value;
 use std::sync::Arc;
 use tracing::info;
 
-/// Scale represents the scale of a resource
+/// Scale represents the scale of a resource. In a PUT body, like upstream,
+/// only metadata.name and spec are needed: kind and apiVersion come from the
+/// URL, and status is ignored.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Scale {
-    #[serde(rename = "apiVersion")]
+    #[serde(rename = "apiVersion", default)]
     pub api_version: String,
+    #[serde(default)]
     pub kind: String,
     pub metadata: ScaleMetadata,
     pub spec: ScaleSpec,
+    #[serde(default)]
     pub status: ScaleStatus,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ScaleMetadata {
     pub name: String,
+    #[serde(default)]
     pub namespace: String,
     #[serde(rename = "resourceVersion", skip_serializing_if = "Option::is_none")]
     pub resource_version: Option<String>,
@@ -46,7 +51,7 @@ pub struct ScaleSpec {
     pub replicas: i32,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ScaleStatus {
     pub replicas: i32,
     #[serde(skip_serializing_if = "Option::is_none")]

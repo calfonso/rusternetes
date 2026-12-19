@@ -145,3 +145,17 @@ async fn scale_patch_honors_the_resource_version_precondition() {
     assert_eq!(status, 200);
     assert_eq!(stored(&mem).await.0, 5);
 }
+
+#[tokio::test]
+async fn scale_put_needs_only_the_name_and_spec() {
+    // Like upstream: kind and apiVersion come from the URL, namespace from the
+    // path, and status is ignored on update.
+    let (mem, state) = setup().await;
+
+    let minimal = json!({"metadata": {"name": "web"}, "spec": {"replicas": 3}});
+    let (status, body) = send(&state, "PUT", minimal).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["kind"], "Scale");
+    assert_eq!(body["spec"]["replicas"], 3);
+    assert_eq!(stored(&mem).await.0, 3);
+}
