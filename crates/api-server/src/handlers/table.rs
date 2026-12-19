@@ -2,7 +2,7 @@
 ///
 /// This module implements the Table output format that kubectl uses to display
 /// resources in a human-readable table format.
-use rusternetes_common::resources::{Deployment, Service, ServicePort, ServiceType};
+use rusternetes_common::resources::{Deployment, Node, Service, ServicePort, ServiceType};
 use rusternetes_common::types::{LabelSelector, ObjectMeta};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -519,6 +519,128 @@ fn format_label_selector(selector: &LabelSelector) -> String {
 /// Trait for extracting metadata from resources
 pub trait HasMetadata {
     fn metadata(&self) -> &ObjectMeta;
+}
+
+/// Table for nodes, with upstream printNode's columns; the wide ones are priority 1
+pub fn nodes_table(nodes: Vec<Node>, resource_version: Option<String>) -> Table {
+    let mut table = Table::new()
+        .add_column(
+            "NAME",
+            "string",
+            "name",
+            "Name must be unique within a namespace",
+            0,
+        )
+        .add_column("STATUS", "string", "", "The status of the node", 0)
+        .add_column("ROLES", "string", "", "The roles of the node", 0)
+        .add_column("AGE", "string", "", "Age of the node", 0)
+        .add_column(
+            "VERSION",
+            "string",
+            "",
+            "Kubelet Version reported by the node",
+            0,
+        )
+        .add_column(
+            "INTERNAL-IP",
+            "string",
+            "",
+            "Addresses reachable to the node",
+            1,
+        )
+        .add_column(
+            "EXTERNAL-IP",
+            "string",
+            "",
+            "Addresses reachable to the node",
+            1,
+        )
+        .add_column("OS-IMAGE", "string", "", "OS Image reported by the node", 1)
+        .add_column(
+            "KERNEL-VERSION",
+            "string",
+            "",
+            "Kernel Version reported by the node",
+            1,
+        )
+        .add_column(
+            "CONTAINER-RUNTIME",
+            "string",
+            "",
+            "ContainerRuntime Version reported by the node",
+            1,
+        );
+
+    for node in nodes {
+        let cells = node_cells(&node);
+        let object = serde_json::to_value(&node).ok();
+        table = table.add_row(cells, object);
+    }
+
+    table.with_metadata(resource_version, None, None)
+}
+
+/// One node's cells, as upstream's printNode computes them
+fn node_cells(node: &Node) -> Vec<serde_json::Value> {
+    let status = node.status.as_ref();
+    let ready = status
+        .and_then(|s| s.conditions.as_ref())
+        .and_then(|conditions| conditions.iter().find(|c| c.condition_type == "Ready"));
+    let mut state = vec![match ready {
+        Some(c) if c.status == "True" => "Ready",
+        Some(_) => "NotReady",
+        None => "Unknown",
+    }];
+    if node.spec.as_ref().and_then(|s| s.unschedulable) == Some(true) {
+        state.push("SchedulingDisabled");
+    }
+
+    let roles: BTreeSet<&str> = node
+        .metadata
+        .labels
+        .iter()
+        .flatten()
+        .filter_map(
+            |(key, value)| match key.strip_prefix("node-role.kubernetes.io/") {
+                Some(role) if !role.is_empty() => Some(role),
+                None if key == "kubernetes.io/role" && !value.is_empty() => Some(value.as_str()),
+                _ => None,
+            },
+        )
+        .collect();
+    let roles = if roles.is_empty() {
+        "<none>".to_string()
+    } else {
+        roles.into_iter().collect::<Vec<_>>().join(",")
+    };
+
+    let address = |kind: &str| {
+        status
+            .and_then(|s| s.addresses.as_ref())
+            .and_then(|addresses| addresses.iter().find(|a| a.address_type == kind))
+            .map_or("<none>".to_string(), |a| a.address.clone())
+    };
+    let info = status.and_then(|s| s.node_info.as_ref());
+    let reported = |field: fn(&rusternetes_common::resources::NodeSystemInfo) -> &String| {
+        info.map(field)
+            .filter(|v| !v.is_empty())
+            .map_or("<unknown>".to_string(), |v| v.clone())
+    };
+
+    vec![
+        node.metadata.name.clone().into(),
+        state.join(",").into(),
+        roles.into(),
+        format_age(&node.metadata).into(),
+        info.map(|i| i.kubelet_version.clone())
+            .unwrap_or_default()
+            .into(),
+        address("InternalIP").into(),
+        address("ExternalIP").into(),
+        reported(|i| &i.os_image).into(),
+        reported(|i| &i.kernel_version).into(),
+        reported(|i| &i.container_runtime_version).into(),
+    ]
 }
 
 /// Format age from metadata
@@ -1335,5 +1457,95 @@ mod tests {
             }))),
             "<invalid>"
         );
+    }
+}
+
+#[cfg(test)]
+mod node_table_tests {
+    use super::*;
+
+    fn node_row(node: serde_json::Value) -> Vec<String> {
+        let node: Node = serde_json::from_value(node).unwrap();
+        let mut cells: Vec<String> = node_cells(&node)
+            .into_iter()
+            .map(|c| c.as_str().unwrap().to_string())
+            .collect();
+        cells.remove(3); // AGE
+        cells
+    }
+
+    #[test]
+    fn a_reporting_node_shows_its_status_roles_and_system_info() {
+        let row = node_row(serde_json::json!({
+            "apiVersion": "v1",
+            "kind": "Node",
+            "metadata": {"name": "node-1", "labels": {
+                "node-role.kubernetes.io/control-plane": "",
+                "node-role.kubernetes.io/worker": "",
+                "kubernetes.io/hostname": "node-1"
+            }},
+            "spec": {"unschedulable": true},
+            "status": {
+                "conditions": [
+                    {"type": "MemoryPressure", "status": "False"},
+                    {"type": "Ready", "status": "True"}
+                ],
+                "addresses": [
+                    {"type": "Hostname", "address": "node-1"},
+                    {"type": "InternalIP", "address": "172.18.0.3"}
+                ],
+                "nodeInfo": {
+                    "kubeletVersion": "v1.37.2",
+                    "osImage": "Debian GNU/Linux 12",
+                    "kernelVersion": "6.10.14",
+                    "containerRuntimeVersion": "docker://27.4.0"
+                }
+            }
+        }));
+        assert_eq!(
+            row,
+            [
+                "node-1",
+                "Ready,SchedulingDisabled",
+                "control-plane,worker",
+                "v1.37.2",
+                "172.18.0.3",
+                "<none>",
+                "Debian GNU/Linux 12",
+                "6.10.14",
+                "docker://27.4.0",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_node_that_reports_nothing_shows_placeholders() {
+        let row = node_row(serde_json::json!({
+            "apiVersion": "v1",
+            "kind": "Node",
+            "metadata": {"name": "new", "labels": {"kubernetes.io/role": "edge"}}
+        }));
+        assert_eq!(
+            row,
+            [
+                "new",
+                "Unknown",
+                "edge",
+                "",
+                "<none>",
+                "<none>",
+                "<unknown>",
+                "<unknown>",
+                "<unknown>"
+            ]
+        );
+
+        let not_ready = node_row(serde_json::json!({
+            "apiVersion": "v1",
+            "kind": "Node",
+            "metadata": {"name": "gone"},
+            "status": {"conditions": [{"type": "Ready", "status": "Unknown"}]}
+        }));
+        assert_eq!(&not_ready[1..3], ["NotReady", "<none>"]);
     }
 }

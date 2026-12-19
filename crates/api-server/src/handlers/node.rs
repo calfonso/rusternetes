@@ -1,8 +1,8 @@
 use crate::{middleware::AuthContext, state::ApiServerState};
 use axum::{
     extract::{Path, Query, State},
-    http::StatusCode,
-    response::IntoResponse,
+    http::{HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
     Extension, Json,
 };
 use rusternetes_common::{
@@ -60,7 +60,8 @@ pub async fn get(
     State(state): State<Arc<ApiServerState>>,
     Extension(auth_ctx): Extension<AuthContext>,
     Path(name): Path<String>,
-) -> Result<Json<Node>> {
+    headers: HeaderMap,
+) -> Result<Response> {
     debug!("Getting node: {}", name);
 
     // Check authorization
@@ -76,9 +77,14 @@ pub async fn get(
     }
 
     let key = build_key("nodes", None, &name);
-    let node = state.storage.get(&key).await?;
+    let node: Node = state.storage.get(&key).await?;
 
-    Ok(Json(node))
+    if crate::handlers::table::wants_table(headers.get("accept").and_then(|v| v.to_str().ok())) {
+        let resource_version = node.metadata.resource_version.clone();
+        let table = crate::handlers::table::nodes_table(vec![node], resource_version);
+        return Ok(Json(table).into_response());
+    }
+    Ok(Json(node).into_response())
 }
 
 pub async fn update(
@@ -178,6 +184,7 @@ pub async fn list(
     State(state): State<Arc<ApiServerState>>,
     Extension(auth_ctx): Extension<AuthContext>,
     Query(params): Query<HashMap<String, String>>,
+    headers: HeaderMap,
 ) -> Result<axum::response::Response> {
     // Check if this is a watch request
     if params
@@ -229,6 +236,10 @@ pub async fn list(
 
     // Apply field and label selector filtering
     crate::handlers::filtering::apply_selectors(&mut nodes, &params)?;
+
+    if crate::handlers::table::wants_table(headers.get("accept").and_then(|v| v.to_str().ok())) {
+        return Ok(Json(crate::handlers::table::nodes_table(nodes, None)).into_response());
+    }
 
     let list = List::new("NodeList", "v1", nodes);
     Ok(Json(list).into_response())

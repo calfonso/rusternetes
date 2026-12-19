@@ -380,7 +380,8 @@ pub async fn get(
     State(state): State<Arc<ApiServerState>>,
     Extension(auth_ctx): Extension<AuthContext>,
     Path((namespace, name)): Path<(String, String)>,
-) -> Result<Json<Service>> {
+    headers: HeaderMap,
+) -> Result<Response> {
     debug!("Getting service: {}/{}", namespace, name);
 
     // Check authorization
@@ -397,9 +398,14 @@ pub async fn get(
     }
 
     let key = build_key("services", Some(&namespace), &name);
-    let service = state.storage.get(&key).await?;
+    let service: Service = state.storage.get(&key).await?;
 
-    Ok(Json(service))
+    if crate::handlers::table::wants_table(headers.get("accept").and_then(|v| v.to_str().ok())) {
+        let resource_version = service.metadata.resource_version.clone();
+        let table = crate::handlers::table::services_table(vec![service], resource_version);
+        return Ok(Json(table).into_response());
+    }
+    Ok(Json(service).into_response())
 }
 
 pub async fn update(
