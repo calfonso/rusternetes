@@ -109,8 +109,15 @@ impl axum::response::IntoResponse for Error {
                 (StatusCode::NOT_FOUND, clean_msg, "NotFound", details)
             }
             Error::AlreadyExists(msg) => {
-                let details = extract_resource_details(&msg);
-                (StatusCode::CONFLICT, msg, "AlreadyExists", details)
+                // Storage reports the key; name the object like upstream instead.
+                let clean_msg = match resource_and_name(&msg) {
+                    Some((resource, name)) if msg.starts_with("/registry/") => {
+                        format!("{resource} \"{name}\" already exists")
+                    }
+                    _ => msg,
+                };
+                let details = extract_resource_details(&clean_msg);
+                (StatusCode::CONFLICT, clean_msg, "AlreadyExists", details)
             }
             Error::InvalidResource(msg) => {
                 let details = extract_resource_details_for_invalid(&msg);
@@ -170,24 +177,37 @@ impl axum::response::IntoResponse for Error {
     }
 }
 
-/// Extract resource name from error messages and return StatusDetails.
+/// The resource and name an error is about, from a storage key
+/// (`/registry/pods/default/web`) or an upstream-style message
+/// (`pods "web" not found`). None when the message names no object.
 #[cfg(feature = "axum-support")]
-fn extract_resource_details(msg: &str) -> Option<crate::types::StatusDetails> {
-    let path = msg.rsplit(": ").next()?;
-    let name = if path.starts_with("/registry/") {
-        path.rsplit('/').next().unwrap_or(path).to_string()
-    } else {
-        path.to_string()
+fn resource_and_name(msg: &str) -> Option<(String, String)> {
+    let (resource, name) = match msg.strip_prefix("/registry/") {
+        Some(path) => match path.split('/').collect::<Vec<_>>().as_slice() {
+            [resource, _, name] | [resource, name] => (resource.to_string(), name.to_string()),
+            _ => return None,
+        },
+        None => {
+            let (resource, rest) = msg.split_once(" \"")?;
+            let (name, _) = rest.split_once('"')?;
+            (resource.to_string(), name.to_string())
+        }
     };
-
-    if name.is_empty() {
+    if resource.is_empty() || resource.contains(' ') || name.is_empty() {
         return None;
     }
+    Some((resource, name))
+}
 
+/// StatusDetails naming the object an error is about, as upstream sets them
+/// (name, and the resource as kind).
+#[cfg(feature = "axum-support")]
+fn extract_resource_details(msg: &str) -> Option<crate::types::StatusDetails> {
+    let (kind, name) = resource_and_name(msg)?;
     Some(crate::types::StatusDetails {
         name: Some(name),
         group: None,
-        kind: None,
+        kind: Some(kind),
         uid: None,
         causes: None,
         retry_after_seconds: None,
