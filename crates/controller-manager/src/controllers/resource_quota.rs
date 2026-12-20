@@ -261,11 +261,10 @@ impl<S: Storage + 'static> ResourceQuotaController<S> {
             .calculate_usage(namespace, scopes, scope_selector, &hard_keys)
             .await?;
 
-        // Ensure every key in hard also appears in used (default to "0")
-        if let Some(hard) = &quota.spec.hard {
-            for key in hard.keys() {
-                used.entry(key.clone()).or_insert_with(|| "0".to_string());
-            }
+        // Like upstream (quota.Mask), status.used lists exactly the resources in hard.
+        used.retain(|key, _| hard_keys.contains(key));
+        for key in &hard_keys {
+            used.entry(key.clone()).or_insert_with(|| "0".to_string());
         }
 
         // Build the desired status
@@ -1147,6 +1146,47 @@ mod tests {
         let used = status.used.unwrap();
         assert_eq!(used.get("pods").unwrap(), "0");
         assert_eq!(used.get("requests.cpu").unwrap(), "0m");
+    }
+
+    #[tokio::test]
+    async fn status_used_lists_only_the_resources_in_hard() {
+        let storage = Arc::new(MemoryStorage::new());
+        let controller = ResourceQuotaController::new(storage.clone());
+        let quota = ResourceQuota {
+            type_meta: TypeMeta {
+                kind: "ResourceQuota".to_string(),
+                api_version: "v1".to_string(),
+            },
+            metadata: ObjectMeta::new("pods-only").with_namespace("test-ns"),
+            spec: ResourceQuotaSpec {
+                hard: Some(HashMap::from([("pods".to_string(), "1".to_string())])),
+                scopes: None,
+                scope_selector: None,
+            },
+            status: None,
+        };
+        storage
+            .create("/registry/resourcequotas/test-ns/pods-only", &quota)
+            .await
+            .unwrap();
+        storage
+            .create(
+                "/registry/pods/test-ns/web",
+                &make_pod("web", "test-ns", None),
+            )
+            .await
+            .unwrap();
+
+        controller.reconcile_all().await.unwrap();
+
+        let updated: ResourceQuota = storage
+            .get("/registry/resourcequotas/test-ns/pods-only")
+            .await
+            .unwrap();
+        assert_eq!(
+            updated.status.unwrap().used,
+            Some(HashMap::from([("pods".to_string(), "1".to_string())]))
+        );
     }
 
     #[tokio::test]
