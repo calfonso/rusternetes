@@ -663,7 +663,8 @@ pub async fn get(
     Extension(auth_ctx): Extension<AuthContext>,
     Path((namespace, name)): Path<(String, String)>,
     OriginalUri(uri): OriginalUri,
-) -> Result<Json<Pod>> {
+    headers: HeaderMap,
+) -> Result<axum::response::Response> {
     debug!("Getting pod: {}/{}", namespace, name);
 
     // Check authorization
@@ -683,9 +684,14 @@ pub async fn get(
     }
 
     let key = build_key("pods", Some(&namespace), &name);
-    let pod = state.storage.get(&key).await?;
+    let pod: Pod = state.storage.get(&key).await?;
 
-    Ok(Json(pod))
+    if crate::handlers::table::wants_table(headers.get("accept").and_then(|v| v.to_str().ok())) {
+        let resource_version = pod.metadata.resource_version.clone();
+        let table = crate::handlers::table::pods_table(vec![pod], resource_version);
+        return Ok(Json(table).into_response());
+    }
+    Ok(Json(pod).into_response())
 }
 
 #[derive(Clone, Copy)]

@@ -208,7 +208,8 @@ pub async fn get(
     State(state): State<Arc<ApiServerState>>,
     Extension(auth_ctx): Extension<AuthContext>,
     Path((namespace, name)): Path<(String, String)>,
-) -> Result<Json<Deployment>> {
+    headers: HeaderMap,
+) -> Result<axum::response::Response> {
     debug!("Getting deployment: {}/{}", namespace, name);
 
     // Check authorization
@@ -225,9 +226,14 @@ pub async fn get(
     }
 
     let key = build_key("deployments", Some(&namespace), &name);
-    let deployment = state.storage.get(&key).await?;
+    let deployment: Deployment = state.storage.get(&key).await?;
 
-    Ok(Json(deployment))
+    if crate::handlers::table::wants_table(headers.get("accept").and_then(|v| v.to_str().ok())) {
+        let resource_version = deployment.metadata.resource_version.clone();
+        let table = crate::handlers::table::deployments_table(vec![deployment], resource_version);
+        return Ok(Json(table).into_response());
+    }
+    Ok(Json(deployment).into_response())
 }
 
 pub async fn update(
