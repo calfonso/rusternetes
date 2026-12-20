@@ -271,7 +271,8 @@ impl Inner {
         ContainerStateInfo {
             status: Some(status),
             running: Some(status == ContainerStateStatus::Running),
-            oom_killed: Some(false),
+            // Not tracked: the kubelet falls back to the exit code.
+            oom_killed: None,
             pid,
             exit_code: exit.as_ref().map(|e| e.exit_code).or(lost.then_some(255)),
             error: exit

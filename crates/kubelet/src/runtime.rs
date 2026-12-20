@@ -7487,13 +7487,13 @@ impl ContainerRuntime {
                         Some(ContainerState::Terminated {
                             exit_code: exit_code as i32,
                             signal: None,
-                            reason: Some(if exit_code == 0 {
+                            // Like upstream: OOMKilled when the runtime says so; exit 137
+                            // is any SIGKILL (e.g. a stop past its grace period). A runtime
+                            // that cannot tell keeps the exit-code guess.
+                            reason: Some(if state.oom_killed.unwrap_or(exit_code == 137) {
+                                "OOMKilled".to_string()
+                            } else if exit_code == 0 {
                                 "Completed".to_string()
-                            } else if exit_code == 137 {
-                                state
-                                    .error
-                                    .filter(|e| !e.is_empty())
-                                    .unwrap_or_else(|| "OOMKilled".to_string())
                             } else {
                                 state
                                     .error
@@ -13886,6 +13886,40 @@ mod backend_tests {
         // Host network, or no CNI (Docker bridge + pause): none, as before.
         assert_eq!(container_netns(None, true, true, "shop/web-0"), None);
         assert_eq!(container_netns(None, false, false, "shop/web-0"), None);
+    }
+
+    /// Exit 137 is any SIGKILL (a stop past its grace period, `kill -9`): the
+    /// reason is OOMKilled only when the runtime reports an OOM kill.
+    #[tokio::test]
+    async fn exit_137_is_oomkilled_only_when_the_runtime_says_so() {
+        use rusternetes_common::resources::ContainerState;
+        let backend = Arc::new(FakeBackend::new("fake"));
+        let (runtime, _dir) = runtime_with(backend.clone()).await;
+        let pod: rusternetes_common::resources::Pod = serde_json::from_value(serde_json::json!({
+            "apiVersion": "v1", "kind": "Pod", "metadata": {"name": "web", "uid": "web-uid"},
+            "spec": {"restartPolicy": "Never", "containers": [{"name": "app", "image": "example"}]}
+        }))
+        .unwrap();
+        let reason = |oom_killed: bool| {
+            backend.add("default_web_app", "exited", 1);
+            {
+                let mut st = backend.state.lock().unwrap();
+                let app = st.containers.get_mut("default_web_app").unwrap();
+                app.exit_code = Some(137);
+                app.oom_killed = oom_killed;
+            }
+            let runtime = &runtime;
+            let pod = &pod;
+            async move {
+                let statuses = runtime.get_container_statuses(pod).await.unwrap();
+                match &statuses[0].state {
+                    Some(ContainerState::Terminated { reason, .. }) => reason.clone(),
+                    other => panic!("state {other:?}"),
+                }
+            }
+        };
+        assert_eq!(reason(false).await.as_deref(), Some("Error"));
+        assert_eq!(reason(true).await.as_deref(), Some("OOMKilled"));
     }
 
     /// A container the backend no longer has is not reported as running: as

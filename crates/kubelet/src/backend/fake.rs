@@ -16,6 +16,8 @@ pub(crate) struct FakeContainer {
     pub state: &'static str,
     pub created: i64,
     pub exit_code: Option<i64>,
+    /// Reported as `State.OOMKilled`.
+    pub oom_killed: bool,
     pub config: ContainerConfig,
     /// Carries [`MANAGED_LABEL`], as every container the kubelet creates does.
     pub managed: bool,
@@ -70,6 +72,7 @@ impl FakeBackend {
                 state,
                 created,
                 exit_code: (state == "exited").then_some(0),
+                oom_killed: false,
                 config: ContainerConfig::default(),
                 managed,
             },
@@ -189,6 +192,7 @@ impl ContainerBackend for FakeBackend {
                 state: "created",
                 created: chrono::Utc::now().timestamp(),
                 exit_code: None,
+                oom_killed: false,
                 config,
                 managed: true,
             },
@@ -275,6 +279,7 @@ impl ContainerBackend for FakeBackend {
             state: Some(ContainerStateInfo {
                 status: Some(status),
                 running: Some(c.state == "running"),
+                oom_killed: Some(c.oom_killed),
                 exit_code: c.exit_code,
                 ..Default::default()
             }),
