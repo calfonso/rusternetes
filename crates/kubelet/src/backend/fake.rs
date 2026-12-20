@@ -53,6 +53,17 @@ impl FakeBackend {
         self.insert(name, state, created, true);
     }
 
+    /// Add a running kubelet-created container labelled with its pod's UID.
+    pub fn add_for_pod_uid(&self, name: &str, uid: &str) {
+        self.insert(name, "running", 1, true);
+        let mut st = self.state.lock().unwrap();
+        let labels = &mut st.containers.get_mut(name).unwrap().config.labels;
+        labels.insert(
+            rusternetes_common::resources::pod::K8S_POD_UID_LABEL.to_string(),
+            uid.to_string(),
+        );
+    }
+
     /// Add a container the kubelet did not create (another workload on the
     /// same Docker daemon).
     pub fn add_unmanaged(&self, name: &str, state: &'static str, created: i64) {
@@ -253,6 +264,7 @@ impl ContainerBackend for FakeBackend {
                         .as_ref()
                         .and_then(|h| h.network_mode.clone()),
                 }),
+                labels: Some(c.config.labels.clone()),
             })
             .collect())
     }

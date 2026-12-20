@@ -8634,6 +8634,18 @@ impl ContainerRuntime {
     ///
     /// This is the preferred method when the Pod spec is available, as it
     /// allows preStop hooks to be executed before container termination.
+    /// Whether storage now holds a different pod (another UID) under `pod`'s name.
+    async fn name_taken_by_new_pod(&self, pod: &Pod) -> bool {
+        let Some(storage) = &self.storage else {
+            return false;
+        };
+        let key = build_key("pods", Some(pod_namespace(pod)), &pod.metadata.name);
+        matches!(
+            storage.get::<Pod>(&key).await,
+            Ok(current) if current.metadata.uid != pod.metadata.uid
+        )
+    }
+
     pub async fn stop_pod_for(&self, pod: &Pod, grace_period_seconds: i64) -> Result<()> {
         let pod_name = &pod.metadata.name;
         let namespace = pod_namespace(pod);
@@ -8678,8 +8690,12 @@ impl ContainerRuntime {
             );
         }
 
-        // List all containers with this pod prefix
-        let containers = self.list_pod_containers(namespace, pod_name, true).await?;
+        // List all containers with this pod prefix. A pod deleted and created
+        // again under the same name is a new pod (new UID): leave its containers.
+        let mut containers = self.list_pod_containers(namespace, pod_name, true).await?;
+        containers.retain(|c| {
+            pod.metadata.uid.is_empty() || c.pod_uid().is_none_or(|uid| uid == pod.metadata.uid)
+        });
 
         // First pass: execute preStop hooks on all running containers.
         // We must run ALL preStop hooks before stopping ANY containers, because
@@ -8857,6 +8873,16 @@ impl ContainerRuntime {
             if let Err(e) = self.backend.stop_container(pause_id, stop_options).await {
                 warn!("Failed to stop pause container {}: {}", pause_id, e);
             }
+        }
+
+        // The network namespace and the volume directory are keyed by pod name:
+        // once a new pod has that name, they are the new pod's.
+        if self.name_taken_by_new_pod(pod).await {
+            info!(
+                "Pod {}/{} was replaced by a new pod of the same name; leaving its network and volumes",
+                namespace, pod_name
+            );
+            return Ok(());
         }
 
         // Teardown CNI networking if enabled
