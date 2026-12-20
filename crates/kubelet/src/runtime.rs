@@ -705,12 +705,8 @@ fn apply_fsgroup_permissions(root: &std::path::Path, gid: u32) -> std::io::Resul
         depth: 0,
     }];
 
-    loop {
-        let next = match stack.last_mut() {
-            Some(frame) => frame.entries.next(),
-            None => break,
-        };
-        let entry = match next {
+    while let Some(frame) = stack.last_mut() {
+        let entry = match frame.entries.next() {
             Some(Ok(entry)) => entry,
             Some(Err(error)) if skip_entry_error(&error) => continue,
             Some(Err(error)) => return Err(error),
