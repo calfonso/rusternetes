@@ -199,6 +199,45 @@ async fn test_quota_allows_when_under_limit() {
 }
 
 #[tokio::test]
+async fn test_quota_admission_records_usage_only_for_hard_resources() {
+    let storage = Arc::new(MemoryStorage::new());
+    let hard = HashMap::from([("pods".to_string(), "10".to_string())]);
+    let quota = ResourceQuota::new(
+        "pods-only",
+        "test-namespace",
+        ResourceQuotaSpec {
+            hard: Some(hard),
+            scopes: None,
+            scope_selector: None,
+        },
+    );
+    let key = build_key("resourcequotas", Some("test-namespace"), "pods-only");
+    storage.create(&key, &quota).await.unwrap();
+
+    // A running pod that requests CPU, which this quota does not limit.
+    let mut existing = create_minimal_pod("existing", "test-namespace");
+    existing.spec.as_mut().unwrap().containers[0].resources =
+        Some(rusternetes_common::types::ResourceRequirements {
+            limits: None,
+            requests: Some(HashMap::from([("cpu".to_string(), "250m".to_string())])),
+            claims: None,
+        });
+    let existing_key = build_key("pods", Some("test-namespace"), "existing");
+    storage.create(&existing_key, &existing).await.unwrap();
+
+    let pod = create_minimal_pod("test-pod", "test-namespace");
+    assert!(check_resource_quota(&storage, "test-namespace", &pod)
+        .await
+        .unwrap());
+
+    let stored: ResourceQuota = storage.get(&key).await.unwrap();
+    assert_eq!(
+        stored.status.unwrap().used,
+        Some(HashMap::from([("pods".to_string(), "2".to_string())]))
+    );
+}
+
+#[tokio::test]
 async fn test_quota_rejects_when_exceeding_pod_count() {
     let storage = Arc::new(MemoryStorage::new());
 

@@ -720,6 +720,7 @@ impl ContainerBackend for CriBackend {
                 names: docker_name(s.labels.get(NAME_LABEL)?),
                 created: Some(s.created_at / 1_000_000_000),
                 state: Some(state_string(sandbox_state(s.state)).into()),
+                labels: Some(s.labels.clone()),
                 ..Default::default()
             })
         });
@@ -736,6 +737,7 @@ impl ContainerBackend for CriBackend {
                         .copied()
                         .unwrap_or(&c.pod_sandbox_id),
                 ),
+                labels: Some(c.labels),
             })
         });
         let patterns = options

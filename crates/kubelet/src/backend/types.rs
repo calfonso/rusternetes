@@ -51,6 +51,14 @@ impl ContainerSummary {
                 .is_some_and(|(ns, pod, _)| ns == namespace && pod == pod_name)
         })
     }
+
+    /// The UID of the pod this container was created for, when labelled.
+    pub fn pod_uid(&self) -> Option<&str> {
+        self.labels
+            .as_ref()?
+            .get(rusternetes_common::resources::pod::K8S_POD_UID_LABEL)
+            .map(String::as_str)
+    }
 }
 
 /// Options for [`ContainerBackend::remove_container`](super::ContainerBackend::remove_container).
@@ -296,6 +304,8 @@ pub struct ContainerSummary {
     /// `"created"`, `"running"`, `"exited"`, ...
     pub state: Option<String>,
     pub host_config: Option<InspectHostConfig>,
+    /// Container labels, where the backend keeps them.
+    pub labels: Option<HashMap<String, String>>,
 }
 
 /// Result of [`ContainerBackend::inspect_image`](super::ContainerBackend::inspect_image).

@@ -3,7 +3,7 @@ use futures::StreamExt;
 use rusternetes_common::resources::node::Taint;
 use rusternetes_common::resources::pod::{SecretVolumeSource, Toleration, Volume, VolumeMount};
 use rusternetes_common::resources::{
-    ControllerRevision, DaemonSet, DaemonSetStatus, Node, Pod, PodStatus,
+    ControllerRevision, DaemonSet, DaemonSetStatus, Node, Pod, PodSpec, PodStatus,
 };
 use rusternetes_common::types::{OwnerReference, Phase};
 use rusternetes_storage::{build_key, extract_key, Storage, WorkQueue};
@@ -42,6 +42,61 @@ fn pod_tolerates_node_taints(tolerations: &[Toleration], taints: &[Taint]) -> bo
         }
     }
     true
+}
+
+/// Upstream NodeShouldRunDaemonPod, for taints: whether a new daemon pod should
+/// start on the node, and whether one already there should keep running. An
+/// untolerated NoSchedule taint only stops new pods; a running pod is removed
+/// only for an untolerated NoExecute taint.
+fn taint_decision(tolerations: &[Toleration], taints: &[Taint]) -> (bool, bool) {
+    if pod_tolerates_node_taints(tolerations, taints) {
+        return (true, true);
+    }
+    let no_execute: Vec<Taint> = taints
+        .iter()
+        .filter(|t| t.effect == "NoExecute")
+        .cloned()
+        .collect();
+    (false, pod_tolerates_node_taints(tolerations, &no_execute))
+}
+
+/// The template's tolerations plus the ones upstream gives every daemon pod
+/// (AddOrUpdateDaemonPodTolerations), so node problems and cordons neither
+/// evict it nor keep it off the node.
+fn daemon_pod_tolerations(spec: &PodSpec) -> Vec<Toleration> {
+    let mut defaults = vec![
+        ("node.kubernetes.io/not-ready", "NoExecute"),
+        ("node.kubernetes.io/unreachable", "NoExecute"),
+        ("node.kubernetes.io/disk-pressure", "NoSchedule"),
+        ("node.kubernetes.io/memory-pressure", "NoSchedule"),
+        ("node.kubernetes.io/pid-pressure", "NoSchedule"),
+        ("node.kubernetes.io/unschedulable", "NoSchedule"),
+    ];
+    if spec.host_network == Some(true) {
+        defaults.push(("node.kubernetes.io/network-unavailable", "NoSchedule"));
+    }
+    let mut tolerations = spec.tolerations.clone().unwrap_or_default();
+    for (key, effect) in defaults {
+        let default = Toleration {
+            key: Some(key.to_string()),
+            operator: Some("Exists".to_string()),
+            value: None,
+            effect: Some(effect.to_string()),
+            toleration_seconds: None,
+        };
+        // Upstream MatchToleration: same key, operator, value and effect.
+        let same = |t: &&mut Toleration| {
+            t.key == default.key
+                && t.operator == default.operator
+                && t.value.as_deref().unwrap_or_default().is_empty()
+                && t.effect == default.effect
+        };
+        match tolerations.iter_mut().find(same) {
+            Some(existing) => *existing = default,
+            None => tolerations.push(default),
+        }
+    }
+    tolerations
 }
 
 pub struct DaemonSetController<S: Storage> {
@@ -406,38 +461,33 @@ impl<S: Storage + 'static> DaemonSetController<S> {
         // Get all nodes
         let nodes: Vec<Node> = self.storage.list("/registry/nodes/").await?;
 
-        // Get pod tolerations from the DaemonSet's pod template
-        let tolerations = daemonset
-            .spec
-            .template
-            .spec
-            .tolerations
-            .as_deref()
-            .unwrap_or(&[]);
+        let tolerations = daemon_pod_tolerations(&daemonset.spec.template.spec);
 
-        // Filter nodes based on node selector AND taint toleration
-        let eligible_nodes: Vec<Node> = nodes
-            .into_iter()
-            .filter(|node| {
-                if !self.matches_node_selector(node, daemonset) {
-                    return false;
-                }
-                // Check if the pod tolerates the node's taints
-                let taints = node
-                    .spec
-                    .as_ref()
-                    .and_then(|s| s.taints.as_deref())
-                    .unwrap_or(&[]);
-                if !pod_tolerates_node_taints(tolerations, taints) {
-                    debug!(
-                        "DaemonSet {}/{}: skipping node {} due to untolerated taints",
-                        namespace, name, node.metadata.name
-                    );
-                    return false;
-                }
-                true
-            })
-            .collect();
+        // Nodes a new pod should start on, and nodes a pod already there may stay on
+        let mut eligible_nodes: Vec<Node> = Vec::new();
+        let mut keep_nodes: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for node in nodes {
+            if !self.matches_node_selector(&node, daemonset) {
+                continue;
+            }
+            let taints = node
+                .spec
+                .as_ref()
+                .and_then(|s| s.taints.as_deref())
+                .unwrap_or(&[]);
+            let (should_run, should_continue) = taint_decision(&tolerations, taints);
+            if should_continue {
+                keep_nodes.insert(node.metadata.name.clone());
+            }
+            if should_run {
+                eligible_nodes.push(node);
+            } else {
+                debug!(
+                    "DaemonSet {}/{}: no new pod on node {} due to untolerated taints",
+                    namespace, name, node.metadata.name
+                );
+            }
+        }
 
         debug!(
             "DaemonSet {}/{}: {} eligible nodes",
@@ -724,14 +774,9 @@ impl<S: Storage + 'static> DaemonSetController<S> {
             }
         }
 
-        // Remove pods from nodes that are no longer eligible
-        let eligible_node_names: std::collections::HashSet<_> = eligible_nodes
-            .iter()
-            .map(|n| n.metadata.name.as_str())
-            .collect();
-
+        // Remove pods from nodes they may no longer run on
         for (node_name, pod) in pods_by_node.iter() {
-            if !eligible_node_names.contains(node_name.as_str()) {
+            if !keep_nodes.contains(node_name) {
                 let pod_name = &pod.metadata.name;
                 let pod_key = format!("/registry/pods/{}/{}", namespace, pod_name);
                 self.storage.delete(&pod_key).await?;
@@ -770,6 +815,18 @@ impl<S: Storage + 'static> DaemonSetController<S> {
                 final_pods_by_node.insert(node_name.clone(), pod.clone());
             }
         }
+
+        // Pods kept on nodes where a new one would not start are misscheduled;
+        // the other counts cover only the nodes the DaemonSet should run on.
+        let eligible_node_names: std::collections::HashSet<_> = eligible_nodes
+            .iter()
+            .map(|n| n.metadata.name.as_str())
+            .collect();
+        let number_misscheduled = final_pods_by_node
+            .keys()
+            .filter(|node| !eligible_node_names.contains(node.as_str()))
+            .count() as i32;
+        final_pods_by_node.retain(|node, _| eligible_node_names.contains(node.as_str()));
 
         // Update status with accurate counts
         let current_number_scheduled = final_pods_by_node.len() as i32;
@@ -811,7 +868,7 @@ impl<S: Storage + 'static> DaemonSetController<S> {
             desired_number_scheduled,
             current_number_scheduled,
             number_ready,
-            number_misscheduled: 0,
+            number_misscheduled,
             number_available: Some(number_ready),
             number_unavailable: Some(desired_number_scheduled - number_ready),
             updated_number_scheduled: Some(updated_count),
@@ -922,6 +979,7 @@ impl<S: Storage + 'static> DaemonSetController<S> {
         labels.insert("controller-revision-hash".to_string(), template_hash);
 
         let mut spec = template.spec.clone();
+        spec.tolerations = Some(daemon_pod_tolerations(&template.spec));
 
         // CRITICAL: Assign the pod to the specific node
         spec.node_name = Some(node_name.to_string());
@@ -1284,7 +1342,6 @@ fn resolve_max_unavailable(raw: Option<&str>, desired: i32) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rusternetes_common::resources::PodSpec;
     use rusternetes_storage::memory::MemoryStorage;
     use std::collections::HashMap;
 
@@ -1965,5 +2022,183 @@ mod tests {
         // Regression guard: "25%" must NOT be parsed as 25 absolute on a
         // small cluster — that previously allowed all pods to be deleted.
         assert_eq!(resolve_max_unavailable(Some("25%"), 3), 1);
+    }
+
+    fn taint(key: &str, effect: &str) -> Taint {
+        Taint {
+            key: key.to_string(),
+            value: None,
+            effect: effect.to_string(),
+            time_added: None,
+        }
+    }
+
+    async fn set_taints(storage: &MemoryStorage, node: &str, taints: Vec<Taint>) {
+        let key = format!("/registry/nodes/{node}");
+        let mut stored: Node = storage.get(&key).await.unwrap();
+        stored.spec.as_mut().unwrap().taints = Some(taints);
+        storage.update(&key, &stored).await.unwrap();
+    }
+
+    async fn pods_of(storage: &MemoryStorage, ds: &str) -> Vec<Pod> {
+        let pods: Vec<Pod> = storage.list("/registry/pods/default/").await.unwrap();
+        pods.into_iter()
+            .filter(|p| {
+                p.metadata
+                    .owner_references
+                    .as_ref()
+                    .is_some_and(|refs| refs.iter().any(|r| r.name == ds))
+            })
+            .collect()
+    }
+
+    async fn reconcile_stored(
+        controller: &DaemonSetController<MemoryStorage>,
+        storage: &MemoryStorage,
+        name: &str,
+    ) -> DaemonSetStatus {
+        let key = format!("/registry/daemonsets/default/{name}");
+        let mut ds: DaemonSet = storage.get(&key).await.unwrap();
+        controller.reconcile(&mut ds).await.unwrap();
+        let ds: DaemonSet = storage.get(&key).await.unwrap();
+        ds.status.unwrap()
+    }
+
+    #[tokio::test]
+    async fn noschedule_taint_keeps_the_running_pod_but_starts_no_new_one() {
+        let storage = Arc::new(MemoryStorage::new());
+        let controller = DaemonSetController::new(storage.clone());
+        storage
+            .create("/registry/nodes/node-a", &make_test_node("node-a"))
+            .await
+            .unwrap();
+        let ds = make_test_daemonset("agent", "default");
+        storage
+            .create("/registry/daemonsets/default/agent", &ds)
+            .await
+            .unwrap();
+        reconcile_stored(&controller, &storage, "agent").await;
+        let running = pods_of(&storage, "agent").await;
+        assert_eq!(running.len(), 1);
+
+        // node-a turns NotReady; node-b joins already tainted for other work.
+        set_taints(
+            &storage,
+            "node-a",
+            vec![taint("node.kubernetes.io/not-ready", "NoSchedule")],
+        )
+        .await;
+        let mut node_b = make_test_node("node-b");
+        node_b.spec.as_mut().unwrap().taints = Some(vec![taint("dedicated", "NoSchedule")]);
+        storage
+            .create("/registry/nodes/node-b", &node_b)
+            .await
+            .unwrap();
+
+        let status = reconcile_stored(&controller, &storage, "agent").await;
+        let pods = pods_of(&storage, "agent").await;
+        assert_eq!(pods.len(), 1, "no new pod on node-b");
+        assert_eq!(
+            pods[0].metadata.name, running[0].metadata.name,
+            "the pod on node-a keeps running"
+        );
+        assert_eq!(
+            (
+                status.desired_number_scheduled,
+                status.current_number_scheduled,
+                status.number_misscheduled
+            ),
+            (0, 0, 1)
+        );
+    }
+
+    #[tokio::test]
+    async fn noexecute_taint_removes_the_running_pod() {
+        let storage = Arc::new(MemoryStorage::new());
+        let controller = DaemonSetController::new(storage.clone());
+        storage
+            .create("/registry/nodes/node-a", &make_test_node("node-a"))
+            .await
+            .unwrap();
+        let ds = make_test_daemonset("agent", "default");
+        storage
+            .create("/registry/daemonsets/default/agent", &ds)
+            .await
+            .unwrap();
+        reconcile_stored(&controller, &storage, "agent").await;
+        assert_eq!(pods_of(&storage, "agent").await.len(), 1);
+
+        set_taints(&storage, "node-a", vec![taint("dedicated", "NoExecute")]).await;
+        let status = reconcile_stored(&controller, &storage, "agent").await;
+        assert!(pods_of(&storage, "agent").await.is_empty());
+        assert_eq!(
+            (status.desired_number_scheduled, status.number_misscheduled),
+            (0, 0)
+        );
+    }
+
+    #[tokio::test]
+    async fn daemon_pods_tolerate_node_problems_and_cordons() {
+        let storage = Arc::new(MemoryStorage::new());
+        let controller = DaemonSetController::new(storage.clone());
+        let mut node = make_test_node("node-a");
+        node.spec.as_mut().unwrap().taints = Some(vec![
+            taint("node.kubernetes.io/not-ready", "NoExecute"),
+            taint("node.kubernetes.io/unreachable", "NoExecute"),
+            taint("node.kubernetes.io/unschedulable", "NoSchedule"),
+            taint("node.kubernetes.io/disk-pressure", "NoSchedule"),
+        ]);
+        storage
+            .create("/registry/nodes/node-a", &node)
+            .await
+            .unwrap();
+        let mut ds = make_test_daemonset("agent", "default");
+        let exists = |key: &str, effect: &str, seconds: Option<i64>| Toleration {
+            key: Some(key.to_string()),
+            operator: Some("Exists".to_string()),
+            value: None,
+            effect: Some(effect.to_string()),
+            toleration_seconds: seconds,
+        };
+        ds.spec.template.spec.tolerations = Some(vec![
+            exists("dedicated", "NoSchedule", None),
+            exists("node.kubernetes.io/not-ready", "NoExecute", Some(300)),
+        ]);
+        storage
+            .create("/registry/daemonsets/default/agent", &ds)
+            .await
+            .unwrap();
+
+        let status = reconcile_stored(&controller, &storage, "agent").await;
+        assert_eq!(status.desired_number_scheduled, 1);
+        let pods = pods_of(&storage, "agent").await;
+        assert_eq!(pods.len(), 1);
+
+        let tolerations = pods[0].spec.as_ref().unwrap().tolerations.clone().unwrap();
+        let mut keys: Vec<(&str, &str)> = tolerations
+            .iter()
+            .map(|t| (t.key.as_deref().unwrap(), t.effect.as_deref().unwrap()))
+            .collect();
+        keys.sort();
+        assert_eq!(
+            keys,
+            vec![
+                ("dedicated", "NoSchedule"),
+                ("node.kubernetes.io/disk-pressure", "NoSchedule"),
+                ("node.kubernetes.io/memory-pressure", "NoSchedule"),
+                ("node.kubernetes.io/not-ready", "NoExecute"),
+                ("node.kubernetes.io/pid-pressure", "NoSchedule"),
+                ("node.kubernetes.io/unreachable", "NoExecute"),
+                ("node.kubernetes.io/unschedulable", "NoSchedule"),
+            ]
+        );
+        let not_ready = tolerations
+            .iter()
+            .find(|t| t.key.as_deref() == Some("node.kubernetes.io/not-ready"))
+            .unwrap();
+        assert_eq!(
+            not_ready.toleration_seconds, None,
+            "like upstream, the default replaces a matching toleration"
+        );
     }
 }

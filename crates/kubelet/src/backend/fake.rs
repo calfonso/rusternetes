@@ -16,6 +16,8 @@ pub(crate) struct FakeContainer {
     pub state: &'static str,
     pub created: i64,
     pub exit_code: Option<i64>,
+    /// Reported as `State.OOMKilled`.
+    pub oom_killed: bool,
     pub config: ContainerConfig,
     /// Carries [`MANAGED_LABEL`], as every container the kubelet creates does.
     pub managed: bool,
@@ -53,6 +55,17 @@ impl FakeBackend {
         self.insert(name, state, created, true);
     }
 
+    /// Add a running kubelet-created container labelled with its pod's UID.
+    pub fn add_for_pod_uid(&self, name: &str, uid: &str) {
+        self.insert(name, "running", 1, true);
+        let mut st = self.state.lock().unwrap();
+        let labels = &mut st.containers.get_mut(name).unwrap().config.labels;
+        labels.insert(
+            rusternetes_common::resources::pod::K8S_POD_UID_LABEL.to_string(),
+            uid.to_string(),
+        );
+    }
+
     /// Add a container the kubelet did not create (another workload on the
     /// same Docker daemon).
     pub fn add_unmanaged(&self, name: &str, state: &'static str, created: i64) {
@@ -70,6 +83,7 @@ impl FakeBackend {
                 state,
                 created,
                 exit_code: (state == "exited").then_some(0),
+                oom_killed: false,
                 config: ContainerConfig::default(),
                 managed,
             },
@@ -189,6 +203,7 @@ impl ContainerBackend for FakeBackend {
                 state: "created",
                 created: chrono::Utc::now().timestamp(),
                 exit_code: None,
+                oom_killed: false,
                 config,
                 managed: true,
             },
@@ -253,6 +268,7 @@ impl ContainerBackend for FakeBackend {
                         .as_ref()
                         .and_then(|h| h.network_mode.clone()),
                 }),
+                labels: Some(c.config.labels.clone()),
             })
             .collect())
     }
@@ -275,6 +291,7 @@ impl ContainerBackend for FakeBackend {
             state: Some(ContainerStateInfo {
                 status: Some(status),
                 running: Some(c.state == "running"),
+                oom_killed: Some(c.oom_killed),
                 exit_code: c.exit_code,
                 ..Default::default()
             }),

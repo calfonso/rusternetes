@@ -378,6 +378,7 @@ pub async fn check_resource_quota<S: Storage>(
 
         // Atomically update quota status.used via CAS.
         // K8s ref: controller.go:288 — UpdateQuotaStatus with resourceVersion
+        new_usage.retain(|key, _| hard.contains_key(key));
         let quota_key = format!(
             "/registry/resourcequotas/{}/{}",
             namespace, quota.metadata.name
@@ -419,6 +420,9 @@ pub async fn check_resource_quota<S: Storage>(
                     .and_then(|s| s.parse::<i64>().ok())
                     .unwrap_or(0);
                 retry_usage.insert("pods".to_string(), (pods_count + 1).to_string());
+                if let Some(hard) = &retry_quota.spec.hard {
+                    retry_usage.retain(|key, _| hard.contains_key(key));
+                }
                 let status = retry_quota.status.get_or_insert_with(|| {
                     rusternetes_common::resources::ResourceQuotaStatus {
                         hard: retry_quota.spec.hard.clone(),

@@ -69,6 +69,7 @@
 ## Architecture & Design
 
 - **[ARCHITECTURE.md](ARCHITECTURE.md)** — System architecture and component design
+- **[ADR-0001: Versioning & Release Strategy](adr/0001-versioning-and-release-strategy.md)** — Proposed SemVer versioning scheme and Kubernetes compatibility mapping
 - **[ADR-0002: Release Artifact & Feature Matrix](adr/0002-release-artifact-and-feature-matrix.md)** — Proposed binaries, target platforms, Cargo features, and image/archive conventions
 - **[WEBSOCKET_EXEC_IMPLEMENTATION.md](WEBSOCKET_EXEC_IMPLEMENTATION.md)** — WebSocket exec/attach implementation
 - **[Runtime Abstraction Plan](planning/RUNTIME_ABSTRACTION.md)** — Future: pluggable container runtimes (Docker, Podman, process, Wasm)
@@ -82,6 +83,7 @@
 ## Contributing & Releasing
 
 - **[CONTRIBUTING.md](CONTRIBUTING.md)** — Contribution guidelines and pre-commit checks
+- **[RELEASING.md](RELEASING.md)** — Versioning policy, Kubernetes compatibility matrix, and release process
 - **[RELEASE_MATRIX.md](RELEASE_MATRIX.md)** — Official release binaries, container images, target platforms, and Cargo feature matrix
 
 ## HTML Documentation Site
