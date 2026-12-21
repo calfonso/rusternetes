@@ -4,6 +4,8 @@
 
 This document is the single source of truth for which container images, binary archives, target platforms, and Cargo features are built and supported in official Rusternetes releases.
 
+Release versions and tag promotion follow [Releasing Rusternetes](RELEASING.md).
+
 ## Container Images (GHCR)
 
 All official container images are published to GitHub Container Registry as multi-arch OCI manifests supporting **`linux/amd64`** and **`linux/arm64`**.
@@ -20,21 +22,42 @@ All official container images are published to GitHub Container Registry as mult
 
 > **All-in-one storage selection:** The `ghcr.io/calfonso/rusternetes` image compiles `etcd`, `sqlite`, `redis`, and `redb` support into a single binary. Select the backend at runtime with `--storage-backend <sqlite|redis|redb|etcd>`.
 
+### Image Tags
+
+Replace the `+` in a Git release tag with `-` for the exact GHCR tag.
+
+| Channel | Git Release Tag | Example Image Reference | Floating Image Tags |
+|---|---|---|---|
+| Stable | `v1.37.2+rusternetes.1` | `ghcr.io/calfonso/rusternetes:v1.37.2-rusternetes.1` | `v1.37.2`, `v1.37`, `latest` (where applicable) |
+| Pre-release | `v1.37.2-rc.1+rusternetes.1` | `ghcr.io/calfonso/rusternetes:v1.37.2-rc.1-rusternetes.1` | — |
+| Development (`main`) | — | `ghcr.io/calfonso/rusternetes:sha-<short>` | `edge` |
+
+Set `org.rusternetes.kubernetes.version` to the build's Kubernetes target
+(for example, `1.37.2`). Advance stable aliases according to
+[Tags and Channels](RELEASING.md#tags-and-channels).
+
 ## Standalone Binary Archives (GitHub Releases)
 
-Every release publishes compressed tarballs along with a `SHA256SUMS` manifest.
+Stable releases and pre-releases publish compressed tarballs along with a
+`SHA256SUMS` manifest.
 
 ### Archive Naming Convention
 
 ```text
-<artifact>-<version>-<target>.tar.gz
+<artifact>-<git-tag>-<target>.tar.gz
 ```
 
-Example for `v0.1.0`:
-- `rusternetes-v0.1.0-x86_64-unknown-linux-gnu.tar.gz`
-- `rusternetes-kubectl-v0.1.0-aarch64-apple-darwin.tar.gz`
-- `rusternetes-components-v0.1.0-x86_64-unknown-linux-gnu.tar.gz`
-- `SHA256SUMS`
+Use the full Git tag, including the leading `v` and literal `+`, in archive
+filenames and the corresponding `SHA256SUMS` entries.
+
+Examples for `v1.37.2+rusternetes.1`:
+
+- `rusternetes-v1.37.2+rusternetes.1-x86_64-unknown-linux-gnu.tar.gz`
+- `rusternetes-kubectl-v1.37.2+rusternetes.1-aarch64-apple-darwin.tar.gz`
+- `rusternetes-components-v1.37.2+rusternetes.1-x86_64-unknown-linux-gnu.tar.gz`
+
+A release candidate follows the same rule:
+`rusternetes-v1.37.2-rc.1+rusternetes.1-x86_64-unknown-linux-gnu.tar.gz`.
 
 ### Release Matrix by Target Triple
 
@@ -53,7 +76,7 @@ Example for `v0.1.0`:
 |---|---|---|
 | **Tier 1** | `x86_64-unknown-linux-gnu` (`linux/amd64`), `aarch64-unknown-linux-gnu` (`linux/arm64`), `aarch64-apple-darwin` | Built, smoke-tested in CI, and published on every release tag |
 | **Tier 2** | `x86_64-apple-darwin` | Built and published on every release tag; best-effort runtime verification |
-| **Future / Out of Scope for `v0.1.0`** | `*-unknown-linux-musl`, `x86_64-pc-windows-msvc` (`kubectl` only) | Tracked as post-`v0.1.0` enhancements |
+| **Out of scope for the initial release** | `*-unknown-linux-musl`, `x86_64-pc-windows-msvc` (`kubectl` only) | Consider for later releases |
 
 ## Cargo Feature Policy
 
@@ -62,8 +85,8 @@ Example for `v0.1.0`:
 | `etcd` *(always enabled)* | Yes (all server artifacts) | Works with `etcd`, external `rhino-server`, and `rusternetes --serve-etcd` |
 | `sqlite`, `redis`, `redb` | Yes (`rusternetes` all-in-one) | Runtime-selectable via `--storage-backend` |
 | `youki` | Yes (Linux native archives) | Requires Linux, root, and cgroup v2; ships with `rusternetes-youki-shim` |
-| `aws`, `gcp`, `azure` | No (`v0.1.0`) | Build from source with `--features aws` if needed |
-| `otlp`, `tracing-full` | No (`v0.1.0`) | Build from source if OTLP export is needed; under evaluation for future releases |
+| `aws`, `gcp`, `azure` | No (initial release) | Build from source with `--features aws` if needed |
+| `otlp`, `tracing-full` | No (initial release) | Build from source if OTLP export is needed; under evaluation for future releases |
 | `jaeger` | No | Deprecated upstream (`opentelemetry-jaeger`) |
 | `rustcrypto` | **Never** | Experimental / unaudited crypto provider; official releases use `aws-lc-rs` |
 

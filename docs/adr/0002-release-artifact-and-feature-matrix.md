@@ -62,16 +62,17 @@ Without an explicit release matrix:
 
 ### 3. Linux C Library Target (`gnu` vs. `musl`)
 
-- **Option 3A (Recommended for `v0.1.0`): `gnu` targets (`x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`) built on an older glibc baseline (e.g., Ubuntu 22.04 / Debian Bookworm)**
+- **Option 3A (Recommended for the initial release): `gnu` targets (`x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`) built on an older glibc baseline (e.g., Ubuntu 22.04 / Debian Bookworm)**
   - **Pros:** Smooth compilation for C-backed dependencies (`aws-lc-rs`, SQLite via `rhino`, `bollard`/TLS) and standard dynamic linking across modern Linux distributions.
   - **Cons:** Requires glibc ≥ build-host version on target Linux hosts.
 - **Option 3B: Static `musl` targets (`*-unknown-linux-musl`)**
   - **Pros:** Fully static binaries suitable for `scratch` containers and Alpine hosts.
-  - **Cons:** Additional cross-compilation complexity with `aws-lc-rs` and SQLite C toolchains; can be added as a follow-up once `v0.1.0` `gnu` pipelines are stable.
+  - **Cons:** Additional cross-compilation complexity with `aws-lc-rs` and SQLite C toolchains; can be added as a follow-up once the initial `gnu` pipelines are stable.
 
 ## Decision
 
-Adopt **Options 1A, 2A, and 3A** as the official `v0.1.0` release artifact and feature matrix.
+Adopt **Options 1A, 2A, and 3A** as the official artifact and feature matrix for
+the initial release. Release tags follow [ADR-0001](0001-versioning-and-release-strategy.md).
 
 ### 1. Official Container Images (GHCR)
 
@@ -89,14 +90,21 @@ Published as multi-arch OCI manifests for **`linux/amd64`** and **`linux/arm64`*
 
 *Note on `rhino`:* Standalone `rhino-server` images belong to the `calfonso/rhino` repository rather than Rusternetes releases (see [#298](https://github.com/calfonso/rusternetes/issues/298)).
 
+Use the OCI spelling of the release tag (`v1.37.2-rusternetes.1` for
+`v1.37.2+rusternetes.1`). See the [release matrix](../RELEASE_MATRIX.md#image-tags)
+for image reference examples by channel.
+
 ### 2. Official Standalone Binary Archives (GitHub Releases)
+
+Archive filenames and `SHA256SUMS` entries use the full Git release tag
+as `<git-tag>`, including the `v` prefix and `+rusternetes.N` suffix.
 
 | Archive Pattern | Contents | Target Triples | Cargo Features |
 |---|---|---|---|
-| `rusternetes-<ver>-<target>.tar.gz` | `rusternetes`, `rusternetes-youki-shim` *(Linux only)*, `LICENSE`, `README.md` | `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu` | `sqlite,redis,redb,youki` |
-| `rusternetes-<ver>-<target>.tar.gz` | `rusternetes`, `LICENSE`, `README.md` | `aarch64-apple-darwin`, `x86_64-apple-darwin` | `sqlite,redis,redb` |
-| `rusternetes-kubectl-<ver>-<target>.tar.gz` | `rusternetes-kubectl`, `LICENSE`, `README.md` | `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `aarch64-apple-darwin`, `x86_64-apple-darwin` | *(default)* |
-| `rusternetes-components-<ver>-<target>.tar.gz` | `api-server`, `scheduler`, `controller-manager`, `kubelet`, `kube-proxy`, `rusternetes-youki-shim`, `LICENSE`, `README.md` | `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu` | Default (`etcd`) + `youki` on `kubelet` |
+| `rusternetes-<git-tag>-<target>.tar.gz` | `rusternetes`, `rusternetes-youki-shim` *(Linux only)*, `LICENSE`, `README.md` | `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu` | `sqlite,redis,redb,youki` |
+| `rusternetes-<git-tag>-<target>.tar.gz` | `rusternetes`, `LICENSE`, `README.md` | `aarch64-apple-darwin`, `x86_64-apple-darwin` | `sqlite,redis,redb` |
+| `rusternetes-kubectl-<git-tag>-<target>.tar.gz` | `rusternetes-kubectl`, `LICENSE`, `README.md` | `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `aarch64-apple-darwin`, `x86_64-apple-darwin` | *(default)* |
+| `rusternetes-components-<git-tag>-<target>.tar.gz` | `api-server`, `scheduler`, `controller-manager`, `kubelet`, `kube-proxy`, `rusternetes-youki-shim`, `LICENSE`, `README.md` | `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu` | Default (`etcd`) + `youki` on `kubelet` |
 | `SHA256SUMS` | SHA-256 checksums for all release archives | *(all)* | — |
 
 ### 3. Feature Support Classification
@@ -106,8 +114,8 @@ Published as multi-arch OCI manifests for **`linux/amd64`** and **`linux/arm64`*
 | `etcd` (built-in) | **Included (all server artifacts)** | Core Kubernetes storage backend; also speaks gRPC to `rhino-server` and `rusternetes --serve-etcd` |
 | `sqlite`, `redis`, `redb` | **Included (all-in-one)** | Additive backends selected via `--storage-backend`; avoids multiplying release artifacts |
 | `youki` | **Included (Linux native archives)** | Enables bare-metal daemonless Linux clusters; omitted from macOS and container images |
-| `aws`, `gcp`, `azure` | **Excluded in `v0.1.0`** | Heavy SDK footprint (`aws`) or stub implementations (`gcp`/`azure`); build from source or add dedicated flavor post-`v0.1.0` |
-| `otlp`, `tracing-full` | **Excluded in `v0.1.0` (under evaluation)** | Keep initial release lean; revisit adding `otlp` once tracing defaults stabilize |
+| `aws`, `gcp`, `azure` | **Excluded from the initial release** | Heavy SDK footprint (`aws`) or stub implementations (`gcp`/`azure`); build from source or add a dedicated flavor in a later release |
+| `otlp`, `tracing-full` | **Excluded from the initial release (under evaluation)** | Keep initial release lean; revisit adding `otlp` once tracing defaults stabilize |
 | `jaeger` | **Excluded** | Upstream `opentelemetry-jaeger` crate is deprecated |
 | `rustcrypto` | **Explicitly excluded** | Marked experimental / unaudited / not for production in `Cargo.toml` |
 
@@ -119,7 +127,7 @@ Published as multi-arch OCI manifests for **`linux/amd64`** and **`linux/arm64`*
   - `aarch64-apple-darwin` (`rusternetes-kubectl`, `rusternetes` all-in-one)
 - **Tier 2 (Built and released on every tag; best-effort runtime verification):**
   - `x86_64-apple-darwin` (`rusternetes-kubectl`, `rusternetes` all-in-one)
-- **Out of Scope for `v0.1.0` (Future Consideration):**
+- **Out of Scope for the Initial Release (Future Consideration):**
   - `*-unknown-linux-musl` static builds (candidate follow-up for `distroless`/`scratch` images)
   - `x86_64-pc-windows-msvc` (candidate follow-up for `rusternetes-kubectl` CLI only)
 
@@ -140,4 +148,4 @@ Published as multi-arch OCI manifests for **`linux/amd64`** and **`linux/arm64`*
 1. **Standalone component storage features:** Should multi-container component images (`api-server`, `scheduler`, `controller-manager`, `kubelet`, `kube-proxy`) stay on default `etcd` only (talking to `etcd` or `rhino-server` over gRPC), or also compile `sqlite,redis,redb`?
 2. **`kubectl` binary naming:** Confirm packaging as `rusternetes-kubectl` (vs. `kubectl`), and whether to also rename the Cargo binary or handle renaming only during release packaging.
 3. **`youki` in Linux release archives:** Should `youki` be compiled into the default Linux `rusternetes` tarball (shipping alongside `rusternetes-youki-shim`), or published as a separate `rusternetes-youki` archive if cross-compilation adds friction?
-4. **macOS all-in-one binary:** Should `v0.1.0` ship both `rusternetes` and `rusternetes-kubectl` for macOS, or start with `rusternetes-kubectl` only on macOS?
+4. **macOS all-in-one binary:** Should the initial release ship both `rusternetes` and `rusternetes-kubectl` for macOS, or start with `rusternetes-kubectl` only on macOS?
