@@ -69,6 +69,7 @@
 ## Architecture & Design
 
 - **[ARCHITECTURE.md](ARCHITECTURE.md)** — System architecture and component design
+- **[ADR-0001: Versioning & Release Strategy](adr/0001-versioning-and-release-strategy.md)** — Proposed SemVer versioning scheme and Kubernetes compatibility mapping
 - **[WEBSOCKET_EXEC_IMPLEMENTATION.md](WEBSOCKET_EXEC_IMPLEMENTATION.md)** — WebSocket exec/attach implementation
 - **[Runtime Abstraction Plan](planning/RUNTIME_ABSTRACTION.md)** — Future: pluggable container runtimes (Docker, Podman, process, Wasm)
 
@@ -78,9 +79,10 @@
 - **[Test Status](testing/TEST_STATUS.md)** — Test coverage report
 - **[CONFORMANCE.md](CONFORMANCE.md)** — Kubernetes v1.37.2 conformance results (100.0% pass rate, 462/462)
 
-## Contributing
+## Contributing & Releasing
 
 - **[CONTRIBUTING.md](CONTRIBUTING.md)** — Contribution guidelines and pre-commit checks
+- **[RELEASING.md](RELEASING.md)** — Versioning policy, Kubernetes compatibility matrix, and release process
 
 ## HTML Documentation Site
 
