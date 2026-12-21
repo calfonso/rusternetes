@@ -852,6 +852,7 @@ impl ContainerBackend for YoukiBackend {
                         host_config: Some(InspectHostConfig {
                             network_mode: m.network_mode.clone(),
                         }),
+                        labels: None,
                     })
                 })
                 .collect())

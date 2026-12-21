@@ -127,6 +127,7 @@ impl ContainerBackend for DockerBackend {
                 host_config: c.host_config.map(|hc| InspectHostConfig {
                     network_mode: hc.network_mode,
                 }),
+                labels: c.labels,
             })
             .collect())
     }

@@ -1656,6 +1656,17 @@ impl Kubelet {
         });
     }
 
+    /// The stored pod under `key`, if it is still the incarnation with `uid`.
+    /// A pod deleted and created again under the same name is a new pod, and
+    /// the old one's teardown must not write or delete it.
+    async fn stored_incarnation(&self, key: &str, uid: &str) -> Option<Pod> {
+        self.storage
+            .get::<Pod>(key)
+            .await
+            .ok()
+            .filter(|p| p.metadata.uid == uid)
+    }
+
     async fn sync_pod(&self, pod: &Pod, check_liveness: bool) -> Result<()> {
         let pod_name = &pod.metadata.name;
         let namespace = pod.metadata.namespace.as_deref().unwrap_or("default");
@@ -1792,7 +1803,7 @@ impl Kubelet {
                 .unwrap_or(false);
             if !has_finalizers {
                 // Update status to terminal phase before removing from storage.
-                if let Ok(mut p) = self.storage.get::<Pod>(&key).await {
+                if let Some(mut p) = self.stored_incarnation(&key, pod_uid).await {
                     let original = p.clone();
                     if let Some(ref mut status) = p.status {
                         if status.phase != Some(Phase::Failed)
@@ -1847,7 +1858,9 @@ impl Kubelet {
                 // back to SyncPod, which detects deletionTimestamp => needs_terminating,
                 // re-entering TerminatingPod indefinitely.
                 if pod.metadata.deletion_timestamp.is_some() {
-                    let _ = self.storage.delete(&key).await;
+                    if self.stored_incarnation(&key, pod_uid).await.is_some() {
+                        let _ = self.storage.delete(&key).await;
+                    }
                     self.pod_states.lock().unwrap().remove(pod_uid);
                     debug!(
                         "Pod {}/{} removed from storage (deletionTimestamp set, no finalizers)",
@@ -1858,7 +1871,7 @@ impl Kubelet {
                 }
             } else {
                 // Pod has finalizers — update status to Failed but don't delete
-                if let Ok(mut p) = self.storage.get::<Pod>(&key).await {
+                if let Some(mut p) = self.stored_incarnation(&key, pod_uid).await {
                     let original = p.clone();
                     if let Some(ref mut status) = p.status {
                         if status.phase != Some(Phase::Failed)
@@ -1912,7 +1925,7 @@ impl Kubelet {
             // Update pod status to terminal phase.
             // K8s kubelet NEVER deletes pods from the API server.
             let key = build_key("pods", Some(namespace), pod_name);
-            if let Ok(mut p) = self.storage.get::<Pod>(&key).await {
+            if let Some(mut p) = self.stored_incarnation(&key, pod_uid).await {
                 let original = p.clone();
                 if let Some(ref mut status) = p.status {
                     if status.phase != Some(Phase::Failed) && status.phase != Some(Phase::Succeeded)
@@ -6284,5 +6297,68 @@ mod tests {
         // Startup cleanup removes orphaned ns-b/web containers while keeping ns-a/web intact.
         kubelet.startup_cleanup().await;
         assert_eq!(backend.names(), vec!["ns-a_web_app", "ns-a_web_pause"]);
+    }
+
+    /// A pod deleted and created again under the same name (as a StatefulSet
+    /// does) is a new pod: finishing the old one's termination must not stop
+    /// the new one's containers, mark it Succeeded, or remove its volumes.
+    #[tokio::test]
+    async fn terminating_an_old_pod_leaves_its_same_name_successor_alone() {
+        use rusternetes_storage::{build_key, Storage};
+
+        let (volumes, kubelet, backend) = worker_fixture().await;
+        let pod = |uid: &str, containers: &[&str], deleting: bool| -> Pod {
+            let mut metadata = serde_json::json!({"name": "web", "namespace": "ns", "uid": uid});
+            if deleting {
+                metadata["deletionTimestamp"] = "2026-01-01T00:00:00Z".into();
+            }
+            serde_json::from_value(serde_json::json!({
+                "apiVersion": "v1",
+                "kind": "Pod",
+                "metadata": metadata,
+                "spec": {
+                    "nodeName": "node-1",
+                    "terminationGracePeriodSeconds": 0,
+                    "containers": containers
+                        .iter()
+                        .map(|c| serde_json::json!({"name": c, "image": "busybox"}))
+                        .collect::<Vec<_>>()
+                },
+                "status": {"phase": "Running"}
+            }))
+            .unwrap()
+        };
+        let old = pod("uid-old", &["app", "sidecar"], true);
+        let key = build_key("pods", Some("ns"), "web");
+        kubelet
+            .storage
+            .create(&key, &pod("uid-new", &["app"], false))
+            .await
+            .unwrap();
+
+        // The old pod's sidecar is still running; the new pod has started.
+        backend.add_for_pod_uid("ns_web_sidecar", "uid-old");
+        backend.add_for_pod_uid("ns_web_app", "uid-new");
+        backend.add_for_pod_uid("ns_web_pause", "uid-new");
+        let volume_dir = volumes.path().join("ns_web").join("kube-api-access");
+        std::fs::create_dir_all(&volume_dir).unwrap();
+
+        kubelet.sync_pod(&old, false).await.unwrap();
+
+        let calls = backend.calls();
+        assert!(
+            calls.contains(&"stop ns_web_sidecar".to_string()),
+            "{calls:?}"
+        );
+        assert!(
+            !calls
+                .iter()
+                .any(|c| c == "stop ns_web_app" || c == "stop ns_web_pause"),
+            "{calls:?}"
+        );
+        let stored: Pod = kubelet.storage.get(&key).await.unwrap();
+        assert_eq!(stored.metadata.uid, "uid-new");
+        assert_eq!(stored.status.and_then(|s| s.phase), Some(Phase::Running));
+        assert!(volume_dir.exists(), "the new pod's volumes are kept");
     }
 }
