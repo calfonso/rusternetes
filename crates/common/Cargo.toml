@@ -76,7 +76,7 @@ tracing-full = ["opentelemetry", "opentelemetry_sdk", "opentelemetry-stdout", "t
 
 [build-dependencies]
 semver = "1"
-toml = "0.9"
+toml = "1.2"
 
 [dev-dependencies]
 tempfile = "3.27.0"
