@@ -15,7 +15,7 @@ redb = ["dep:tunnr-etcd"]
 [dependencies]
 rusternetes-common = { path = "../common" }
 rhino = { git = "https://github.com/calfonso/rhino", branch = "main", optional = true }
-tunnr-etcd = { version = "0.2", optional = true }
+tunnr-etcd = { version = "0.3.3", optional = true }
 tokio.workspace = true
 serde.workspace = true
 serde_json.workspace = true
