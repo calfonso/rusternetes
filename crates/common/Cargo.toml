@@ -52,6 +52,14 @@ getrandom = { version = "0.4", features = ["sys_rng"], optional = true }
 x509-cert = { version = "0.3", default-features = false, optional = true }
 zeroize = { version = "1", optional = true }
 
+# The crypto with C in it. RUSTFLAGS="--cfg no_c_crypto" and the feature
+# `rustcrypto` build without it.
+[target.'cfg(not(no_c_crypto))'.dependencies]
+jsonwebtoken = { workspace = true, features = ["aws_lc_rs"] }
+rustls = { workspace = true, features = ["aws-lc-rs", "prefer-post-quantum"] }
+reqwest = { workspace = true, features = ["rustls-tls"] }
+rcgen = { workspace = true, features = ["crypto", "ring"] }
+
 [features]
 default = []
 # EXPERIMENTAL, NOT FOR PRODUCTION: TLS, keys and tokens on RustCrypto instead
@@ -82,3 +90,6 @@ toml = "1.2"
 tempfile = "3.27.0"
 rcgen = { workspace = true, features = ["aws_lc_rs"] }
 proptest = "1"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(no_c_crypto)'] }

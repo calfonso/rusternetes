@@ -1,4 +1,4 @@
-use crate::keys::KeyPair;
+use crate::keys::{self, KeyPair};
 use anyhow::{Context, Result};
 use rcgen::{CertificateParams, DistinguishedName, DnType, Ia5String, SanType};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
@@ -68,6 +68,7 @@ impl TlsConfig {
 
         // Generate certificate
         let key_pair = KeyPair::generate()?;
+        keys::identify(&mut params, &key_pair);
         let cert = params.self_signed(&key_pair)?;
         let cert_pem = cert.pem();
         let key_pem = key_pair.serialize_pem();
@@ -180,6 +181,7 @@ impl FrontProxyIdentity {
         ca.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Constrained(0));
         ca.key_usages = vec![rcgen::KeyUsagePurpose::KeyCertSign];
         let ca_key = KeyPair::generate()?;
+        keys::identify(&mut ca, &ca_key);
         let ca = ca.self_signed(&ca_key)?;
 
         let mut client = CertificateParams::default();
@@ -190,6 +192,7 @@ impl FrontProxyIdentity {
         client.key_usages = vec![rcgen::KeyUsagePurpose::DigitalSignature];
         client.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ClientAuth];
         let client_key = KeyPair::generate()?;
+        keys::identify(&mut client, &client_key);
         let client = client.signed_by(&client_key, &ca, &ca_key)?;
 
         Ok(Self {

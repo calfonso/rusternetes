@@ -1,9 +1,10 @@
-//! Keys on RustCrypto. rcgen signs with them as keys from outside.
+//! Keys on RustCrypto. rcgen signs with them as keys from outside; built without
+//! a crypto library of its own it leaves the serial number to its caller.
 
 use p256::ecdsa::signature::{Keypair, Signer};
 use p256::elliptic_curve::Generate;
-use rcgen::{Error, PublicKeyData, SignatureAlgorithm};
-use sha2::Sha256;
+use rcgen::{CertificateParams, Error, KeyIdMethod, PublicKeyData, SignatureAlgorithm};
+use sha2::{Digest, Sha256};
 use x509_cert::der::{pem::LineEnding, Encode};
 use x509_cert::request::{CertReq, CertReqInfo};
 use x509_cert::spki::{
@@ -90,6 +91,16 @@ impl PublicKeyData for KeyPair {
     fn algorithm(&self) -> &SignatureAlgorithm {
         self.pair.algorithm()
     }
+}
+
+/// Give the certificate the serial number and the key identifier rcgen derives
+/// from its key when it has a crypto library.
+pub fn identify(params: &mut CertificateParams, key: &KeyPair) {
+    let mut serial = Sha256::digest(key.der_bytes())[..20].to_vec();
+    serial[0] &= 0x7f;
+    params.serial_number = Some(serial.into());
+    params.key_identifier_method =
+        KeyIdMethod::PreSpecified(Sha256::digest(key.public_key_der())[..20].to_vec());
 }
 
 /// A key of any type a pod certificate may ask for.
