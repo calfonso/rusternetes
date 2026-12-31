@@ -128,6 +128,39 @@ async fn test_patch_generic_retries_on_conflict() {
     );
 }
 
+/// A server-side apply of a namespaced object goes on after a Conflict, and so
+/// does the address a Service is given in a second write behind it: the service
+/// controller writes to a new Service too.
+#[tokio::test]
+async fn test_apply_retries_on_conflict() {
+    for (conflicts, there) in [(1, false), (2, true)] {
+        let mem = Arc::new(MemoryStorage::new());
+        let service = json!({
+            "apiVersion": "v1",
+            "kind": "Service",
+            "metadata": {"name": "applied", "namespace": "default"},
+            "spec": {"type": "NodePort", "ports": [{"port": 80}]}
+        });
+        let key = build_key("services", Some("default"), "applied");
+        if there {
+            mem.create(&key, &service).await.unwrap();
+        }
+        mem.inject_conflicts(conflicts);
+        let request = Request::builder()
+            .method("PATCH")
+            .uri("/api/v1/namespaces/default/services/applied?fieldManager=helm")
+            .header("content-type", "application/apply-patch+yaml")
+            .body(Body::from(service.to_string()))
+            .unwrap();
+        let router = build_router(make_state(mem.clone()), None);
+        let response = router.oneshot(request).await.unwrap();
+        assert_eq!(response.status().as_u16(), 200, "there: {there}");
+        let stored: Value = mem.get(&key).await.unwrap();
+        assert!(stored["spec"]["clusterIP"].is_string(), "{stored}");
+        assert!(stored["spec"]["ports"][0]["nodePort"].is_u64(), "{stored}");
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 4f9111b  — scale PATCH retry
 // ---------------------------------------------------------------------------
