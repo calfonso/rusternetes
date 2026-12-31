@@ -511,7 +511,13 @@ fn make_sub_path(root: &Path, sub: &Path) -> std::io::Result<()> {
     let permissions = std::fs::metadata(root)?.permissions();
     let mut path = root.to_path_buf();
     for part in sub.components() {
-        path.push(part);
+        match part {
+            std::path::Component::Normal(name) => path.push(name),
+            std::path::Component::ParentDir => {
+                return Err(std::io::ErrorKind::InvalidInput.into());
+            }
+            _ => continue,
+        }
         match std::fs::create_dir(&path) {
             Ok(()) => std::fs::set_permissions(&path, permissions.clone())?,
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
@@ -12288,14 +12294,16 @@ mod tests {
             let mode = std::fs::Permissions::from_mode(mode);
             std::fs::set_permissions(volume.path().join(p), mode).unwrap();
         };
+        let make = |sub: &str| super::make_sub_path(volume.path(), std::path::Path::new(sub));
         std::fs::create_dir(volume.path().join("there")).unwrap();
         set("there", 0o700);
         set("", 0o2775);
-        super::make_sub_path(volume.path(), Path::new("there/a/b")).unwrap();
+        make("there/a/b").unwrap();
         assert_eq!(of("there"), 0o700);
         assert_eq!(of("there/a"), 0o2775);
         assert_eq!(of("there/a/b"), 0o2775);
-        super::make_sub_path(volume.path(), Path::new("there/a/b")).unwrap();
+        make("/there/a/b").unwrap();
+        assert!(make("../out").is_err());
     }
 
     /// fsGroup should make group match owner — a file with 0644 gets group=rw (0664).
