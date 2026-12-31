@@ -81,6 +81,19 @@ impl RedbStorage {
         serde_json::from_str(&s).map_err(Error::Serialization)
     }
 
+    /// Wait until reads show `revision`. A write conflicts already with one that
+    /// is queued for the disk, which no read shows yet: whoever reads again after
+    /// the conflict would get the old version again. A queued write can fail, so
+    /// this ends after a second.
+    async fn wait_readable(&self, revision: i64) {
+        for _ in 0..1000 {
+            if self.store.revision() >= revision {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }
+
     /// Run a write on the blocking pool: a write is one fsynced redb commit.
     async fn blocking<R: Send + 'static>(
         &self,
@@ -198,10 +211,11 @@ impl Storage for RedbStorage {
         let k = key.to_string();
         // Without a resourceVersion the store's writer makes the
         // read-check-write atomic, so no retry loop is needed.
-        let kv = self
-            .blocking(move |s| s.update(&k, &json, expected))
-            .await
-            .map_err(|e| map_err(key, e))?;
+        let saved = self.blocking(move |s| s.update(&k, &json, expected)).await;
+        if let Err(StoreError::Conflict { current, .. }) = &saved {
+            self.wait_readable(*current).await;
+        }
+        let kv = saved.map_err(|e| map_err(key, e))?;
         debug!("Updated resource at key: {}", key);
         Self::decode(&kv.value, kv.mod_rev)
     }
@@ -363,6 +377,32 @@ mod tests {
         assert_eq!(out["metadata"]["resourceVersion"], "1");
         let again = s.create("/registry/pods/default/a", &pod("a")).await;
         assert!(matches!(again, Err(Error::AlreadyExists(_))));
+    }
+
+    /// After a conflict a read gives a newer version than the one refused.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_conflict_is_followed_by_a_fresh_read() {
+        const KEY: &str = "/registry/pods/default/a";
+        let s = Arc::new(storage("fresh").await);
+        let _: serde_json::Value = s.create(KEY, &pod("a")).await.unwrap();
+        let writers = (0..8).map(|_| {
+            let s = s.clone();
+            tokio::spawn(async move {
+                for _ in 0..50 {
+                    let old: serde_json::Value = s.get(KEY).await.unwrap();
+                    if let Err(e) = s.update(KEY, &old).await {
+                        assert!(matches!(e, Error::Conflict(_)), "{e}");
+                        let new: serde_json::Value = s.get(KEY).await.unwrap();
+                        let version =
+                            |v: &serde_json::Value| v["metadata"]["resourceVersion"].clone();
+                        assert_ne!(version(&new), version(&old));
+                    }
+                }
+            })
+        });
+        for writer in writers.collect::<Vec<_>>() {
+            writer.await.unwrap();
+        }
     }
 
     #[tokio::test]
