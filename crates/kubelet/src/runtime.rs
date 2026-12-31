@@ -1660,6 +1660,7 @@ impl ContainerRuntime {
         // Create volumes first (includes service account token and projected volumes)
         // before starting sandboxes or setting up pod networking so missing required
         // projections (e.g. optional=false ClusterTrustBundle) fail fast with FailedMount.
+        self.claim_volume_dir(pod).await?;
         let volume_binds = Box::pin(self.create_pod_volumes(pod)).await?;
 
         // Init containers that already ran to completion in this sandbox (a
@@ -2902,6 +2903,24 @@ impl ContainerRuntime {
         Ok(self
             .pod_volume_dir_checked(namespace, &pod.metadata.name)?
             .join(name))
+    }
+
+    /// The volume directory is keyed by pod name, upstream's by UID: what an
+    /// earlier pod of this name left there is removed, so that the volumes of a
+    /// new pod start empty. A restart of the same pod keeps them.
+    async fn claim_volume_dir(&self, pod: &Pod) -> Result<()> {
+        let (namespace, name) = (pod_namespace(pod), &pod.metadata.name);
+        let dir = self.pod_volume_dir_checked(namespace, name)?;
+        let owner = dir.join(".uid");
+        if std::fs::read_to_string(&owner).is_ok_and(|uid| uid != pod.metadata.uid) {
+            self.cleanup_pod_volumes_for(namespace, name, None).await?;
+            if owner.exists() {
+                anyhow::bail!("the volumes of an earlier pod {namespace}/{name} are still in use");
+            }
+        }
+        std::fs::create_dir_all(&dir)?;
+        std::fs::write(&owner, &pod.metadata.uid)
+            .with_context(|| format!("Failed to write {}", owner.display()))
     }
 
     /// Create volumes for a pod and return volume bindings for containers
@@ -14871,6 +14890,37 @@ mod backend_tests {
             "expected whole volume bind mount without subPath error, got binds: {:?}",
             binds
         );
+    }
+
+    #[tokio::test]
+    async fn a_new_pod_of_the_same_name_starts_with_empty_volumes() {
+        use rusternetes_common::resources::Pod;
+        let backend = Arc::new(FakeBackend::new("Docker Engine - Community Engine"));
+        let (runtime, _volumes) = runtime_with(backend).await;
+        let make = |uid: &str| -> Pod {
+            serde_json::from_value(serde_json::json!({
+                "apiVersion": "v1",
+                "kind": "Pod",
+                "metadata": {"name": "web-0", "namespace": "default", "uid": uid},
+                "spec": {
+                    "containers": [{"name": "app", "image": "example"}],
+                    "volumes": [{"name": "data", "emptyDir": {}}]
+                }
+            }))
+            .unwrap()
+        };
+
+        let (old, new) = (make("old"), make("new"));
+        runtime.claim_volume_dir(&old).await.unwrap();
+        let paths = runtime.create_pod_volumes(&old).await.unwrap();
+        let file = std::path::Path::new(&paths["data"]).join("file");
+        std::fs::write(&file, "old").unwrap();
+
+        runtime.claim_volume_dir(&old).await.unwrap();
+        assert!(file.exists(), "a restart keeps the pod's volumes");
+        runtime.claim_volume_dir(&new).await.unwrap();
+        assert_eq!(runtime.create_pod_volumes(&new).await.unwrap(), paths);
+        assert!(!file.exists(), "a new pod has its own");
     }
 
     #[tokio::test]
