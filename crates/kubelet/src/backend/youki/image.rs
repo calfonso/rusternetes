@@ -1,7 +1,6 @@
-//! Image references and pulls on the `oci-image` crate.
+//! Image references and pulls on the `oci-image` and `oci-image-store` crates.
 //!
-//! Layers are pulled anonymously over the kubelet's existing reqwest client
-//! into a content-addressed store (every blob checked against its sha256
+//! Layers are pulled anonymously into a content-addressed store (every blob checked against its sha256
 //! digest) and unpacked once each, in one pass, into `layers/<diff_id>/` in
 //! overlayfs format. A container's rootfs is an overlay of its image's layer
 //! directories; an updated image fetches and unpacks only its new layers.
@@ -13,7 +12,8 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 pub use oci_image::ImageRef;
-use oci_image::{LayerStore, Layout, OverlayXattr, UnpackOptions};
+use oci_image::{ImageLayer, LayerStore, Layout, OverlayXattr, UnpackOptions};
+use oci_image_store::{Auth, HttpRegistry, Platform, PullOptions};
 
 use crate::backend::ImageConfig;
 
@@ -105,27 +105,46 @@ impl ImageStore {
     /// Pull `image`, calling `progress` with status lines.
     pub async fn pull(
         &self,
-        client: &reqwest::Client,
         image: &str,
         progress: &mut (dyn FnMut(String) + Send),
     ) -> Result<StoredImage> {
+        let r = ImageRef::parse(image)?;
+        progress(format!("Pulling {}", r.canonical()));
         let layers = self.layer_store()?;
-        let pulled = oci_image::pull::pull(client, image, &layers, progress).await?;
-        let r = pulled.reference.clone();
-        let id = pulled.id.to_string();
-        let dir = self.image_dir(&id);
-
-        let (image_id, image_layers) = (pulled.id.clone(), pulled.layers.clone());
-        tokio::task::spawn_blocking(move || {
+        let (wanted, scratch) = (r.clone(), self.root.join("tmp"));
+        let runtime = tokio::runtime::Handle::current();
+        // The registry client blocks the thread it is called on.
+        let (id, config) = tokio::task::spawn_blocking(move || -> Result<_> {
+            let registry = HttpRegistry::new(Auth::Anonymous, plain_http(&wanted));
+            let opts = PullOptions {
+                scratch,
+                ..PullOptions::default()
+            };
+            let pulled =
+                runtime.block_on(oci_image_store::pull(&registry, &wanted, &layers, &opts))?;
+            let image =
+                oci_image_store::load_image(&layers, &pulled.desc.digest, &Platform::host())?;
+            let image_layers: Vec<ImageLayer> = image
+                .layers
+                .iter()
+                .zip(&image.diff_ids)
+                .map(|(layer, diff_id)| ImageLayer {
+                    blob: layer.digest.clone(),
+                    diff_id: diff_id.clone(),
+                })
+                .collect();
             let opts = UnpackOptions {
                 layout: Layout::Overlay(OverlayXattr::Trusted),
                 ..UnpackOptions::default()
             };
-            layers.add_image(&image_id, &image_layers, &opts)?;
+            layers.add_image(image.id(), &image_layers, &opts)?;
             // The unpacked layers are what containers use; drop their blobs.
-            layers.prune_unpacked_blobs()
+            layers.prune_unpacked_blobs()?;
+            let config: serde_json::Value = serde_json::from_slice(&image.config_bytes)?;
+            Ok((image.id().to_string(), stored_config(&config)))
         })
         .await??;
+        let dir = self.image_dir(&id);
         if !dir.join("image.json").exists() {
             let tmp = self
                 .root
@@ -135,7 +154,7 @@ impl ImageStore {
             let stored = StoredImage {
                 id: id.clone(),
                 reference: r.canonical(),
-                config: stored_config(&pulled.config),
+                config,
             };
             write_json(&tmp.join("image.json"), &stored)?;
             fs::create_dir_all(dir.parent().unwrap())?;
@@ -155,6 +174,15 @@ impl ImageStore {
         write_json(&ref_file, &link)?;
         progress(format!("Pulled {} ({})", r.canonical(), id));
         Ok(stored)
+    }
+}
+
+/// The registry of `r` when it is this machine: spoken to over plain HTTP.
+fn plain_http(r: &ImageRef) -> Vec<String> {
+    let host = r.registry.split(':').next().unwrap_or_default();
+    match host {
+        "localhost" | "127.0.0.1" => vec![r.registry.clone()],
+        _ => Vec::new(),
     }
 }
 
@@ -213,26 +241,31 @@ mod tests {
         );
     }
 
+    #[test]
+    fn only_this_machine_is_spoken_to_over_plain_http() {
+        let http = |s: &str| plain_http(&ImageRef::parse(s).unwrap());
+        assert_eq!(http("localhost:5000/a/b:1"), ["localhost:5000"]);
+        assert_eq!(http("127.0.0.1:5000/a/b:1"), ["127.0.0.1:5000"]);
+        assert!(http("busybox").is_empty());
+        assert!(http("localhost.example.com/a/b:1").is_empty());
+    }
+
     /// Network: `cargo test --features youki -- --ignored pulls_busybox`.
     #[tokio::test]
     #[ignore]
     async fn pulls_busybox_from_docker_hub() {
         let root = tempfile::tempdir().unwrap();
         let store = ImageStore::new(root.path().to_path_buf());
-        let client = reqwest::Client::new();
         let mut lines = Vec::new();
         let img = store
-            .pull(&client, "busybox:1.36", &mut |l| lines.push(l))
+            .pull("busybox:1.36", &mut |l| lines.push(l))
             .await
             .unwrap();
         let layers = store.layers(&img.id).unwrap();
         assert!(layers.iter().any(|l| l.join("bin/sh").exists()));
         assert_eq!(store.get("busybox:1.36").unwrap().id, img.id);
         // A second pull finds every blob and the rootfs already there.
-        let again = store
-            .pull(&client, "busybox:1.36", &mut |_| {})
-            .await
-            .unwrap();
+        let again = store.pull("busybox:1.36", &mut |_| {}).await.unwrap();
         assert_eq!(again.id, img.id);
     }
 }
