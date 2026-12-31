@@ -36,6 +36,8 @@ use libcontainer::container::{Container, ContainerStatus};
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncBufReadExt;
 
+use tokio::io::AsyncReadExt;
+
 use super::types::*;
 use super::ContainerBackend;
 use image::{ImageStore, StoredImage};
@@ -466,6 +468,16 @@ impl Inner {
         self.state(m).running == Some(true)
     }
 
+    /// Whether the container `id` runs no more, or is another one by now.
+    fn has_ended(&self, id: &str) -> bool {
+        self.meta(id).map_or(true, |m| {
+            matches!(
+                self.state(&m).status,
+                Some(ContainerStateStatus::Exited | ContainerStateStatus::Dead)
+            )
+        })
+    }
+
     fn remove(&self, name: &str, force: bool) -> Result<()> {
         let m = self.meta(name)?;
         if self.is_running(&m) {
@@ -548,14 +560,42 @@ fn netns_ipv4(path: &str) -> Option<String> {
 }
 
 /// Last `tail` lines of `text` (`"all"` or unparsable: everything).
-fn tail_lines(text: &str, tail: &str) -> String {
+fn tail_lines(text: &[u8], tail: &str) -> Vec<u8> {
     match tail.parse::<usize>() {
         Ok(n) => {
-            let lines: Vec<&str> = text.split_inclusive('\n').collect();
+            let lines: Vec<&[u8]> = text.split_inclusive(|b| *b == b'\n').collect();
             lines[lines.len().saturating_sub(n)..].concat()
         }
-        Err(_) => text.to_string(),
+        Err(_) => text.to_vec(),
     }
+}
+
+/// The last `tail` lines of `log`, then what is added to it until `ended`.
+fn read_log<'a>(
+    mut log: tokio::fs::File,
+    tail: &'a str,
+    ended: impl Fn() -> bool + Send + 'a,
+) -> BackendStream<'a, Vec<u8>> {
+    async_stream::try_stream! {
+        let mut first = true;
+        loop {
+            // asked before the read: the last lines are not lost
+            let last = ended();
+            let mut text = Vec::new();
+            log.read_to_end(&mut text).await?;
+            if std::mem::take(&mut first) {
+                text = tail_lines(&text, tail);
+            }
+            if !text.is_empty() {
+                yield text;
+            }
+            if last {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    }
+    .boxed()
 }
 
 fn read_u64(path: &Path) -> Option<u64> {
@@ -1011,20 +1051,16 @@ impl ContainerBackend for YoukiBackend {
     fn logs<'a>(&'a self, name: &'a str, options: LogsOptions) -> BackendStream<'a, LogOutput> {
         let inner = self.inner.clone();
         let name = name.to_string();
-        futures::stream::once(async move {
+        async_stream::try_stream! {
             let m = inner.meta(&name)?;
-            if !options.stdout && !options.stderr {
-                return Ok(None);
+            let log = tokio::fs::File::open(inner.dir(&m.name).join("output.log")).await;
+            if let (Ok(log), true) = (log, options.stdout || options.stderr) {
+                let ended = move || !options.follow || inner.has_ended(&m.id);
+                for await message in read_log(log, &options.tail, ended) {
+                    yield LogOutput::StdOut { message: message? };
+                }
             }
-            let text = tokio::fs::read(inner.dir(&m.name).join("output.log"))
-                .await
-                .unwrap_or_default();
-            let text = tail_lines(&String::from_utf8_lossy(&text), &options.tail);
-            Ok((!text.is_empty()).then(|| LogOutput::StdOut {
-                message: text.into_bytes(),
-            }))
-        })
-        .filter_map(|r: Result<Option<LogOutput>>| async move { r.transpose() })
+        }
         .boxed()
     }
 
@@ -1099,9 +1135,29 @@ mod tests {
 
     #[test]
     fn tails_lines() {
-        assert_eq!(tail_lines("a\nb\nc\n", "2"), "b\nc\n");
-        assert_eq!(tail_lines("a\nb", "all"), "a\nb");
-        assert_eq!(tail_lines("a\n", "10"), "a\n");
+        assert_eq!(tail_lines(b"a\nb\nc\n", "2"), b"b\nc\n");
+        assert_eq!(tail_lines(b"a\nb", "all"), b"a\nb");
+        assert_eq!(tail_lines(b"a\n", "10"), b"a\n");
+    }
+
+    #[tokio::test]
+    async fn a_followed_log_goes_on_until_the_container_has_ended() {
+        use std::io::Write;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("output.log");
+        let mut written = fs::File::create(&path).unwrap();
+        written.write_all(b"a\nb\n").unwrap();
+        let ended = AtomicBool::new(false);
+        let log = tokio::fs::File::open(&path).await.unwrap();
+        let mut lines = read_log(log, "1", || ended.load(Ordering::SeqCst));
+        assert_eq!(lines.next().await.unwrap().unwrap(), b"b\n");
+        written.write_all(b"c\n").unwrap();
+        assert_eq!(lines.next().await.unwrap().unwrap(), b"c\n");
+        written.write_all(b"last\n").unwrap();
+        ended.store(true, Ordering::SeqCst);
+        assert_eq!(lines.next().await.unwrap().unwrap(), b"last\n");
+        assert!(lines.next().await.is_none());
     }
 
     #[test]
