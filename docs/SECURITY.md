@@ -285,7 +285,20 @@ resources:
 
 1. Add the new key as the second one, and restart.
 2. Move it to the first place, and restart.
-3. Write every Secret again: `kubectl get secrets -A -o json | kubectl replace -f -`
+3. Write every Secret again with a `StorageVersionMigration`, and wait until its status says
+   `Succeeded`:
+
+   ```yaml
+   apiVersion: storagemigration.k8s.io/v1
+   kind: StorageVersionMigration
+   metadata:
+     name: secrets-new-key
+   spec:
+     resource:
+       group: ""
+       resource: secrets
+   ```
+
 4. Remove the old key, and restart.
 
 ## Audit Logging

@@ -68,6 +68,9 @@ jobs:
       - name: storage tests (redb)
         run: cargo nextest run -p rusternetes-storage --features redb --locked --no-fail-fast
 
+      - name: controller-manager tests (redb)
+        run: cargo nextest run -p rusternetes-controller-manager --features redb --test encryption_key_change_test --locked
+
       - name: cargo clippy (informational, all targets)
         # Warnings are surfaced in the run log but do not fail CI yet —
         # the baseline has 30+ pre-existing warnings (deprecated rand
