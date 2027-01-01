@@ -9,7 +9,7 @@ use tracing::{error, info, warn};
 use tunnr_etcd::server::{raft, ServeOptions};
 
 const PEER_PORT: u16 = 2380;
-const WAIT_FOR_LEADER: Duration = Duration::from_secs(120);
+const WAIT_FOR_MAJORITY: Duration = Duration::from_secs(120);
 
 #[derive(clap::Args, Debug)]
 pub struct StoreReplicaArgs {
@@ -79,7 +79,7 @@ impl StoreReplicaArgs {
         Ok(config)
     }
 
-    /// Start the replica, serve it on `serve_addr`, and wait until it knows a leader.
+    /// Start the replica, serve it on `serve_addr`, and wait until a majority answers.
     pub async fn start(&self, serve_addr: &str, options: ServeOptions) -> Result<()> {
         let serve_addr: SocketAddr = serve_addr
             .parse()
@@ -104,17 +104,17 @@ impl StoreReplicaArgs {
             }
         });
 
-        let leader = async {
-            loop {
-                if let Some(leader) = node.leader() {
-                    return leader;
-                }
+        // Known to be led is not enough: the components' first reads and writes
+        // fail until a majority answers.
+        let answers = async {
+            while let Err(e) = node.read_barrier().await {
+                info!("Store replica {id} waits for the others: {}", e.message());
                 tokio::time::sleep(Duration::from_millis(250)).await;
             }
         };
-        match tokio::time::timeout(WAIT_FOR_LEADER, leader).await {
-            Ok(leader) => info!("Store replica {id}: the leader is {leader}"),
-            Err(_) => warn!("Store replica {id}: no leader yet"),
+        match tokio::time::timeout(WAIT_FOR_MAJORITY, answers).await {
+            Ok(()) => info!("Store replica {id}: the leader is {:?}", node.leader()),
+            Err(_) => warn!("Store replica {id}: no majority yet"),
         }
         Ok(())
     }
