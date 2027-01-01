@@ -147,6 +147,31 @@ async fn youki_runs_a_pod_like_pair_of_containers() {
     let (hostname, code) = exec(&b, "it_side", &["cat", "/proc/sys/kernel/hostname"]).await;
     assert_eq!((hostname.trim(), code), ("it-box", 0));
 
+    // The default profile holds in the container and in an exec.
+    let _ = b
+        .remove_container("it_seccomp", RemoveContainerOptions { force: true })
+        .await;
+    b.create_container(
+        "it_seccomp",
+        ContainerConfig {
+            seccomp: Some(SeccompConfig::RuntimeDefault),
+            ..sh("grep Seccomp: /proc/self/status; sleep 300", "none")
+        },
+    )
+    .await
+    .unwrap();
+    b.start_container("it_seccomp").await.unwrap();
+    let status = ["grep", "Seccomp:", "/proc/self/status"];
+    let (filtered, _) = exec(&b, "it_seccomp", &status).await;
+    assert_eq!(filtered.split_whitespace().last(), Some("2"), "{filtered}");
+    let (free, _) = exec(&b, "it_box", &status).await;
+    assert_eq!(free.split_whitespace().last(), Some("0"), "{free}");
+    let (out, code) = exec(&b, "it_seccomp", &["unshare", "-U", "true"]).await;
+    assert_ne!(code, 0, "{out}");
+    b.remove_container("it_seccomp", RemoveContainerOptions { force: true })
+        .await
+        .unwrap();
+
     let (_, code) = exec(&b, "it_box", &["/no/such/binary"]).await;
     assert_ne!(code, 0);
 

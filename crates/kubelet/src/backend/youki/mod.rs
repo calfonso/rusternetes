@@ -21,6 +21,7 @@
 //! network namespace and containers join it, so no pause container is used.
 
 pub mod image;
+mod seccomp;
 pub mod shim;
 pub mod spec;
 
@@ -103,7 +104,6 @@ struct StoredProcess {
 struct Inner {
     cfg: YoukiConfig,
     images: ImageStore,
-    http: reqwest::Client,
 }
 
 /// [`ContainerBackend`] running containers with libcontainer, no daemon.
@@ -127,9 +127,6 @@ impl YoukiBackend {
             inner: Arc::new(Inner {
                 images: ImageStore::new(cfg.root.clone()),
                 cfg,
-                http: reqwest::Client::builder()
-                    .user_agent("rusternetes-kubelet")
-                    .build()?,
             }),
         })
     }
@@ -654,6 +651,10 @@ fn tmpfs_mounts_below(mountinfo: &str, dir: &Path) -> Vec<PathBuf> {
 
 #[async_trait]
 impl ContainerBackend for YoukiBackend {
+    fn applies_seccomp(&self) -> bool {
+        true
+    }
+
     fn joins_kubelet_netns(&self) -> bool {
         true
     }
@@ -721,7 +722,7 @@ impl ContainerBackend for YoukiBackend {
                     ..Default::default()
                 }));
             };
-            if let Err(e) = inner.images.pull(&inner.http, &image, &mut progress).await {
+            if let Err(e) = inner.images.pull(&image, &mut progress).await {
                 let _ = tx.unbounded_send(Ok(PullProgress {
                     error: Some(format!("{:#}", e)),
                     ..Default::default()

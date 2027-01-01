@@ -320,6 +320,11 @@ pub fn build(input: &SpecInput) -> Result<Value> {
     .flatten()
     .collect::<Vec<_>>());
     linux["cgroupsPath"] = json!(input.cgroups_path);
+    if let Some(config) = input.config.seccomp.as_ref().filter(|_| !privileged) {
+        if let Some(seccomp) = super::seccomp::resolve(config, &caps)? {
+            linux["seccomp"] = seccomp;
+        }
+    }
     if privileged {
         linux["maskedPaths"] = json!([]);
         linux["readonlyPaths"] = json!([]);
