@@ -697,6 +697,10 @@ impl ContainerBackend for YoukiBackend {
         Ok("youki libcontainer".to_string())
     }
 
+    async fn runtime_version(&self) -> Result<String> {
+        Ok("youki://libcontainer".to_string())
+    }
+
     async fn inspect_image(&self, image: &str) -> Result<ImageInspect> {
         let image = image.to_string();
         self.blocking(move |i| {

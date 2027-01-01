@@ -4609,11 +4609,7 @@ impl Kubelet {
             os_image: read("/etc/os-release")
                 .and_then(|r| os_pretty_name(&r))
                 .unwrap_or_else(|| "Linux".into()),
-            container_runtime_version: self
-                .runtime
-                .cri_identity()
-                .unwrap_or("containerd://1.7.0")
-                .to_string(),
+            container_runtime_version: self.runtime.runtime_version().to_string(),
             kubelet_version: NODE_VERSION.to_string(),
             kube_proxy_version: NODE_VERSION.to_string(),
             operating_system: std::env::consts::OS.to_string(),
@@ -6199,6 +6195,7 @@ mod tests {
             let info = node.status.unwrap().node_info.unwrap();
             assert_eq!(info.kubelet_version, NODE_VERSION);
             assert_eq!(info.kube_proxy_version, NODE_VERSION);
+            assert_eq!(info.container_runtime_version, "fake");
             storage.delete(key).await.unwrap();
         }
 
