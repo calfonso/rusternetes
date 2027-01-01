@@ -62,7 +62,7 @@ serde_yaml.workspace = true
 reqwest.workspace = true
 base64.workspace = true
 axum.workspace = true
-axum-server = { version = "0.7", features = ["tls-rustls"] }
+axum-server = { version = "0.7", features = ["tls-rustls-no-provider"] }
 rustls.workspace = true
 rustls-pemfile = "2.1"
 sha2 = "0.11"
@@ -73,5 +73,5 @@ futures.workspace = true
 tunnr-etcd = { version = "0.2", optional = true, features = ["server"] }
 
 [dev-dependencies]
-rcgen.workspace = true
+rcgen = { workspace = true, features = ["crypto", "ring"] }
 tempfile = "3"

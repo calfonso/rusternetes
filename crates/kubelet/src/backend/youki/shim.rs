@@ -95,7 +95,7 @@ fn create(state: PathBuf, id: &str, bundle: PathBuf, log: &Path, exit: &Path) ->
     let _ = nix::unistd::setsid();
     let built = (|| -> anyhow::Result<i32> {
         let log = append(log)?;
-        let container = ContainerBuilder::new(id.to_string(), SyscallType::default())
+        let (container, _) = ContainerBuilder::new(id.to_string(), SyscallType::default())
             .with_root_path(state)?
             .with_stdin(devnull()?)
             .with_stdout(log.try_clone()?)
@@ -134,7 +134,7 @@ pub struct ExecArgs {
 fn exec(state: PathBuf, id: &str, args: &Path, out: &Path, err: &Path, exit: &Path) -> i32 {
     let result = (|| -> anyhow::Result<i64> {
         let args: ExecArgs = serde_json::from_slice(&std::fs::read(args)?)?;
-        let pid = ContainerBuilder::new(id.to_string(), SyscallType::default())
+        let (pid, _) = ContainerBuilder::new(id.to_string(), SyscallType::default())
             .with_root_path(state)?
             .with_stdin(devnull()?)
             .with_stdout(append(out)?)

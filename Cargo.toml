@@ -47,10 +47,11 @@ bollard = "0.17" # Docker API client
 tonic = "0.12" # gRPC
 prost = "0.13"
 prost-types = "0.13"
-jsonwebtoken = { version = "12", default-features = false, features = ["aws_lc_rs", "use_pem"] } # JWT token generation and validation
-rustls = { version = "0.23", features = ["aws-lc-rs"] } # TLS support with aws-lc-rs crypto provider
+jsonwebtoken = { version = "12", default-features = false, features = ["use_pem"] } # JWT token generation and validation
+# rusternetes-common adds the crypto of jsonwebtoken, rustls, rcgen and reqwest.
+rustls = { version = "0.23", default-features = false, features = ["logging", "std", "tls12"] } # TLS support
 tokio-rustls = "0.26" # Tokio integration for rustls
-rcgen = "0.13" # Certificate generation
+rcgen = { version = "0.13", default-features = false, features = ["pem"] } # Certificate generation
 prometheus = "0.14" # Prometheus metrics
 opentelemetry = "0.32" # Distributed tracing
 opentelemetry-prometheus = "0.15" # Prometheus exporter for OpenTelemetry
@@ -58,7 +59,7 @@ opentelemetry-jaeger = "0.22" # Jaeger exporter for OpenTelemetry
 opentelemetry-otlp = "0.32" # OTLP exporter for OpenTelemetry
 opentelemetry_sdk = { version = "0.32", features = ["rt-tokio", "trace"] } # OpenTelemetry SDK
 tracing-opentelemetry = "0.23" # OpenTelemetry integration with tracing
-reqwest = { version = "0.12", features = ["json", "rustls-tls"], default-features = false } # HTTP client
+reqwest = { version = "0.12", features = ["json", "rustls-tls-webpki-roots-no-provider"], default-features = false } # HTTP client
 cel = "0.16" # Common Expression Language (CEL) interpreter
 x509-parser = "0.16" # X.509 certificate parsing
 pem = "4.0" # PEM format encoding/decoding
