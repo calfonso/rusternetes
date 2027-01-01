@@ -158,6 +158,7 @@ async fn youki_runs_a_pod_like_pair_of_containers() {
             stdout: true,
             stderr: true,
             tail: "all".into(),
+            follow: false,
         },
     );
     while let Some(l) = s.next().await {

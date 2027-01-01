@@ -499,19 +499,31 @@ pub async fn get_logs(
     }
 
     // Get logs from the container runtime
+    let follow = query.follow && ws.is_none();
     let logs = match get_container_logs(&pod, &container_name, &query).await {
         Ok(logs) => logs,
-        Err(e) => match get_node_container_logs(&state, &pod, &container_name, &query).await {
-            Ok(logs) => logs,
-            Err(e2) => {
-                info!(
-                    "Failed to get real container logs ({}; from the node: {}), using fallback",
-                    e, e2
-                );
-                // Fallback to synthetic logs if container runtime is not available
-                generate_pod_logs(&pod, &container_name, &query)
+        Err(e) => {
+            match get_node_container_logs(&state, &pod, &container_name, &query, follow).await {
+                Ok(resp) if follow => {
+                    return Ok(Response::builder()
+                        .header("Content-Type", "text/plain; charset=utf-8")
+                        .body(streamed(resp))
+                        .unwrap());
+                }
+                Ok(resp) => resp
+                    .text()
+                    .await
+                    .map_err(|e| Error::Internal(e.to_string()))?,
+                Err(e2) => {
+                    info!(
+                        "Failed to get real container logs ({}; from the node: {}), using fallback",
+                        e, e2
+                    );
+                    // Fallback to synthetic logs if container runtime is not available
+                    generate_pod_logs(&pod, &container_name, &query)
+                }
             }
-        },
+        }
     };
 
     // If WebSocket upgrade requested, send logs over WebSocket
@@ -542,7 +554,8 @@ async fn get_node_container_logs(
     pod: &rusternetes_common::resources::Pod,
     container_name: &str,
     query: &LogsQuery,
-) -> anyhow::Result<String> {
+    follow: bool,
+) -> anyhow::Result<reqwest::Response> {
     let node_name = pod
         .spec
         .as_ref()
@@ -566,19 +579,28 @@ async fn get_node_container_logs(
         pod.metadata.name,
         container_name
     );
+    url.push_str(&format!("?follow={}", follow));
     if let Some(t) = query.tail_lines {
-        url.push_str(&format!("?tailLines={}", t));
+        url.push_str(&format!("&tailLines={}", t));
     }
-    let resp = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(10))
-        .build()?
-        .get(&url)
-        .send()
-        .await?;
+    let limit = std::time::Duration::from_secs(10);
+    let mut client = reqwest::Client::builder().connect_timeout(limit);
+    if !follow {
+        client = client.timeout(limit);
+    }
+    let resp = client.build()?.get(&url).send().await?;
     if !resp.status().is_success() {
         anyhow::bail!("{} answered {}", url, resp.status());
     }
-    Ok(resp.text().await?)
+    Ok(resp)
+}
+
+/// The body of `resp`, passed on as it comes.
+fn streamed(resp: reqwest::Response) -> Body {
+    Body::from_stream(futures::stream::try_unfold(resp, |mut resp| async {
+        let chunk = resp.chunk().await?;
+        Ok::<_, reqwest::Error>(chunk.map(|chunk| (chunk, resp)))
+    }))
 }
 
 /// Get real logs from the container runtime

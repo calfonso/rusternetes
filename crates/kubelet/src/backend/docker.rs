@@ -259,6 +259,7 @@ impl ContainerBackend for DockerBackend {
             stdout: options.stdout,
             stderr: options.stderr,
             tail: options.tail,
+            follow: options.follow,
             ..Default::default()
         };
         self.docker
