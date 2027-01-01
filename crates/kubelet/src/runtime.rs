@@ -5917,7 +5917,7 @@ impl ContainerRuntime {
                 .and_then(|sc| sc.se_linux_options.as_ref())
                 .or_else(|| pod_security.and_then(|sc| sc.se_linux_options.as_ref()))
                 .map(selinux_config),
-            seccomp: if self.backend.manages_pod_network() {
+            seccomp: if self.backend.applies_seccomp() {
                 container_security
                     .and_then(|sc| sc.seccomp_profile.as_ref())
                     .or_else(|| pod_security.and_then(|sc| sc.seccomp_profile.as_ref()))

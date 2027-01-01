@@ -94,6 +94,11 @@ pub trait ContainerBackend: Send + Sync {
         false
     }
 
+    /// Whether the backend applies [`ContainerConfig::seccomp`].
+    fn applies_seccomp(&self) -> bool {
+        self.manages_pod_network()
+    }
+
     /// Whether containers can join network namespaces the kubelet creates
     /// (`network_mode: "ns:<path>"`). CNI networking is only used when true.
     fn joins_kubelet_netns(&self) -> bool {

@@ -21,6 +21,7 @@
 //! network namespace and containers join it, so no pause container is used.
 
 pub mod image;
+mod seccomp;
 pub mod shim;
 pub mod spec;
 
@@ -650,6 +651,10 @@ fn tmpfs_mounts_below(mountinfo: &str, dir: &Path) -> Vec<PathBuf> {
 
 #[async_trait]
 impl ContainerBackend for YoukiBackend {
+    fn applies_seccomp(&self) -> bool {
+        true
+    }
+
     fn joins_kubelet_netns(&self) -> bool {
         true
     }
