@@ -107,6 +107,12 @@ async fn seed_priority_classes(storage: &impl Storage) -> rusternetes_common::Re
         ),
     ] {
         let key = rusternetes_storage::build_key("priorityclasses", None, name);
+        // A create is a write for the store, also when the class exists already.
+        match storage.get::<PriorityClass>(&key).await {
+            Ok(_) => continue,
+            Err(Error::NotFound(_)) => {}
+            Err(e) => return Err(e),
+        }
         let mut priority = PriorityClass::new(name, value);
         priority.global_default = Some(false);
         priority.description = Some(description.into());
@@ -460,6 +466,9 @@ mod tests {
     use super::*;
     use crate::ip_allocator::ClusterIPAllocator;
     use rusternetes_common::resources::Namespace;
+    use rusternetes_common::Result as StoreResult;
+    use rusternetes_storage::WatchStream;
+    use serde::{de::DeserializeOwned, Serialize};
 
     #[tokio::test]
     async fn the_system_namespaces_exist_after_start_and_a_second_run_keeps_them() {
@@ -635,5 +644,63 @@ mod tests {
             assert_eq!(before.metadata.uid, after.metadata.uid);
             assert_eq!(after.global_default, Some(false));
         }
+    }
+
+    /// A store that can only be read.
+    struct ReadOnly<'a>(&'a StorageBackend);
+
+    #[async_trait::async_trait]
+    impl Storage for ReadOnly<'_> {
+        async fn get<T>(&self, key: &str) -> StoreResult<T>
+        where
+            T: DeserializeOwned + Send + Sync,
+        {
+            self.0.get(key).await
+        }
+        async fn create<T>(&self, key: &str, _: &T) -> StoreResult<T>
+        where
+            T: Serialize + DeserializeOwned + Send + Sync,
+        {
+            Err(Error::Storage(format!("create of {key}")))
+        }
+        async fn update<T>(&self, _: &str, _: &T) -> StoreResult<T>
+        where
+            T: Serialize + DeserializeOwned + Send + Sync,
+        {
+            unimplemented!()
+        }
+        async fn update_raw(&self, _: &str, _: &serde_json::Value) -> StoreResult<()> {
+            unimplemented!()
+        }
+        async fn delete(&self, _: &str) -> StoreResult<()> {
+            unimplemented!()
+        }
+        async fn list<T>(&self, _: &str) -> StoreResult<Vec<T>>
+        where
+            T: Serialize + DeserializeOwned + Send + Sync,
+        {
+            unimplemented!()
+        }
+        async fn watch(&self, _: &str) -> StoreResult<WatchStream> {
+            unimplemented!()
+        }
+        async fn watch_from_revision(&self, _: &str, _: i64) -> StoreResult<WatchStream> {
+            unimplemented!()
+        }
+        async fn current_revision(&self) -> StoreResult<i64> {
+            unimplemented!()
+        }
+        async fn is_revision_compacted(&self, _: i64) -> StoreResult<bool> {
+            unimplemented!()
+        }
+    }
+
+    #[tokio::test]
+    async fn priority_classes_that_exist_are_not_written_again() {
+        let storage = StorageBackend::new_memory();
+        assert!(seed_priority_classes(&ReadOnly(&storage)).await.is_err());
+
+        seed_priority_classes(&storage).await.unwrap();
+        seed_priority_classes(&ReadOnly(&storage)).await.unwrap();
     }
 }
