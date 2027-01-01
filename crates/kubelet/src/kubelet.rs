@@ -54,6 +54,8 @@ pub enum PodWorkerState {
 
 pub struct Kubelet {
     node_name: String,
+    /// The Node's `spec.podCIDR` (`--pod-cidr`).
+    pod_cidr: Option<String>,
     storage: Arc<StorageBackend>,
     runtime: Arc<ContainerRuntime>,
     sync_interval: Duration,
@@ -336,6 +338,7 @@ impl Kubelet {
             recently_deleted: Arc::new(Mutex::new(HashMap::new())),
             pod_workers: Arc::new(Mutex::new(HashMap::new())),
             start_backoff: Mutex::new(HashMap::new()),
+            pod_cidr: None,
         })
     }
 
@@ -628,6 +631,12 @@ impl Kubelet {
         }
     }
 
+    /// Register the Node with this `spec.podCIDR`.
+    pub fn with_pod_cidr(mut self, pod_cidr: Option<String>) -> Self {
+        self.pod_cidr = pod_cidr;
+        self
+    }
+
     async fn register_node(&self) -> Result<()> {
         info!("Registering node: {}", self.node_name);
 
@@ -645,8 +654,8 @@ impl Kubelet {
 
         // Set node spec to mark it as schedulable
         node.spec = Some(NodeSpec {
-            pod_cidr: None,
-            pod_cidrs: None,
+            pod_cidr: self.pod_cidr.clone(),
+            pod_cidrs: self.pod_cidr.clone().map(|cidr| vec![cidr]),
             provider_id: None,
             unschedulable: Some(false),
             taints: None,
@@ -745,6 +754,13 @@ impl Kubelet {
                     status
                         .daemon_endpoints
                         .clone_from(&initial_status.daemon_endpoints);
+                    if let (Some(cidr), Some(spec)) = (&self.pod_cidr, &mut existing.spec) {
+                        // As in Kubernetes, a pod CIDR does not change once it is set.
+                        if spec.pod_cidr.is_none() {
+                            spec.pod_cidr = Some(cidr.clone());
+                            spec.pod_cidrs = Some(vec![cidr.clone()]);
+                        }
+                    }
                     Self::mark_node_ready(existing, true);
                     self.fill_node_status_defaults(existing);
                     Ok(true)
@@ -5498,6 +5514,7 @@ mod tests {
             recently_deleted: Arc::new(Mutex::new(HashMap::new())),
             pod_workers: Arc::new(Mutex::new(HashMap::new())),
             start_backoff: Mutex::new(HashMap::new()),
+            pod_cidr: None,
         };
 
         (volumes, Arc::new(kubelet), backend)
@@ -6252,6 +6269,46 @@ mod tests {
         assert_eq!(ready.status, "True");
         assert!(ready.last_heartbeat_time.unwrap() > now - chrono::Duration::seconds(1));
         assert!(ready.last_transition_time.unwrap() > now - chrono::Duration::seconds(1));
+    }
+
+    #[tokio::test]
+    async fn a_node_gets_its_pod_cidr_once() {
+        use crate::backend::fake::FakeBackend;
+        use rusternetes_common::resources::Node;
+        use rusternetes_storage::Storage;
+        use std::sync::Arc;
+
+        let storage = Arc::new(rusternetes_storage::StorageBackend::new_memory());
+        let volumes = tempfile::tempdir().unwrap();
+        let key = "/registry/nodes/node-1";
+        // Registered without one, then with one, then with another.
+        for (flag, expected) in [
+            (None, None),
+            (Some("10.1.0.0/24"), Some("10.1.0.0/24")),
+            (Some("10.2.0.0/24"), Some("10.1.0.0/24")),
+        ] {
+            super::Kubelet::new(
+                "node-1".into(),
+                storage.clone(),
+                Arc::new(FakeBackend::new("fake")),
+                3,
+                volumes.path().to_str().unwrap().into(),
+                "10.96.0.10".into(),
+                "cluster.local".into(),
+                "rusternetes".into(),
+                "10.96.0.1".into(),
+                false,
+            )
+            .await
+            .unwrap()
+            .with_pod_cidr(flag.map(str::to_string))
+            .register_node()
+            .await
+            .unwrap();
+            let spec = storage.get::<Node>(key).await.unwrap().spec.unwrap();
+            assert_eq!(spec.pod_cidr.as_deref(), expected);
+            assert_eq!(spec.pod_cidrs, expected.map(|cidr| vec![cidr.to_string()]));
+        }
     }
 
     #[tokio::test]

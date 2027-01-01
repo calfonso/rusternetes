@@ -200,6 +200,11 @@ struct Args {
         default_value = "api-server,scheduler,controller-manager,kubelet,kube-proxy"
     )]
     components: Vec<String>,
+
+    /// The node's range of pod addresses, registered as `spec.podCIDR` for
+    /// network plugins that allocate from it.
+    #[arg(long)]
+    pod_cidr: Option<String>,
 }
 
 fn main() -> Result<()> {
@@ -530,6 +535,7 @@ async fn run() -> Result<()> {
         ca_cert_file: args.client_ca_file,
         client_cert_file,
         client_key_file,
+        pod_cidr: args.pod_cidr,
     };
     let kubelet_handle = if on("kubelet") {
         Some(tokio::spawn(supervise_component("Kubelet", move || {
