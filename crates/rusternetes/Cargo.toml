@@ -69,9 +69,11 @@ sha2 = "0.11"
 tempfile = "3"
 async-trait.workspace = true
 futures.workspace = true
+chrono.workspace = true
 # With `redb`: serve the embedded store to other nodes as etcd v3 (--serve-etcd).
 tunnr-etcd = { version = "0.2", optional = true, features = ["server"] }
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 rcgen.workspace = true
 tempfile = "3"
