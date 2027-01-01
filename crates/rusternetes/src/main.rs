@@ -20,6 +20,8 @@ use tracing::{error, info, Level};
 mod backup;
 mod cri_api;
 mod dns;
+#[cfg(feature = "store-raft")]
+mod store_replica;
 
 #[derive(Parser, Debug)]
 #[command(name = "rusternetes")]
@@ -232,6 +234,10 @@ struct Args {
     #[arg(long, requires = "serve_etcd_cert_file")]
     serve_etcd_node_authz: bool,
 
+    #[cfg(feature = "store-raft")]
+    #[command(flatten)]
+    store_replica: store_replica::StoreReplicaArgs,
+
     /// Components to run, comma-separated. A worker node runs only
     /// `kubelet` against a remote store (`--storage-backend etcd`).
     #[arg(
@@ -288,6 +294,22 @@ async fn run() -> Result<()> {
         backup::server_guard(&args.storage_backend, &args.data_dir, &args.volume_dir)?;
 
     // Initialize storage — all components share one instance
+    // --- The store as a Raft replica, before the components connect to it ---
+    #[cfg(feature = "store-raft")]
+    let store_replica = args.store_replica.enabled();
+    #[cfg(not(feature = "store-raft"))]
+    let store_replica = false;
+    #[cfg(feature = "store-raft")]
+    if store_replica {
+        ensure!(
+            args.storage_backend == "etcd",
+            "--store-raft-id needs --storage-backend etcd"
+        );
+        let addr = args.serve_etcd.as_deref().unwrap_or_default();
+        let options = serve_etcd_options(&args, addr)?;
+        args.store_replica.start(addr, options).await?;
+    }
+
     let storage_config = match args.storage_backend.as_str() {
         #[cfg(feature = "redb")]
         "redb" => {
@@ -343,7 +365,7 @@ async fn run() -> Result<()> {
     }
 
     // --- The embedded store, served to other nodes as etcd v3 ---
-    if let Some(addr) = args.serve_etcd.clone() {
+    if let Some(addr) = args.serve_etcd.clone().filter(|_| !store_replica) {
         #[cfg(feature = "redb")]
         {
             let StorageBackend::Redb(redb) = storage.as_ref() else {

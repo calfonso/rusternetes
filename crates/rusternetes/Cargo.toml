@@ -39,6 +39,8 @@ redb = [
 ]
 # TLS with client certificates on both ends of the etcd link.
 etcd-tls = ["redb", "rusternetes-storage/etcd-tls", "tunnr-etcd/authz"]
+# The store as a Raft replica in each control plane process.
+store-raft = ["etcd-tls", "tunnr-etcd/raft"]
 # Daemonless youki container backend for the embedded kubelet (Linux, root,
 # cgroup v2).
 youki = ["rusternetes-kubelet/youki"]

@@ -68,6 +68,9 @@ jobs:
       - name: storage tests (etcd-tls)
         run: cargo nextest run -p rusternetes-storage --features etcd-tls --locked --no-fail-fast
 
+      - name: all-in-one tests (store-raft)
+        run: cargo nextest run -p rusternetes --features store-raft --locked --no-fail-fast
+
       - name: cargo clippy (informational, all targets)
         # Warnings are surfaced in the run log but do not fail CI yet —
         # the baseline has 30+ pre-existing warnings (deprecated rand
