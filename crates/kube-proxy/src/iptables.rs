@@ -12,6 +12,29 @@ use crate::network_policy::{
 
 const IPTABLES_CMD: &str = "/usr/sbin/iptables";
 const IPTABLES_LEGACY_CMD: &str = "/usr/sbin/iptables-legacy";
+
+/// Packets to 127.0.0.0/8 that did not start on this node. K8s tells them by
+/// their source; here the node's own have an outside one too, by the NodePort
+/// MASQUERADE.
+const BLOCK_INCOMING_LOCALNET: [&str; 17] = [
+    "!",
+    "-i",
+    "lo",
+    "-d",
+    "127.0.0.0/8",
+    "-m",
+    "comment",
+    "--comment",
+    "block incoming localnet connections",
+    "-m",
+    "conntrack",
+    "!",
+    "--ctstate",
+    "RELATED,ESTABLISHED,DNAT",
+    "-j",
+    "DROP",
+    "-w",
+];
 const NETPOL_FORWARD_COMMENT: &str = "kubernetes network policy";
 const NETPOL_INPUT_COMMENT: &str = "kubernetes network policy input";
 
@@ -393,6 +416,10 @@ impl IptablesManager {
                     String::from_utf8_lossy(&output.stderr)
                 );
             }
+        }
+
+        if let Err(e) = self.allow_localhost_node_ports() {
+            warn!("NodePorts do not answer on 127.0.0.1: {:#}", e);
         }
 
         // Add general MASQUERADE for all DNAT'd traffic.
@@ -1354,6 +1381,31 @@ impl IptablesManager {
         }
 
         Ok(())
+    }
+
+    /// Let NodePorts answer on 127.0.0.1 too: the kernel routes a loopback
+    /// address off the loopback device only with route_localnet. That alone would
+    /// open the node's loopback services to its neighbours (CVE-2020-8558), so
+    /// the rule that drops such packets comes first.
+    /// K8s ref: pkg/proxy/iptables/proxier.go, localhostNodePorts
+    fn allow_localhost_node_ports(&self) -> Result<()> {
+        let run = |action: &str| {
+            Command::new(&self.iptables_cmd)
+                .args(["-t", "filter", action, "INPUT"])
+                .args(BLOCK_INCOMING_LOCALNET)
+                .output()
+                .context("Failed to run iptables")
+        };
+        if !run("-C")?.status.success() {
+            let output = run("-I")?;
+            anyhow::ensure!(
+                output.status.success(),
+                "no rule against incoming localnet connections: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        std::fs::write("/proc/sys/net/ipv4/conf/all/route_localnet", "1")
+            .context("Failed to set route_localnet")
     }
 
     /// Clean up all kube-proxy iptables rules
