@@ -20,6 +20,7 @@ use tracing::{error, info, Level};
 mod backup;
 mod cri_api;
 mod dns;
+mod heartbeat;
 
 #[derive(Parser, Debug)]
 #[command(name = "rusternetes")]
@@ -423,9 +424,17 @@ async fn run() -> Result<()> {
         client_ca_file: args.client_ca_file.clone(),
         ..Default::default()
     };
+    let (beat_storage, beat_node) = (storage.clone(), args.node_name.clone());
+    let api_port = args
+        .bind_address
+        .rsplit_once(':')
+        .and_then(|(_, port)| port.parse().ok());
     let api_handle = if on("api-server") {
         Some(tokio::spawn(async move {
-            if let Err(e) = rusternetes_api_server::run(api_storage, api_config).await {
+            let run = rusternetes_api_server::run(api_storage, api_config);
+            let result =
+                heartbeat::during(&beat_storage, "kube-apiserver", &beat_node, api_port, run).await;
+            if let Err(e) = result {
                 error!("API server error: {}", e);
             }
         }))
@@ -469,18 +478,24 @@ async fn run() -> Result<()> {
 
     // --- Scheduler ---
     let sched_storage = storage.clone();
+    let sched_node = args.node_name.clone();
     let sched_interval = args.scheduler_interval;
     if on("scheduler") {
         tokio::spawn(supervise_component("Scheduler", move || {
             let sched_config = rusternetes_scheduler::SchedulerConfig {
                 interval: sched_interval,
             };
-            rusternetes_scheduler::run(sched_storage.clone(), sched_config)
+            let (storage, node) = (sched_storage.clone(), sched_node.clone());
+            async move {
+                let run = rusternetes_scheduler::run(storage.clone(), sched_config);
+                heartbeat::during(&storage, "kube-scheduler", &node, None, run).await
+            }
         }));
     }
 
     // --- Controller Manager ---
     let cm_storage = storage.clone();
+    let cm_node = args.node_name.clone();
     let cm_config = rusternetes_controller_manager::ControllerManagerConfig {
         sync_interval: args.sync_interval,
         admission_plugins: vec![Arc::new(
@@ -491,7 +506,11 @@ async fn run() -> Result<()> {
     };
     if on("controller-manager") {
         tokio::spawn(supervise_component("Controller manager", move || {
-            rusternetes_controller_manager::run(cm_storage.clone(), cm_config.clone())
+            let (storage, node, config) = (cm_storage.clone(), cm_node.clone(), cm_config.clone());
+            async move {
+                let run = rusternetes_controller_manager::run(storage.clone(), config);
+                heartbeat::during(&storage, "kube-controller-manager", &node, None, run).await
+            }
         }));
     }
 
