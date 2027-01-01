@@ -282,7 +282,7 @@ impl<S: AuthzStorage> RBACAuthorizer<S> {
 
         // Check resource
         if let Some(ref resources) = rule.resources {
-            if !resources.contains(&attrs.resource) && !resources.contains(&"*".to_string()) {
+            if !resources.iter().any(|r| resource_matches(r, attrs)) {
                 return false;
             }
         }
@@ -300,6 +300,25 @@ impl<S: AuthzStorage> RBACAuthorizer<S> {
     }
 }
 
+/// Whether `resource` of a rule covers the request. A subresource has to be
+/// named: `pods` does not cover `pods/exec`, `pods/exec` and `*/exec` do.
+fn resource_matches(resource: &str, attrs: &RequestAttributes) -> bool {
+    // the handlers put it in `subresource` or in `resource` itself
+    let (name, sub) = match &attrs.subresource {
+        Some(sub) => (attrs.resource.as_str(), Some(sub.as_str())),
+        None => match attrs.resource.split_once('/') {
+            Some((name, sub)) => (name, Some(sub)),
+            None => (attrs.resource.as_str(), None),
+        },
+    };
+    match resource.split_once('/') {
+        Some((rule_name, rule_sub)) => {
+            Some(rule_sub) == sub && (rule_name == "*" || rule_name == name)
+        }
+        None => resource == "*" || (sub.is_none() && resource == name),
+    }
+}
+
 #[async_trait]
 impl<S: AuthzStorage> Authorizer for RBACAuthorizer<S> {
     async fn authorize(&self, attrs: &RequestAttributes) -> Result<Decision> {
@@ -308,13 +327,6 @@ impl<S: AuthzStorage> Authorizer for RBACAuthorizer<S> {
             || attrs.user.groups.iter().any(|g| g == "system:masters")
         {
             return Ok(Decision::Allow);
-        }
-
-        // Delegate node requests (system:node:*) to NodeAuthorizer first
-        if NodeAuthorizer::extract_node_name(&attrs.user.username).is_some() {
-            if let Decision::Allow = NodeAuthorizer.authorize(attrs).await? {
-                return Ok(Decision::Allow);
-            }
         }
 
         // Check RBAC
@@ -486,217 +498,6 @@ impl Authorizer for AlwaysDenyAuthorizer {
     }
 }
 
-/// Node Authorizer - Authorizes kubelet requests to access node-related resources
-///
-/// Implements node authorization according to Kubernetes node authorizer specification.
-/// Nodes can only access resources that are bound to them or required for their operation.
-pub struct NodeAuthorizer;
-
-impl NodeAuthorizer {
-    /// Extract the node name from a node username (system:node:<nodename>)
-    fn extract_node_name(username: &str) -> Option<String> {
-        username.strip_prefix("system:node:").map(|s| s.to_string())
-    }
-
-    /// Check if the request is for the node's own Node object
-    fn is_own_node(&self, attrs: &RequestAttributes, node_name: &str) -> bool {
-        attrs.resource == "nodes"
-            && attrs.api_group.is_empty()
-            && attrs.name.as_ref().map(|n| n == node_name).unwrap_or(false)
-    }
-
-    /// Check if the resource type is one that nodes are allowed to read
-    fn is_node_allowed_resource(&self, attrs: &RequestAttributes) -> bool {
-        // Nodes can read these resources (but creation/updates are restricted)
-        let allowed_resources = [
-            ("", "services"),
-            ("", "endpoints"),
-            ("discovery.k8s.io", "endpointslices"),
-            ("", "nodes"),
-            ("", "persistentvolumes"),
-            ("", "persistentvolumeclaims"),
-            ("storage.k8s.io", "volumeattachments"),
-            ("storage.k8s.io", "csidrivers"),
-            ("storage.k8s.io", "csinodes"),
-        ];
-
-        allowed_resources
-            .iter()
-            .any(|(group, resource)| attrs.api_group == *group && attrs.resource == *resource)
-    }
-
-    /// Check if the request is for node-related API groups
-    fn is_node_api_group(&self, attrs: &RequestAttributes) -> bool {
-        matches!(
-            attrs.api_group.as_str(),
-            "authentication.k8s.io"
-                | "authorization.k8s.io"
-                | "certificates.k8s.io"
-                | "coordination.k8s.io"
-        )
-    }
-}
-
-#[async_trait]
-impl Authorizer for NodeAuthorizer {
-    async fn authorize(&self, attrs: &RequestAttributes) -> Result<Decision> {
-        // Check if this is a node (kubelet) making the request
-        let node_name = match Self::extract_node_name(&attrs.user.username) {
-            Some(name) => name,
-            None => return Ok(Decision::Deny("Not a node user".to_string())),
-        };
-
-        // Allow nodes to access their own Node object
-        if self.is_own_node(attrs, &node_name) {
-            return Ok(Decision::Allow);
-        }
-
-        // Allow nodes to create/update their own Node and CSINode objects
-        if (attrs.resource == "nodes" || attrs.resource == "csinodes")
-            && matches!(attrs.verb.as_str(), "create" | "update" | "patch")
-            && attrs.name.as_ref().map(|n| n == &node_name).unwrap_or(true)
-        {
-            return Ok(Decision::Allow);
-        }
-
-        // Allow nodes to update their own Node status
-        if attrs.resource == "nodes"
-            && attrs
-                .subresource
-                .as_ref()
-                .map(|s| s == "status")
-                .unwrap_or(false)
-            && attrs
-                .name
-                .as_ref()
-                .map(|n| n == &node_name)
-                .unwrap_or(false)
-        {
-            return Ok(Decision::Allow);
-        }
-
-        // Allow nodes to read certain cluster-wide resources
-        if matches!(attrs.verb.as_str(), "get" | "list" | "watch")
-            && self.is_node_allowed_resource(attrs)
-        {
-            return Ok(Decision::Allow);
-        }
-
-        // Allow nodes to access node-related API groups
-        // (authentication, authorization, certificates, coordination)
-        if self.is_node_api_group(attrs) {
-            // Nodes can create TokenReviews, SubjectAccessReviews, CSRs, and Leases
-            if matches!(
-                attrs.verb.as_str(),
-                "create" | "get" | "list" | "watch" | "update" | "patch"
-            ) {
-                return Ok(Decision::Allow);
-            }
-        }
-
-        // Allow nodes to read/write pods bound to them
-        // Note: In a full implementation, this would check if the pod is actually
-        // bound to this specific node by querying storage. For now, we allow
-        // read access to pods and let RBAC provide additional restrictions.
-        if attrs.resource == "pods" && attrs.namespace.is_some() {
-            if matches!(
-                attrs.verb.as_str(),
-                "get" | "list" | "watch" | "update" | "patch"
-            ) {
-                return Ok(Decision::Allow);
-            }
-            // Allow updating pod status
-            if attrs.verb == "update"
-                && attrs
-                    .subresource
-                    .as_ref()
-                    .map(|s| s == "status")
-                    .unwrap_or(false)
-            {
-                return Ok(Decision::Allow);
-            }
-        }
-
-        // Allow nodes to read secrets and configmaps in namespaces
-        // Note: In a full implementation, this should verify the secret/configmap
-        // is referenced by a pod bound to this node
-        if matches!(attrs.resource.as_str(), "secrets" | "configmaps")
-            && attrs.namespace.is_some()
-            && matches!(attrs.verb.as_str(), "get" | "list" | "watch")
-        {
-            return Ok(Decision::Allow);
-        }
-
-        // Allow nodes to create events
-        if attrs.resource == "events" && attrs.verb == "create" {
-            return Ok(Decision::Allow);
-        }
-
-        // Allow nodes to mint service account tokens for pods via TokenRequest
-        if attrs.resource == "serviceaccounts/token"
-            && attrs.api_group.is_empty()
-            && attrs.namespace.is_some()
-            && attrs.verb == "create"
-        {
-            return Ok(Decision::Allow);
-        }
-
-        // Deny everything else
-        Ok(Decision::Deny(format!(
-            "Node {} is not authorized to {} {} in namespace {:?}",
-            node_name, attrs.verb, attrs.resource, attrs.namespace
-        )))
-    }
-
-    async fn get_user_rules(
-        &self,
-        user: &UserInfo,
-        _namespace: &str,
-    ) -> Result<(
-        Vec<crate::resources::ResourceRule>,
-        Vec<crate::resources::NonResourceRule>,
-    )> {
-        // Extract node name
-        let _node_name = match Self::extract_node_name(&user.username) {
-            Some(name) => name,
-            None => return Ok((vec![], vec![])),
-        };
-
-        // Return a representative set of rules for nodes
-        let resource_rules = vec![
-            crate::resources::ResourceRule {
-                verbs: vec!["get".to_string(), "list".to_string(), "watch".to_string()],
-                api_groups: Some(vec!["".to_string()]),
-                resources: Some(vec![
-                    "services".to_string(),
-                    "endpoints".to_string(),
-                    "nodes".to_string(),
-                    "pods".to_string(),
-                    "secrets".to_string(),
-                    "configmaps".to_string(),
-                    "persistentvolumeclaims".to_string(),
-                    "persistentvolumes".to_string(),
-                ]),
-                resource_names: None,
-            },
-            crate::resources::ResourceRule {
-                verbs: vec!["create".to_string()],
-                api_groups: Some(vec!["".to_string()]),
-                resources: Some(vec!["events".to_string()]),
-                resource_names: None,
-            },
-            crate::resources::ResourceRule {
-                verbs: vec!["update".to_string(), "patch".to_string()],
-                api_groups: Some(vec!["".to_string()]),
-                resources: Some(vec!["nodes".to_string(), "pods".to_string()]),
-                resource_names: None,
-            },
-        ];
-
-        Ok((resource_rules, vec![]))
-    }
-}
-
 /// Webhook Authorizer with full HTTP integration
 pub struct WebhookAuthorizer {
     webhook_url: String,
@@ -840,6 +641,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_subresource_has_to_be_named() {
+        let attrs = |resource: &str| RequestAttributes::new(user("u", &[]), "create", resource);
+        let exec = attrs("pods").with_subresource("exec");
+        for rule in ["pods/exec", "*/exec", "*"] {
+            assert!(resource_matches(rule, &exec), "{rule}");
+        }
+        for rule in ["pods", "pods/log", "*/log", "services/exec"] {
+            assert!(!resource_matches(rule, &exec), "{rule}");
+        }
+        assert!(resource_matches("pods", &attrs("pods")));
+        assert!(!resource_matches("pods/exec", &attrs("pods")));
+
+        let token = attrs("serviceaccounts/token");
+        assert!(resource_matches("serviceaccounts/token", &token));
+        assert!(!resource_matches("serviceaccounts", &token));
+    }
+
+    #[test]
     fn test_policy_rule_matching() {
         let rule = PolicyRule {
             verbs: vec!["get".to_string(), "list".to_string()],
@@ -933,7 +752,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn node_and_masters_authorizer_rules_cover_token_request() {
+    async fn masters_may_do_everything() {
         struct EmptyStorage;
 
         #[async_trait]
@@ -954,19 +773,6 @@ mod tests {
         }
 
         let rbac = RBACAuthorizer::new(std::sync::Arc::new(EmptyStorage));
-
-        let node_user = user("system:node:node-2", &["system:nodes"]);
-        let tr_attrs = RequestAttributes::new(node_user.clone(), "create", "serviceaccounts/token")
-            .with_namespace("default")
-            .with_api_group("");
-        assert_eq!(rbac.authorize(&tr_attrs).await.unwrap(), Decision::Allow);
-
-        let cluster_scoped =
-            RequestAttributes::new(node_user, "create", "serviceaccounts/token").with_api_group("");
-        assert!(matches!(
-            rbac.authorize(&cluster_scoped).await.unwrap(),
-            Decision::Deny(_)
-        ));
 
         let masters_user = user("kube-admin", &["system:masters"]);
         let delete_attrs = RequestAttributes::new(masters_user, "delete", "namespaces");

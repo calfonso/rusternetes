@@ -911,7 +911,6 @@ mod tests {
         };
         use rusternetes_common::{
             auth::TokenManager,
-            authz::RBACAuthorizer,
             observability::MetricsRegistry,
             resources::{Node, Pod, ServiceAccount},
             tls::TlsConfig,
@@ -1083,7 +1082,9 @@ mod tests {
             ApiServerState::new(
                 storage.clone(),
                 api_tm,
-                Arc::new(RBACAuthorizer::new(storage.clone())),
+                Arc::new(rusternetes_api_server::node_authz::ClusterAuthorizer::new(
+                    storage.clone(),
+                )),
                 Arc::new(MetricsRegistry::new()),
                 false,
             )

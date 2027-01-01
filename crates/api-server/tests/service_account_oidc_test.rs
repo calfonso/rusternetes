@@ -222,7 +222,9 @@ async fn bound_token_request_populates_pod_and_node_claims_for_token_review() {
     let state = Arc::new(ApiServerState::new(
         storage.clone(),
         manager,
-        Arc::new(rusternetes_common::authz::RBACAuthorizer::new(storage)),
+        Arc::new(rusternetes_api_server::node_authz::ClusterAuthorizer::new(
+            storage,
+        )),
         Arc::new(MetricsRegistry::new()),
         false,
     ));
