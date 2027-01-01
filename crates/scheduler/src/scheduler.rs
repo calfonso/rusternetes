@@ -1,6 +1,9 @@
 use chrono::Utc;
 use rusternetes_common::{
-    resources::{Event, EventSource, EventType, Node, ObjectReference, Pod, PriorityClass},
+    resources::{
+        Event, EventSource, EventType, Node, NodeSelector, ObjectReference, PersistentVolume,
+        PersistentVolumeClaim, Pod, PriorityClass, StorageClass, VolumeBindingMode,
+    },
     types::Phase,
 };
 use rusternetes_storage::{
@@ -12,7 +15,7 @@ use tracing::{debug, error, info, warn};
 use crate::advanced::{
     check_host_port_conflicts, check_node_affinity, check_pod_affinity, check_pod_anti_affinity,
     check_preemption, check_taints_tolerations, check_topology_spread_constraints,
-    parse_resource_quantity, NodeScore,
+    matches_node_selector, parse_resource_quantity, NodeScore,
 };
 
 pub struct Scheduler<S: Storage + Send + Sync + 'static = StorageBackend> {
@@ -256,7 +259,14 @@ impl<S: Storage + Send + Sync + 'static> Scheduler<S> {
         let prefix = build_prefix("pods", None);
         let nodes_prefix = build_prefix("nodes", None);
 
-        if let Some((node_name, pods_to_evict)) = self.try_preempt(pod, nodes, all_pods).await {
+        // An eviction helps only on a node the pod's volumes can be used on.
+        let usable: Vec<Node> = self
+            .nodes_for_volumes(pod, nodes.iter().collect())
+            .await
+            .into_iter()
+            .cloned()
+            .collect();
+        if let Some((node_name, pods_to_evict)) = self.try_preempt(pod, &usable, all_pods).await {
             info!(
                 "Preempting {} pods on node {} for high-priority pod {}",
                 pods_to_evict.len(),
@@ -596,8 +606,14 @@ impl<S: Storage + Send + Sync + 'static> Scheduler<S> {
             return None;
         }
 
+        // Phase 4a: Check the pod's volumes
+        let volume_ok_nodes = self.nodes_for_volumes(pod, dra_matched_nodes).await;
+        if volume_ok_nodes.is_empty() {
+            return None;
+        }
+
         // Phase 4b: Check hostPort conflicts
-        let port_ok_nodes: Vec<&Node> = dra_matched_nodes
+        let port_ok_nodes: Vec<&Node> = volume_ok_nodes
             .into_iter()
             .filter(|node| {
                 if !check_host_port_conflicts(node, pod, all_pods) {
@@ -1192,6 +1208,71 @@ impl<S: Storage + Send + Sync + 'static> Scheduler<S> {
     }
 
     // DRA (Dynamic Resource Allocation) Integration Methods
+
+    /// The nodes the pod's volumes can be used on; none while it waits for a volume.
+    async fn nodes_for_volumes<'a>(&self, pod: &Pod, nodes: Vec<&'a Node>) -> Vec<&'a Node> {
+        match self.bound_volume_selectors(pod).await {
+            Ok(selectors) => nodes
+                .into_iter()
+                .filter(|node| selectors.iter().all(|s| matches_node_selector(node, s)))
+                .collect(),
+            Err(why) => {
+                debug!("Pod {} waits: {}", pod.metadata.name, why);
+                Vec::new()
+            }
+        }
+    }
+
+    /// The node selectors of the volumes bound to the pod's claims. `Err`: a
+    /// claim is missing or waits for its volume, so the pod waits too. A claim
+    /// whose class binds when the pod has a node does not hold the pod back.
+    async fn bound_volume_selectors(&self, pod: &Pod) -> Result<Vec<NodeSelector>, String> {
+        let ns = pod.metadata.namespace.as_deref().unwrap_or("default");
+        let mut selectors = Vec::new();
+        let volumes = pod.spec.as_ref().and_then(|s| s.volumes.as_deref());
+        for source in volumes
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|v| v.persistent_volume_claim.as_ref())
+        {
+            let claim = &source.claim_name;
+            let pvc: PersistentVolumeClaim = self
+                .storage
+                .get(&build_key("persistentvolumeclaims", Some(ns), claim))
+                .await
+                .map_err(|e| format!("claim {ns}/{claim}: {e}"))?;
+            let Some(pv_name) = pvc.spec.volume_name.as_ref().filter(|n| !n.is_empty()) else {
+                if self.binds_on_first_consumer(&pvc).await {
+                    continue;
+                }
+                return Err(format!("claim {ns}/{claim} is not bound yet"));
+            };
+            let pv: PersistentVolume = self
+                .storage
+                .get(&build_key("persistentvolumes", None, pv_name))
+                .await
+                .map_err(|e| format!("volume {pv_name}: {e}"))?;
+            if let Some(required) = pv.spec.node_affinity.and_then(|a| a.required) {
+                // The volume's NodeSelector is its own type with the same shape.
+                selectors.push(
+                    serde_json::to_value(required)
+                        .and_then(serde_json::from_value)
+                        .map_err(|e| format!("volume {pv_name}: node affinity: {e}"))?,
+                );
+            }
+        }
+        Ok(selectors)
+    }
+
+    async fn binds_on_first_consumer(&self, pvc: &PersistentVolumeClaim) -> bool {
+        let Some(class) = pvc.spec.storage_class_name.as_ref() else {
+            return false;
+        };
+        self.storage
+            .get::<StorageClass>(&build_key("storageclasses", None, class))
+            .await
+            .is_ok_and(|c| c.volume_binding_mode == Some(VolumeBindingMode::WaitForFirstConsumer))
+    }
 
     /// Check if node has available devices for DRA ResourceClaims
     /// Returns true if all required devices are available on the node, or if no resource claims are specified
@@ -2544,5 +2625,84 @@ mod tests {
         storage.create(&key, &pod).await.unwrap();
 
         assert!(scheduler.bind_pod_to_node(pod, "node-1").await.is_err());
+    }
+
+    /// Two nodes, a claim of class `class` bound to `volume`, and a volume on node-2.
+    async fn with_claim(class: &str, volume: Option<&str>) -> Scheduler<MemoryStorage> {
+        let storage = Arc::new(MemoryStorage::new());
+        for name in ["node-1", "node-2"] {
+            let key = build_key("nodes", None, name);
+            storage.create(&key, &make_node(name)).await.unwrap();
+        }
+        for (key, object) in [
+            (
+                build_key("storageclasses", None, "late"),
+                serde_json::json!({
+                    "apiVersion": "storage.k8s.io/v1", "kind": "StorageClass",
+                    "metadata": {"name": "late"}, "provisioner": "example.com/disk",
+                    "volumeBindingMode": "WaitForFirstConsumer"
+                }),
+            ),
+            (
+                build_key("persistentvolumes", None, "disk"),
+                serde_json::json!({
+                    "apiVersion": "v1", "kind": "PersistentVolume", "metadata": {"name": "disk"},
+                    "spec": {
+                        "capacity": {"storage": "1Gi"}, "accessModes": ["ReadWriteOnce"],
+                        "hostPath": {"path": "/disk"},
+                        "nodeAffinity": {"required": {"nodeSelectorTerms": [{"matchExpressions": [
+                            {"key": "kubernetes.io/hostname", "operator": "In", "values": ["node-2"]}
+                        ]}]}}
+                    }
+                }),
+            ),
+            (
+                build_key("persistentvolumeclaims", Some("default"), "data"),
+                serde_json::json!({
+                    "apiVersion": "v1", "kind": "PersistentVolumeClaim",
+                    "metadata": {"name": "data", "namespace": "default"},
+                    "spec": {
+                        "accessModes": ["ReadWriteOnce"], "storageClassName": class,
+                        "resources": {"requests": {"storage": "1Gi"}}, "volumeName": volume
+                    }
+                }),
+            ),
+        ] {
+            storage.create(&key, &object).await.unwrap();
+        }
+        Scheduler::new_with_name(storage, 1, "default-scheduler".to_string())
+    }
+
+    async fn usable_nodes(scheduler: &Scheduler<MemoryStorage>) -> Vec<String> {
+        let mut pod = make_pending_pod("web", "default");
+        pod.spec.as_mut().unwrap().volumes = serde_json::from_value(serde_json::json!([
+            {"name": "data", "persistentVolumeClaim": {"claimName": "data"}}
+        ]))
+        .unwrap();
+        let nodes = [make_node("node-1"), make_node("node-2")];
+        scheduler
+            .nodes_for_volumes(&pod, nodes.iter().collect())
+            .await
+            .iter()
+            .map(|n| n.metadata.name.clone())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_pod_goes_to_the_node_of_its_volume() {
+        let scheduler = with_claim("now", Some("disk")).await;
+        assert_eq!(usable_nodes(&scheduler).await, ["node-2"]);
+    }
+
+    #[tokio::test]
+    async fn a_pod_waits_until_its_claim_is_bound() {
+        let scheduler = with_claim("now", None).await;
+        assert!(usable_nodes(&scheduler).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_claim_that_binds_on_first_consumer_holds_no_pod_back() {
+        let scheduler = with_claim("late", None).await;
+        assert_eq!(usable_nodes(&scheduler).await, ["node-1", "node-2"]);
     }
 }
