@@ -82,6 +82,9 @@ pub struct LogsOptions {
     pub stderr: bool,
     /// Number of lines from the end, or `"all"`.
     pub tail: String,
+    /// Go on with what is written, until the container has ended. The CRI
+    /// backend ignores it.
+    pub follow: bool,
 }
 
 /// Options for [`ContainerBackend::stats`](super::ContainerBackend::stats).
@@ -339,6 +342,17 @@ pub enum LogOutput {
     Console { message: Vec<u8> },
 }
 
+impl LogOutput {
+    pub fn into_bytes(self) -> Vec<u8> {
+        match self {
+            LogOutput::StdErr { message }
+            | LogOutput::StdOut { message }
+            | LogOutput::StdIn { message }
+            | LogOutput::Console { message } => message,
+        }
+    }
+}
+
 impl fmt::Display for LogOutput {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let message = match self {
@@ -355,6 +369,9 @@ impl fmt::Display for LogOutput {
 pub enum StartExecResults {
     Attached {
         output: BackendStream<'static, LogOutput>,
+        /// The exec's stdin, when it was created with `attach_stdin`;
+        /// shutting it down is end of input.
+        input: Option<std::pin::Pin<Box<dyn tokio::io::AsyncWrite + Send>>>,
     },
     Detached,
 }

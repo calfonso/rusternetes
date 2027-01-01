@@ -200,6 +200,29 @@ struct Args {
         default_value = "api-server,scheduler,controller-manager,kubelet,kube-proxy"
     )]
     components: Vec<String>,
+
+    /// Certificate of the embedded kubelet's node server (PEM). With it the
+    /// server runs over mutual TLS and has exec and attach. Its clients need a
+    /// certificate of --client-ca-file with the group system:masters.
+    #[arg(long, requires_all = ["kubelet_tls_key_file", "client_ca_file"])]
+    kubelet_tls_cert_file: Option<String>,
+
+    /// Key of --kubelet-tls-cert-file (PEM).
+    #[arg(long, requires = "kubelet_tls_cert_file")]
+    kubelet_tls_key_file: Option<String>,
+
+    /// The CA of the kubelets' certificates (PEM). With it the API server
+    /// reaches them over mutual TLS.
+    #[arg(long, requires_all = ["kubelet_client_certificate", "kubelet_client_key"])]
+    kubelet_certificate_authority: Option<String>,
+
+    /// The API server's certificate for the kubelets (PEM).
+    #[arg(long, requires = "kubelet_certificate_authority")]
+    kubelet_client_certificate: Option<String>,
+
+    /// Key of --kubelet-client-certificate (PEM).
+    #[arg(long, requires = "kubelet_certificate_authority")]
+    kubelet_client_key: Option<String>,
 }
 
 fn main() -> Result<()> {
@@ -229,6 +252,26 @@ async fn run() -> Result<()> {
     if let Some(command) = args.command.take() {
         return command.run().await;
     }
+    let kubelet_serving_tls = match (
+        &args.kubelet_tls_cert_file,
+        &args.kubelet_tls_key_file,
+        &args.client_ca_file,
+    ) {
+        (Some(cert), Some(key), Some(ca)) => Some(
+            rusternetes_kubelet::serving_tls::ServingTls::from_files(cert, key, ca)?,
+        ),
+        _ => None,
+    };
+    let kubelet_client = match (
+        &args.kubelet_certificate_authority,
+        &args.kubelet_client_certificate,
+        &args.kubelet_client_key,
+    ) {
+        (Some(ca), Some(cert), Some(key)) => {
+            rusternetes_api_server::kubelet_client::KubeletClient::from_files(ca, cert, key)?
+        }
+        _ => Default::default(),
+    };
 
     let level = match args.log_level.as_str() {
         "trace" => Level::TRACE,
@@ -421,6 +464,7 @@ async fn run() -> Result<()> {
         skip_auth: args.skip_auth,
         console_dir: args.console_dir.map(std::path::PathBuf::from),
         client_ca_file: args.client_ca_file.clone(),
+        kubelet_client,
         ..Default::default()
     };
     let api_handle = if on("api-server") {
@@ -530,6 +574,7 @@ async fn run() -> Result<()> {
         ca_cert_file: args.client_ca_file,
         client_cert_file,
         client_key_file,
+        serving_tls: kubelet_serving_tls,
     };
     let kubelet_handle = if on("kubelet") {
         Some(tokio::spawn(supervise_component("Kubelet", move || {

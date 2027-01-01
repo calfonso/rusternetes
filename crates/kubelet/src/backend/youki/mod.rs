@@ -36,6 +36,8 @@ use libcontainer::container::{Container, ContainerStatus};
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncBufReadExt;
 
+use tokio::io::AsyncReadExt;
+
 use super::types::*;
 use super::ContainerBackend;
 use image::{ImageStore, StoredImage};
@@ -142,6 +144,28 @@ impl YoukiBackend {
         let inner = self.inner.clone();
         tokio::task::spawn_blocking(move || f(&inner)).await?
     }
+}
+
+/// Chunks read from `r` as they arrive, each made a [`LogOutput`] by `wrap`.
+fn read_chunks<R>(r: Option<R>, wrap: fn(Vec<u8>) -> LogOutput) -> BackendStream<'static, LogOutput>
+where
+    R: tokio::io::AsyncRead + Unpin + Send + 'static,
+{
+    let Some(r) = r else {
+        return futures::stream::empty().boxed();
+    };
+    futures::stream::unfold(r, move |mut r| async move {
+        use tokio::io::AsyncReadExt;
+        let mut buf = vec![0u8; 16384];
+        match r.read(&mut buf).await {
+            Ok(0) | Err(_) => None,
+            Ok(n) => {
+                buf.truncate(n);
+                Some((Ok(wrap(buf)), r))
+            }
+        }
+    })
+    .boxed()
 }
 
 fn not_found(name: &str) -> anyhow::Error {
@@ -466,6 +490,16 @@ impl Inner {
         self.state(m).running == Some(true)
     }
 
+    /// Whether the container `id` runs no more, or is another one by now.
+    fn has_ended(&self, id: &str) -> bool {
+        self.meta(id).map_or(true, |m| {
+            matches!(
+                self.state(&m).status,
+                Some(ContainerStateStatus::Exited | ContainerStateStatus::Dead)
+            )
+        })
+    }
+
     fn remove(&self, name: &str, force: bool) -> Result<()> {
         let m = self.meta(name)?;
         if self.is_running(&m) {
@@ -548,14 +582,42 @@ fn netns_ipv4(path: &str) -> Option<String> {
 }
 
 /// Last `tail` lines of `text` (`"all"` or unparsable: everything).
-fn tail_lines(text: &str, tail: &str) -> String {
+fn tail_lines(text: &[u8], tail: &str) -> Vec<u8> {
     match tail.parse::<usize>() {
         Ok(n) => {
-            let lines: Vec<&str> = text.split_inclusive('\n').collect();
+            let lines: Vec<&[u8]> = text.split_inclusive(|b| *b == b'\n').collect();
             lines[lines.len().saturating_sub(n)..].concat()
         }
-        Err(_) => text.to_string(),
+        Err(_) => text.to_vec(),
     }
+}
+
+/// The last `tail` lines of `log`, then what is added to it until `ended`.
+fn read_log<'a>(
+    mut log: tokio::fs::File,
+    tail: &'a str,
+    ended: impl Fn() -> bool + Send + 'a,
+) -> BackendStream<'a, Vec<u8>> {
+    async_stream::try_stream! {
+        let mut first = true;
+        loop {
+            // asked before the read: the last lines are not lost
+            let last = ended();
+            let mut text = Vec::new();
+            log.read_to_end(&mut text).await?;
+            if std::mem::take(&mut first) {
+                text = tail_lines(&text, tail);
+            }
+            if !text.is_empty() {
+                yield text;
+            }
+            if last {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    }
+    .boxed()
 }
 
 fn read_u64(path: &Path) -> Option<u64> {
@@ -931,12 +993,13 @@ impl ContainerBackend for YoukiBackend {
             if !i.is_running(&m) {
                 bail!("container {} is not running", m.id);
             }
-            if options.tty == Some(true) || options.attach_stdin == Some(true) {
-                tracing::debug!("youki exec: tty and stdin are not attached");
+            if options.tty == Some(true) {
+                tracing::debug!("youki exec: no TTY; stdin and output are pipes");
             }
             let exec_id = uuid::Uuid::new_v4().simple().to_string();
             let args = shim::ExecArgs {
                 cmd: options.cmd.unwrap_or_default(),
+                stdin: options.attach_stdin == Some(true),
             };
             image::write_json(
                 &i.dir(&m.name)
@@ -958,39 +1021,39 @@ impl ContainerBackend for YoukiBackend {
         if !file("json").exists() {
             bail!("No such exec instance: {}", exec_id);
         }
+        let stdin = read_json::<shim::ExecArgs>(&file("json")).is_some_and(|a| a.stdin);
         let cfg = &self.inner.cfg;
+        // The shim's stdout and stderr ("-") are the exec's: streamed as
+        // they come; its stdin is the exec's when attached.
         let mut child = tokio::process::Command::new(&cfg.shim)
             .arg("exec")
             .arg(&cfg.state_root)
             .arg(name)
             .arg(file("json"))
-            .arg(file("out"))
-            .arg(file("err"))
+            .arg("-")
+            .arg("-")
             .arg(file("exit"))
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
+            .stdin(if stdin {
+                std::process::Stdio::piped()
+            } else {
+                std::process::Stdio::null()
+            })
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
             .spawn()
             .with_context(|| format!("starting {}", cfg.shim.display()))?;
-        let (out, err) = (file("out"), file("err"));
-        let output = futures::stream::once(async move {
+        let input = child
+            .stdin
+            .take()
+            .map(|w| Box::pin(w) as std::pin::Pin<Box<dyn tokio::io::AsyncWrite + Send>>);
+        let out = read_chunks(child.stdout.take(), |message| LogOutput::StdOut { message });
+        let err = read_chunks(child.stderr.take(), |message| LogOutput::StdErr { message });
+        // Reap the shim; it writes the exit file before its pipes close.
+        tokio::spawn(async move {
             let _ = child.wait().await;
-            let mut chunks = Vec::new();
-            if let Ok(m) = tokio::fs::read(&out).await {
-                if !m.is_empty() {
-                    chunks.push(Ok(LogOutput::StdOut { message: m }));
-                }
-            }
-            if let Ok(m) = tokio::fs::read(&err).await {
-                if !m.is_empty() {
-                    chunks.push(Ok(LogOutput::StdErr { message: m }));
-                }
-            }
-            futures::stream::iter(chunks)
-        })
-        .flatten()
-        .boxed();
-        Ok(StartExecResults::Attached { output })
+        });
+        let output = futures::stream::select(out, err).boxed();
+        Ok(StartExecResults::Attached { output, input })
     }
 
     async fn inspect_exec(&self, exec_id: &str) -> Result<ExecInspect> {
@@ -1011,20 +1074,16 @@ impl ContainerBackend for YoukiBackend {
     fn logs<'a>(&'a self, name: &'a str, options: LogsOptions) -> BackendStream<'a, LogOutput> {
         let inner = self.inner.clone();
         let name = name.to_string();
-        futures::stream::once(async move {
+        async_stream::try_stream! {
             let m = inner.meta(&name)?;
-            if !options.stdout && !options.stderr {
-                return Ok(None);
+            let log = tokio::fs::File::open(inner.dir(&m.name).join("output.log")).await;
+            if let (Ok(log), true) = (log, options.stdout || options.stderr) {
+                let ended = move || !options.follow || inner.has_ended(&m.id);
+                for await message in read_log(log, &options.tail, ended) {
+                    yield LogOutput::StdOut { message: message? };
+                }
             }
-            let text = tokio::fs::read(inner.dir(&m.name).join("output.log"))
-                .await
-                .unwrap_or_default();
-            let text = tail_lines(&String::from_utf8_lossy(&text), &options.tail);
-            Ok((!text.is_empty()).then(|| LogOutput::StdOut {
-                message: text.into_bytes(),
-            }))
-        })
-        .filter_map(|r: Result<Option<LogOutput>>| async move { r.transpose() })
+        }
         .boxed()
     }
 
@@ -1099,9 +1158,29 @@ mod tests {
 
     #[test]
     fn tails_lines() {
-        assert_eq!(tail_lines("a\nb\nc\n", "2"), "b\nc\n");
-        assert_eq!(tail_lines("a\nb", "all"), "a\nb");
-        assert_eq!(tail_lines("a\n", "10"), "a\n");
+        assert_eq!(tail_lines(b"a\nb\nc\n", "2"), b"b\nc\n");
+        assert_eq!(tail_lines(b"a\nb", "all"), b"a\nb");
+        assert_eq!(tail_lines(b"a\n", "10"), b"a\n");
+    }
+
+    #[tokio::test]
+    async fn a_followed_log_goes_on_until_the_container_has_ended() {
+        use std::io::Write;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("output.log");
+        let mut written = fs::File::create(&path).unwrap();
+        written.write_all(b"a\nb\n").unwrap();
+        let ended = AtomicBool::new(false);
+        let log = tokio::fs::File::open(&path).await.unwrap();
+        let mut lines = read_log(log, "1", || ended.load(Ordering::SeqCst));
+        assert_eq!(lines.next().await.unwrap().unwrap(), b"b\n");
+        written.write_all(b"c\n").unwrap();
+        assert_eq!(lines.next().await.unwrap().unwrap(), b"c\n");
+        written.write_all(b"last\n").unwrap();
+        ended.store(true, Ordering::SeqCst);
+        assert_eq!(lines.next().await.unwrap().unwrap(), b"last\n");
+        assert!(lines.next().await.is_none());
     }
 
     #[test]

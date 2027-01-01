@@ -9,6 +9,7 @@ pub mod flow_control;
 pub mod gnostic;
 pub mod handlers;
 pub mod ip_allocator;
+pub mod kubelet_client;
 pub mod middleware;
 pub mod openapi;
 pub mod patch;
@@ -59,6 +60,7 @@ pub struct ApiServerConfig {
     /// When set, the API server requires clients to present a certificate signed
     /// by this CA. The CN field becomes the username and O fields become groups.
     pub client_ca_file: Option<String>,
+    pub kubelet_client: kubelet_client::KubeletClient,
 }
 
 impl Default for ApiServerConfig {
@@ -77,6 +79,7 @@ impl Default for ApiServerConfig {
             prometheus_url: None,
             console_dir: None,
             client_ca_file: None,
+            kubelet_client: Default::default(),
         }
     }
 }
@@ -229,6 +232,7 @@ pub async fn run(storage: Arc<StorageBackend>, config: ApiServerConfig) -> anyho
         .with_extensions(config.extensions)
         .with_tls_credentials_required(config.tls && config.client_ca_file.is_some())
         .with_local_pod_runtime(config.local_pod_runtime)
+        .with_kubelet_client(config.kubelet_client)
         .with_ca_cert(ca_cert_pem)
         .with_prometheus_client(prom_client),
     );

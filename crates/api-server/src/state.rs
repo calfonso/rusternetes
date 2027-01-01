@@ -1,5 +1,6 @@
 use crate::admission_webhook::AdmissionWebhookManager;
 use crate::ip_allocator::ClusterIPAllocator;
+use crate::kubelet_client::KubeletClient;
 use crate::prometheus_client::PrometheusClient;
 use crate::watch_cache::WatchCache;
 use rusternetes_common::auth::{BootstrapTokenManager, TokenManager};
@@ -39,6 +40,7 @@ pub struct ExecOutput {
 pub struct ApiServerState {
     pub extensions: crate::extensions::ApiExtensions,
     pub local_pod_runtime: Option<Arc<dyn LocalPodRuntime>>,
+    pub kubelet_client: KubeletClient,
     pub storage: Arc<StorageBackend>,
     pub token_manager: Arc<TokenManager>,
     pub bootstrap_token_manager: Arc<BootstrapTokenManager>,
@@ -68,6 +70,7 @@ impl ApiServerState {
         Self {
             extensions: Default::default(),
             local_pod_runtime: None,
+            kubelet_client: Default::default(),
             storage,
             token_manager,
             bootstrap_token_manager: Arc::new(BootstrapTokenManager::new()),
@@ -107,6 +110,11 @@ impl ApiServerState {
     #[allow(dead_code)] // Used by lib.rs in the embedded binary, not the standalone api-server binary.
     pub fn with_local_pod_runtime(mut self, runtime: Option<Arc<dyn LocalPodRuntime>>) -> Self {
         self.local_pod_runtime = runtime;
+        self
+    }
+
+    pub fn with_kubelet_client(mut self, client: KubeletClient) -> Self {
+        self.kubelet_client = client;
         self
     }
 

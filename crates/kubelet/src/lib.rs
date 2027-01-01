@@ -9,6 +9,8 @@ pub mod kubelet;
 pub mod netns;
 mod pod_dns;
 pub mod runtime;
+pub mod serving_tls;
+pub mod streaming;
 
 pub use kubelet::PodWorkerState;
 
@@ -34,6 +36,9 @@ pub struct KubeletConfig {
     pub ca_cert_file: Option<String>,
     pub client_cert_file: Option<String>,
     pub client_key_file: Option<String>,
+    /// Serve the node server over mutual TLS, with exec and attach. `None`:
+    /// plain HTTP, without them.
+    pub serving_tls: Option<serving_tls::ServingTls>,
 }
 
 impl Default for KubeletConfig {
@@ -53,6 +58,7 @@ impl Default for KubeletConfig {
             ca_cert_file: None,
             client_cert_file: None,
             client_key_file: None,
+            serving_tls: None,
         }
     }
 }
@@ -152,8 +158,12 @@ pub async fn run_with_backend(
         .await?,
     );
     let logs_backend = k.backend();
+    let serving_tls = config.serving_tls.clone();
     tokio::spawn(async move {
         use axum::{routing::get, Json, Router};
+        let streams = serving_tls
+            .as_ref()
+            .map(|_| streaming::routes(logs_backend.clone()));
         let app = Router::new()
             .route(
                 "/containerLogs/:namespace/:pod/:container",
@@ -163,9 +173,20 @@ pub async fn run_with_backend(
             .route(
                 "/configz",
                 get(|| async move { Json(kubelet_config_clone.as_ref().clone()) }),
-            );
-        let listener = tokio::net::TcpListener::bind(&metrics_addr).await.unwrap();
-        axum::serve(listener, app).await.unwrap();
+            )
+            .merge(streams.unwrap_or_default());
+        match serving_tls {
+            Some(tls) => {
+                axum_server::bind_rustls(metrics_addr.parse().unwrap(), tls.into())
+                    .serve(app.into_make_service())
+                    .await
+                    .unwrap();
+            }
+            None => {
+                let listener = tokio::net::TcpListener::bind(&metrics_addr).await.unwrap();
+                axum::serve(listener, app).await.unwrap();
+            }
+        }
     });
 
     k.run().await?;
@@ -173,15 +194,14 @@ pub async fn run_with_backend(
     Ok(())
 }
 
-/// `GET /containerLogs/{namespace}/{pod}/{container}[?tailLines=N]` — a
-/// container's output from this node's backend, so the API server can serve
+/// `GET /containerLogs/{namespace}/{pod}/{container}[?tailLines=N][&follow=true]`
+/// — a container's output from this node's backend, so the API server can serve
 /// `pods/log` for pods on any node.
 async fn container_logs(
     backend: Arc<dyn backend::ContainerBackend>,
     axum::extract::Path((namespace, pod, container)): axum::extract::Path<(String, String, String)>,
     axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>,
-) -> std::result::Result<String, (axum::http::StatusCode, String)> {
-    use futures::StreamExt;
+) -> std::result::Result<axum::body::Body, (axum::http::StatusCode, String)> {
     let name = rusternetes_common::resources::pod::pod_container_name(&namespace, &pod, &container);
     let opts = backend::LogsOptions {
         stdout: true,
@@ -190,14 +210,15 @@ async fn container_logs(
             .get("tailLines")
             .cloned()
             .unwrap_or_else(|| "all".to_string()),
+        follow: q.get("follow").is_some_and(|f| f == "true"),
     };
-    let mut out = String::new();
-    let mut stream = backend.logs(&name, opts);
-    while let Some(chunk) = stream.next().await {
-        match chunk {
-            Ok(c) => out.push_str(&c.to_string()),
-            Err(e) => return Err((axum::http::StatusCode::NOT_FOUND, e.to_string())),
-        }
+    // a followed log may be silent for long: a missing container is said first
+    if let Err(e) = backend.inspect_container(&name).await {
+        return Err((axum::http::StatusCode::NOT_FOUND, e.to_string()));
     }
-    Ok(out)
+    Ok(axum::body::Body::from_stream(async_stream::stream! {
+        for await chunk in backend.logs(&name, opts) {
+            yield chunk.map(backend::LogOutput::into_bytes);
+        }
+    }))
 }
