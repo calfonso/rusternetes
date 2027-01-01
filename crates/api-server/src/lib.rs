@@ -10,6 +10,7 @@ pub mod gnostic;
 pub mod handlers;
 pub mod ip_allocator;
 pub mod middleware;
+pub mod node_authz;
 pub mod openapi;
 pub mod patch;
 pub mod prometheus_client;
@@ -29,7 +30,6 @@ pub mod watch_cache;
 
 use axum_server::tls_rustls::RustlsConfig;
 use rusternetes_common::auth::TokenManager;
-use rusternetes_common::authz::RBACAuthorizer;
 use rusternetes_common::observability::MetricsRegistry;
 use rusternetes_common::tls::TlsConfig;
 use rusternetes_storage::{Storage, StorageBackend};
@@ -95,7 +95,7 @@ pub async fn run(storage: Arc<StorageBackend>, config: ApiServerConfig) -> anyho
         Arc::new(rusternetes_common::authz::AlwaysAllowAuthorizer)
     } else {
         info!("Initializing RBAC Authorizer");
-        Arc::new(RBACAuthorizer::new(storage.clone()))
+        Arc::new(node_authz::ClusterAuthorizer::new(storage.clone()))
     };
 
     let metrics = Arc::new(MetricsRegistry::new().with_api_server_metrics()?);

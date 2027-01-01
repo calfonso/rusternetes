@@ -2,10 +2,10 @@ use anyhow::Result;
 use axum_server::tls_rustls::RustlsConfig;
 use clap::Parser;
 use rusternetes_api_server::{
-    bootstrap, middleware, prometheus_client::PrometheusClient, router, state::ApiServerState,
+    bootstrap, middleware, node_authz::ClusterAuthorizer, prometheus_client::PrometheusClient,
+    router, state::ApiServerState,
 };
 use rusternetes_common::auth::TokenManager;
-use rusternetes_common::authz::RBACAuthorizer;
 use rusternetes_common::observability::MetricsRegistry;
 use rusternetes_common::tls::TlsConfig;
 use rusternetes_storage::{Storage, StorageBackend, StorageConfig};
@@ -140,7 +140,7 @@ async fn main() -> Result<()> {
         Arc::new(rusternetes_common::authz::AlwaysAllowAuthorizer)
     } else {
         info!("Initializing RBAC Authorizer");
-        Arc::new(RBACAuthorizer::new(storage.clone()))
+        Arc::new(ClusterAuthorizer::new(storage.clone()))
     };
 
     // Initialize Metrics Registry
