@@ -772,51 +772,74 @@ pub async fn patch(
     if is_dry_run || remove_finalized_service(&state, &key, &service).await? {
         return Ok(Json(service));
     }
-    let mut needs_update = false;
+    const MAX_RETRIES: u32 = 5;
+    let uid = service.metadata.uid.clone();
+    for attempt in 0..=MAX_RETRIES {
+        let mut needs_update = false;
+        let mut allocated = None;
 
-    if matches!(service.spec.service_type, Some(ServiceType::ExternalName)) {
-        // Changing TO ExternalName — clear ClusterIP and NodePorts
-        if service.spec.cluster_ip.as_deref() != Some("") && service.spec.cluster_ip.is_some() {
-            service.spec.cluster_ip = Some("".to_string());
-            service.spec.cluster_ips = None;
-            for port in &mut service.spec.ports {
-                port.node_port = None;
-            }
-            needs_update = true;
-        }
-    } else {
-        // Changing FROM ExternalName (or new service) — allocate ClusterIP if needed
-        let needs_ip = service
-            .spec
-            .cluster_ip
-            .as_ref()
-            .is_none_or(|ip| ip.is_empty());
-        if needs_ip {
-            if let Some(ip) = state.ip_allocator.allocate() {
-                service.spec.cluster_ip = Some(ip.clone());
-                service.spec.cluster_ips = Some(vec![ip]);
+        if matches!(service.spec.service_type, Some(ServiceType::ExternalName)) {
+            // Changing TO ExternalName — clear ClusterIP and NodePorts
+            if service.spec.cluster_ip.as_deref() != Some("") && service.spec.cluster_ip.is_some() {
+                service.spec.cluster_ip = Some("".to_string());
+                service.spec.cluster_ips = None;
+                for port in &mut service.spec.ports {
+                    port.node_port = None;
+                }
                 needs_update = true;
             }
-        }
-        // Allocate NodePorts for NodePort/LoadBalancer services
-        if matches!(
-            service.spec.service_type,
-            Some(ServiceType::NodePort) | Some(ServiceType::LoadBalancer)
-        ) {
-            for port in &mut service.spec.ports {
-                if port.node_port.is_none() || port.node_port == Some(0) {
-                    port.node_port = Some(allocate_node_port());
+        } else {
+            // Changing FROM ExternalName (or new service) — allocate ClusterIP if needed
+            let needs_ip = service
+                .spec
+                .cluster_ip
+                .as_ref()
+                .is_none_or(|ip| ip.is_empty());
+            if needs_ip {
+                if let Some(ip) = state.ip_allocator.allocate() {
+                    service.spec.cluster_ip = Some(ip.clone());
+                    service.spec.cluster_ips = Some(vec![ip.clone()]);
+                    allocated = Some(ip);
                     needs_update = true;
                 }
             }
+            // Allocate NodePorts for NodePort/LoadBalancer services
+            if matches!(
+                service.spec.service_type,
+                Some(ServiceType::NodePort) | Some(ServiceType::LoadBalancer)
+            ) {
+                for port in &mut service.spec.ports {
+                    if port.node_port.is_none() || port.node_port == Some(0) {
+                        port.node_port = Some(allocate_node_port());
+                        needs_update = true;
+                    }
+                }
+            }
+        }
+
+        if !needs_update {
+            return Ok(Json(service));
+        }
+        match state.storage.update(&key, &service).await {
+            Err(rusternetes_common::Error::Conflict(_)) if attempt < MAX_RETRIES => {}
+            saved => return saved.map(Json),
+        }
+        // Go on from what another writer left. The service controller allocates
+        // too, often the same address: only one that nobody took is free again.
+        service = state.storage.get::<Service>(&key).await?;
+        if service.metadata.uid != uid {
+            return Err(rusternetes_common::Error::Conflict(format!(
+                "services {namespace}/{name} was replaced during the patch"
+            )));
+        }
+        if let Some(ip) = allocated.filter(|ip| service.spec.cluster_ip.as_ref() != Some(ip)) {
+            state.ip_allocator.release(&ip);
+        }
+        if let Some(ip) = service.spec.cluster_ip.as_ref().filter(|ip| !ip.is_empty()) {
+            state.ip_allocator.mark_allocated(ip.clone());
         }
     }
-
-    if needs_update {
-        let saved: Service = state.storage.update(&key, &service).await?;
-        return Ok(Json(saved));
-    }
-    Ok(Json(service))
+    unreachable!("the final attempt always returns");
 }
 
 pub async fn deletecollection_services(

@@ -109,8 +109,7 @@ impl ClusterIPAllocator {
         Ipv4Addr::from(base_u32 + offset)
     }
 
-    /// Mark existing IPs as allocated (for recovery after restart)
-    #[allow(dead_code)]
+    /// Mark an IP that was allocated elsewhere, or before a restart
     pub fn mark_allocated(&self, ip: String) {
         if self.is_in_range(&ip) {
             let mut allocated = self.lock_allocated();
