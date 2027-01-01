@@ -16,7 +16,7 @@ use rusternetes_storage::{StorageBackend, StorageConfig};
 use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
-use tracing::{error, info, Level};
+use tracing::{error, info, warn, Level};
 
 mod backup;
 mod cri_api;
@@ -214,11 +214,43 @@ fn main() -> Result<()> {
     // Built by hand rather than with `#[tokio::main]` so the worker threads get
     // a stack large enough for the kubelet's pod sync path — see
     // `worker_stack_size`. Everything else matches what the macro expands to.
-    tokio::runtime::Builder::new_multi_thread()
+    let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .thread_stack_size(rusternetes_common::async_runtime::worker_stack_size())
-        .build()?
-        .block_on(run())
+        .build()?;
+    let result = runtime.block_on(run());
+    // Blocking tasks may still run: do not wait for them.
+    runtime.shutdown_timeout(Duration::from_secs(1));
+    result
+}
+
+/// Wait for Ctrl-C or SIGTERM, with which systemd stops a service.
+async fn stop_signal() -> std::io::Result<()> {
+    use tokio::signal::unix::{signal, SignalKind};
+    let mut terminate = signal(SignalKind::terminate())?;
+    tokio::select! {
+        result = tokio::signal::ctrl_c() => result,
+        _ = terminate.recv() => Ok(()),
+    }
+}
+
+/// Leave the leader election before this process ends. One that serves the
+/// store waits until the leader has left too: all may be stopped at once, and
+/// the leader needs the store to give up its lock.
+async fn leave_election(elector: &LeaderElector, serves_store: bool) {
+    let leave = async {
+        let leader = elector.is_leader().await;
+        elector.leave().await?;
+        if serves_store && !leader {
+            elector.released().await?;
+        }
+        anyhow::Ok(())
+    };
+    match tokio::time::timeout(Duration::from_secs(2), leave).await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => warn!("Leaving the leader election: {e:#}"),
+        Err(_) => warn!("Leaving the leader election took too long"),
+    }
 }
 
 /// Run `component` once this process is the leader. Without an elector it always is.
@@ -610,7 +642,7 @@ async fn run() -> Result<()> {
 
     info!("All components started");
 
-    // The API server task blocks on its listener — wait for it or ctrl-c.
+    // The API server task blocks on its listener — wait for it or a signal to stop.
     // Without an API server (a worker node), wait for the worker CRI listener and kubelet.
     let main_task = async move {
         if let Some(api) = api_handle {
@@ -632,14 +664,17 @@ async fn run() -> Result<()> {
                 error!("Main component task panicked: {}", e);
             }
         }
-        () = run_as_leader(elector.clone(), lost_leadership(elector)) => {
+        () = run_as_leader(elector.clone(), lost_leadership(elector.clone())) => {
             // The controllers cannot be stopped one by one, and another
             // process starts its own in a few seconds.
             error!("No longer the leader of the control plane, stopping rusternetes");
             std::process::exit(1);
         }
-        _ = tokio::signal::ctrl_c() => {
+        _ = stop_signal() => {
             info!("Received shutdown signal, stopping rusternetes");
+            if let Some(elector) = &elector {
+                leave_election(elector, args.serve_etcd.is_some()).await;
+            }
         }
     }
 
