@@ -503,6 +503,30 @@ fn set_data_volume_permissions(path: &Path, fs_group: Option<u32>) -> std::io::R
     Ok(())
 }
 
+/// Make the folders of `sub` that are missing in the volume at `root`, each with
+/// the volume root's mode, whatever the umask is: a pod's fsGroup was applied to
+/// the volume before, and may write in the root by its group bits alone.
+/// K8s ref: pkg/volume/util/subpath/subpath_linux.go SafeMakeDir
+fn make_sub_path(root: &Path, sub: &Path) -> std::io::Result<()> {
+    let permissions = std::fs::metadata(root)?.permissions();
+    let mut path = root.to_path_buf();
+    for part in sub.components() {
+        match part {
+            std::path::Component::Normal(name) => path.push(name),
+            std::path::Component::ParentDir => {
+                return Err(std::io::ErrorKind::InvalidInput.into());
+            }
+            _ => continue,
+        }
+        match std::fs::create_dir(&path) {
+            Ok(()) => std::fs::set_permissions(&path, permissions.clone())?,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
 /// Check whether a projected ServiceAccount token file is missing, invalid, or
 /// within the last 20% of its lifetime (minimum 60s), matching Kubernetes
 /// kubelet `token.Manager.requiresRefresh`.
@@ -5586,9 +5610,10 @@ impl ContainerRuntime {
                                     }
                                     Err(_) => {
                                         // subPath target doesn't exist — create as directory
-                                        if let Err(e) = std::fs::create_dir_all(&full) {
-                                            warn!("Failed to create subPath dir {}: {}", full, e);
-                                        }
+                                        make_sub_path(Path::new(host_path), Path::new(sub))
+                                            .with_context(|| {
+                                                format!("Failed to create subPath dir {full}")
+                                            })?;
                                     }
                                 }
                                 full
@@ -12251,6 +12276,34 @@ mod tests {
             "fsGroup should preserve mode 0440, got {:04o}",
             final_mode
         );
+    }
+
+    /// A missing subPath folder gets the volume root's mode, one that is there
+    /// keeps its own.
+    #[test]
+    #[cfg(unix)]
+    fn a_made_sub_path_has_the_volumes_mode() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let volume = tempfile::tempdir().unwrap();
+        let of = |p: &str| {
+            let meta = std::fs::metadata(volume.path().join(p)).unwrap();
+            meta.permissions().mode() & 0o7777
+        };
+        let set = |p: &str, mode| {
+            let mode = std::fs::Permissions::from_mode(mode);
+            std::fs::set_permissions(volume.path().join(p), mode).unwrap();
+        };
+        let make = |sub: &str| super::make_sub_path(volume.path(), std::path::Path::new(sub));
+        std::fs::create_dir(volume.path().join("there")).unwrap();
+        set("there", 0o700);
+        set("", 0o2775);
+        make("there/a/b").unwrap();
+        assert_eq!(of("there"), 0o700);
+        assert_eq!(of("there/a"), 0o2775);
+        assert_eq!(of("there/a/b"), 0o2775);
+        make("/there/a/b").unwrap();
+        assert!(make("../out").is_err());
     }
 
     /// fsGroup should make group match owner — a file with 0644 gets group=rw (0664).
