@@ -156,3 +156,68 @@ async fn get_by_name_without_table_accept_returns_the_object() {
     let node = get(&state, "/api/v1/nodes/node-1", "application/json").await;
     assert_eq!(node["kind"], "Node");
 }
+
+#[tokio::test]
+async fn a_custom_resource_has_the_columns_of_its_crd() {
+    let state = setup().await;
+    let crd = json!({
+        "apiVersion": "apiextensions.k8s.io/v1", "kind": "CustomResourceDefinition",
+        "metadata": {"name": "widgets.example.com"},
+        "spec": {
+            "group": "example.com", "scope": "Namespaced",
+            "names": {"plural": "widgets", "singular": "widget", "kind": "Widget", "listKind": "WidgetList"},
+            "versions": [{
+                "name": "v1", "served": true, "storage": true,
+                "schema": {"openAPIV3Schema": {"type": "object", "x-kubernetes-preserve-unknown-fields": true}},
+                "additionalPrinterColumns": [
+                    {"name": "Size", "type": "integer", "jsonPath": ".spec.size"},
+                    {"name": "Ready", "type": "string",
+                        "jsonPath": ".status.conditions[?(@.type==\"Ready\")].status"},
+                    {"name": "Color", "type": "string", "jsonPath": ".spec.color", "priority": 1}
+                ]
+            }]
+        }
+    });
+    let widgets = [json!({"size": 3, "color": "red"}), json!({"color": "blue"})];
+    state
+        .storage
+        .create(
+            &build_key("customresourcedefinitions", None, "widgets.example.com"),
+            &crd,
+        )
+        .await
+        .unwrap();
+    for (name, spec) in ["a", "b"].iter().zip(widgets) {
+        let widget = json!({
+            "apiVersion": "example.com/v1", "kind": "Widget",
+            "metadata": {"name": name, "namespace": "default"},
+            "spec": spec,
+            "status": {"conditions": [{"type": "Ready", "status": "True"}]}
+        });
+        state
+            .storage
+            .create(
+                &build_key("example_com_widgets", Some("default"), name),
+                &widget,
+            )
+            .await
+            .unwrap();
+    }
+
+    let uri = "/apis/example.com/v1/namespaces/default/widgets";
+    let table = get(&state, uri, KUBECTL_ACCEPT).await;
+    assert_eq!(table["kind"], "Table");
+    assert_eq!(columns(&table), ["Name", "Size", "Ready"]);
+    assert_eq!(table["columnDefinitions"][3]["priority"], 1);
+    let rows = table["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    let row = |name: &str| rows.iter().find(|row| row["cells"][0] == name).unwrap();
+    assert_eq!(row("a")["cells"], json!(["a", 3, "True", "red"]));
+    assert_eq!(row("b")["cells"], json!(["b", null, "True", "blue"]));
+    assert_eq!(row("a")["object"]["metadata"]["name"], "a");
+
+    let table = get(&state, &format!("{uri}/a"), KUBECTL_ACCEPT).await;
+    assert_eq!(table["rows"][0]["cells"], json!(["a", 3, "True", "red"]));
+    let object = get(&state, &format!("{uri}/a"), "application/json").await;
+    assert_eq!(object["kind"], "Widget");
+}

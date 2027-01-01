@@ -652,7 +652,7 @@ fn format_age(metadata: &ObjectMeta) -> String {
 }
 
 /// Time since `t` in its largest whole unit: "3d", "5h", "2m", "9s"
-fn format_since(t: chrono::DateTime<chrono::Utc>) -> String {
+pub(crate) fn format_since(t: chrono::DateTime<chrono::Utc>) -> String {
     let duration = chrono::Utc::now().signed_duration_since(t);
     if duration.num_days() > 0 {
         format!("{}d", duration.num_days())
