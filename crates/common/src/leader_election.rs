@@ -3,7 +3,7 @@ use etcd_client::{Client, Compare, CompareOp, LeaseGrantOptions, TxnOp};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{Mutex, RwLock};
-use tokio::time::{interval, sleep};
+use tokio::time::{interval, sleep, Instant};
 use tracing::{debug, error, info, warn};
 
 /// Leader election state
@@ -51,6 +51,8 @@ pub struct LeaderElector {
     state: Arc<RwLock<LeaderState>>,
     lease_id: Arc<Mutex<Option<i64>>>,
     shutdown: Arc<RwLock<bool>>,
+    /// When the last successful renewal began
+    renewed_at: std::sync::Mutex<Option<Instant>>,
 }
 
 impl LeaderElector {
@@ -60,19 +62,25 @@ impl LeaderElector {
             .await
             .map_err(|e| Error::Storage(format!("Failed to connect to etcd: {}", e)))?;
 
+        Ok(Self::with_client(client, config))
+    }
+
+    /// Create a new LeaderElector on a client that is already connected
+    pub fn with_client(client: Client, config: LeaderElectionConfig) -> Self {
         info!(
             identity = %config.identity,
             lock_key = %config.lock_key,
             "Leader election client initialized"
         );
 
-        Ok(Self {
+        Self {
             client: Arc::new(Mutex::new(client)),
             config,
             state: Arc::new(RwLock::new(LeaderState::Unknown)),
             lease_id: Arc::new(Mutex::new(None)),
             shutdown: Arc::new(RwLock::new(false)),
-        })
+            renewed_at: std::sync::Mutex::new(None),
+        }
     }
 
     /// Get the current leader state
@@ -117,7 +125,7 @@ impl LeaderElector {
                 break;
             }
 
-            match self.attempt_leadership().await {
+            match self.renew_leadership().await {
                 Ok(true) => {
                     // We acquired or maintained leadership
                     self.run_as_leader().await?;
@@ -135,6 +143,35 @@ impl LeaderElector {
         }
 
         Ok(())
+    }
+
+    /// Wait until this instance, which was the leader, has to stop: another
+    /// one is the leader, or the lease was not renewed for two thirds of its
+    /// time. In the last third nobody else can have it yet.
+    pub async fn lost(&self) {
+        let deadline = Duration::from_secs(self.config.lease_duration) * 2 / 3;
+        loop {
+            let renewed_at = *self.renewed_at.lock().unwrap();
+            if self.get_state().await == LeaderState::Follower
+                || renewed_at.is_some_and(|at| at.elapsed() > deadline)
+            {
+                return;
+            }
+            sleep(Duration::from_millis(200)).await;
+        }
+    }
+
+    /// Attempt to acquire or keep leadership, for no longer than a renewal may take
+    async fn renew_leadership(&self) -> Result<bool> {
+        let began = Instant::now();
+        let limit = Duration::from_secs(self.config.renew_interval);
+        let leader = tokio::time::timeout(limit, self.attempt_leadership())
+            .await
+            .map_err(|_| Error::Storage("etcd did not answer in time".to_string()))??;
+        if leader {
+            *self.renewed_at.lock().unwrap() = Some(began);
+        }
+        Ok(leader)
     }
 
     /// Attempt to acquire leadership
@@ -277,7 +314,7 @@ impl LeaderElector {
             }
 
             // Verify we're still the leader and renew lease
-            match self.attempt_leadership().await {
+            match self.renew_leadership().await {
                 Ok(true) => {
                     // Still the leader, continue
                     continue;

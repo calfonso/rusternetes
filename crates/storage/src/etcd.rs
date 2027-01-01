@@ -87,6 +87,11 @@ impl EtcdStorage {
         })
     }
 
+    /// A client on one of these connections.
+    pub fn client(&self) -> Client {
+        self.kv_clients[0].clone()
+    }
+
     fn kv(&self) -> etcd_client::KvClient {
         let idx = next_pool_index(&self.next_kv, self.kv_clients.len());
         self.kv_clients[idx]
