@@ -97,6 +97,16 @@ fn start_backoff_delay(failures: u32) -> Duration {
         .map_or(max, |d| d.min(max))
 }
 
+/// PRETTY_NAME of an `os-release` file.
+fn os_pretty_name(os_release: &str) -> Option<String> {
+    let name = os_release
+        .lines()
+        .find_map(|l| l.strip_prefix("PRETTY_NAME="))?
+        .trim_matches(['"', '\''])
+        .to_string();
+    (!name.is_empty()).then_some(name)
+}
+
 // Kubelet needs Send+Sync for Arc<Kubelet> in spawned tasks
 // All fields are Send+Sync: Arc<StorageBackend>, Arc<ContainerRuntime>, Mutex<EvictionManager>
 
@@ -685,23 +695,7 @@ impl Kubelet {
                     address: self.node_name.clone(),
                 },
             ]),
-            node_info: Some(rusternetes_common::resources::NodeSystemInfo {
-                machine_id: format!("rusternetes-{}", self.node_name),
-                system_uuid: format!("rusternetes-{}", self.node_name),
-                boot_id: format!("rusternetes-{}", self.node_name),
-                kernel_version: "6.1.0-rusternetes".to_string(),
-                os_image: "Rusternetes OS".to_string(),
-                container_runtime_version: self
-                    .runtime
-                    .cri_identity()
-                    .unwrap_or("containerd://1.7.0")
-                    .to_string(),
-                kubelet_version: NODE_VERSION.to_string(),
-                kube_proxy_version: NODE_VERSION.to_string(),
-                operating_system: "linux".to_string(),
-                architecture: "amd64".to_string(),
-                swap: None,
-            }),
+            node_info: Some(self.node_system_info()),
             images: None,
             volumes_in_use: None,
             volumes_attached: None,
@@ -971,31 +965,8 @@ impl Kubelet {
             features_changed |= set_resource_value(allocatable, "memory", capacity_memory);
             features_changed |= ensure_resource_default(allocatable, "pods", "110");
             features_changed |= ensure_resource_default(allocatable, "ephemeral-storage", "100Gi");
-            // Ensure nodeInfo is populated (may have been lost during updates)
-            if status
-                .node_info
-                .as_ref()
-                .is_none_or(|ni| ni.machine_id.is_empty())
-            {
-                status.node_info = Some(rusternetes_common::resources::NodeSystemInfo {
-                    machine_id: format!("rusternetes-{}", self.node_name),
-                    system_uuid: format!("rusternetes-{}", self.node_name),
-                    boot_id: format!("rusternetes-{}", self.node_name),
-                    kernel_version: "6.1.0-rusternetes".to_string(),
-                    os_image: "Rusternetes OS".to_string(),
-                    container_runtime_version: "containerd://1.7.0".to_string(),
-                    kubelet_version: NODE_VERSION.to_string(),
-                    kube_proxy_version: NODE_VERSION.to_string(),
-                    operating_system: "linux".to_string(),
-                    architecture: "amd64".to_string(),
-                    swap: None,
-                });
-            }
-            if let (Some(info), Some(identity)) =
-                (&mut status.node_info, self.runtime.cri_identity())
-            {
-                info.container_runtime_version = identity.to_owned();
-            }
+            // A node that booted another kernel shows it with its next status.
+            status.node_info = Some(self.node_system_info());
         }
 
         // Ensure node addresses are populated (may have failed during initial registration)
@@ -4621,6 +4592,41 @@ impl Kubelet {
         }
     }
 
+    /// The Node's `status.nodeInfo`, read from the machine.
+    fn node_system_info(&self) -> rusternetes_common::resources::NodeSystemInfo {
+        let read = |path: &str| {
+            std::fs::read_to_string(path)
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        };
+        let unnamed = || format!("rusternetes-{}", self.node_name);
+        rusternetes_common::resources::NodeSystemInfo {
+            machine_id: read("/etc/machine-id").unwrap_or_else(unnamed),
+            system_uuid: read("/sys/class/dmi/id/product_uuid").unwrap_or_else(unnamed),
+            boot_id: read("/proc/sys/kernel/random/boot_id").unwrap_or_else(unnamed),
+            kernel_version: read("/proc/sys/kernel/osrelease").unwrap_or_else(|| "unknown".into()),
+            os_image: read("/etc/os-release")
+                .and_then(|r| os_pretty_name(&r))
+                .unwrap_or_else(|| "Linux".into()),
+            container_runtime_version: self
+                .runtime
+                .cri_identity()
+                .unwrap_or("containerd://1.7.0")
+                .to_string(),
+            kubelet_version: NODE_VERSION.to_string(),
+            kube_proxy_version: NODE_VERSION.to_string(),
+            operating_system: std::env::consts::OS.to_string(),
+            architecture: match std::env::consts::ARCH {
+                "x86_64" => "amd64",
+                "aarch64" => "arm64",
+                other => other,
+            }
+            .to_string(),
+            swap: None,
+        }
+    }
+
     fn start_backoff_key(pod: &Pod) -> String {
         format!(
             "{}/{}/{}",
@@ -4854,6 +4860,13 @@ mod tests {
         Container, ContainerState, ContainerStatus, Pod, PodStatus,
     };
     use rusternetes_common::types::{ObjectMeta, Phase, TypeMeta};
+
+    #[test]
+    fn the_os_image_is_the_pretty_name() {
+        let file = "NAME=\"Ubuntu\"\nPRETTY_NAME=\"Ubuntu 26.04 LTS\"\nID=ubuntu\n";
+        assert_eq!(super::os_pretty_name(file).unwrap(), "Ubuntu 26.04 LTS");
+        assert!(super::os_pretty_name("ID=ubuntu\n").is_none());
+    }
 
     #[test]
     fn unbound_pvc_is_retryable_even_when_wrapped() {
