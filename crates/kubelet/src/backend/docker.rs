@@ -27,6 +27,16 @@ impl DockerBackend {
 
 #[async_trait]
 impl ContainerBackend for DockerBackend {
+    async fn runtime_version(&self) -> Result<String> {
+        let podman = self.version_identity().await?.contains("Podman");
+        let version = self.docker.version().await?.version;
+        Ok(format!(
+            "{}://{}",
+            if podman { "podman" } else { "docker" },
+            version.as_deref().unwrap_or("unknown")
+        ))
+    }
+
     async fn version_identity(&self) -> Result<String> {
         let version = self.docker.version().await?;
         Ok(version

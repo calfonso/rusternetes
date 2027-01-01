@@ -122,6 +122,11 @@ pub trait ContainerBackend: Send + Sync {
     /// A human-readable identity of the runtime, e.g. `"Podman Engine"`.
     async fn version_identity(&self) -> Result<String>;
 
+    /// The Node's `containerRuntimeVersion`: `<runtime>://<version>`.
+    async fn runtime_version(&self) -> Result<String> {
+        self.version_identity().await
+    }
+
     async fn inspect_image(&self, image: &str) -> Result<ImageInspect>;
 
     /// Pull an image, yielding progress messages.

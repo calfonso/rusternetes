@@ -237,6 +237,7 @@ enum NetnsProbe {
 pub struct ContainerRuntime {
     backend: Arc<dyn ContainerBackend>,
     cri_identity: Option<String>,
+    runtime_version: String,
     storage: Option<Arc<rusternetes_storage::StorageBackend>>,
     volumes_base_path: String,
     cluster_dns: String,
@@ -931,6 +932,14 @@ impl ContainerRuntime {
             None
         };
 
+        let runtime_version = match &cri_identity {
+            Some(identity) => identity.clone(),
+            None => backend.runtime_version().await.unwrap_or_else(|e| {
+                warn!("Could not ask the container runtime for its version: {e:#}");
+                "unknown://unknown".to_string()
+            }),
+        };
+
         // CRI-O sets up CNI when it runs the sandbox. Only use the kubelet's
         // local CNI path for backends that join kubelet-created netns.
         let cni = if cri_identity.is_some() {
@@ -973,6 +982,7 @@ impl ContainerRuntime {
         Ok(Self {
             backend,
             cri_identity,
+            runtime_version,
             storage: None,
             volumes_base_path,
             cluster_dns,
@@ -1136,6 +1146,11 @@ impl ContainerRuntime {
 
     pub fn cri_identity(&self) -> Option<&str> {
         self.cri_identity.as_deref()
+    }
+
+    /// The Node's `containerRuntimeVersion`.
+    pub fn runtime_version(&self) -> &str {
+        &self.runtime_version
     }
 
     fn runtime_container_id(&self, id: String) -> String {
