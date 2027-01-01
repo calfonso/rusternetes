@@ -214,6 +214,13 @@ fn main() -> Result<()> {
         .block_on(run())
 }
 
+/// Wait until `address` takes connections.
+async fn listens(address: &str) {
+    while tokio::net::TcpStream::connect(address).await.is_err() {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
 async fn supervise_component<F>(name: &str, mut run: impl FnMut() -> F)
 where
     F: Future<Output = Result<()>>,
@@ -462,9 +469,9 @@ async fn run() -> Result<()> {
         }
     }
 
-    // Give API server a moment to bind before starting clients
+    // Start the clients as soon as the API server takes connections, or after a second
     if on("api-server") {
-        tokio::time::sleep(tokio::time::Duration::from_secs(1)).await;
+        let _ = tokio::time::timeout(Duration::from_secs(1), listens(&args.bind_address)).await;
     }
 
     // --- Scheduler ---
@@ -717,6 +724,19 @@ fn resolve_kubernetes_service_host(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn the_clients_start_when_the_api_server_takes_connections() {
+        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = free.local_addr().unwrap().to_string();
+        drop(free);
+        let waits = listens(&address);
+        tokio::pin!(waits);
+        let short = Duration::from_millis(100);
+        assert!(tokio::time::timeout(short, &mut waits).await.is_err());
+        let _api = tokio::net::TcpListener::bind(&address).await.unwrap();
+        tokio::time::timeout(short, waits).await.unwrap();
+    }
 
     #[test]
     fn worker_only_requires_certificate_files_and_uses_a_distinct_port() {
