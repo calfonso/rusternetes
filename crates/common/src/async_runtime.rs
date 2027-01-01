@@ -46,6 +46,12 @@ fn resolve_worker_stack_size(rust_min_stack: Option<&str>) -> usize {
     requested.max(DEFAULT_WORKER_STACK_SIZE)
 }
 
+/// Number of tokio worker threads: one per CPU, and at least two. With one, a
+/// single call that waits stops the API server of the all-in-one binary.
+pub fn worker_threads() -> usize {
+    std::thread::available_parallelism().map_or(2, |cpus| cpus.get().max(2))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

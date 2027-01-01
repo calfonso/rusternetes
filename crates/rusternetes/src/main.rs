@@ -209,6 +209,7 @@ fn main() -> Result<()> {
     // `worker_stack_size`. Everything else matches what the macro expands to.
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
+        .worker_threads(rusternetes_common::async_runtime::worker_threads())
         .thread_stack_size(rusternetes_common::async_runtime::worker_stack_size())
         .build()?
         .block_on(run())

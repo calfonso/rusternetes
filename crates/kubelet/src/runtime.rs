@@ -242,7 +242,7 @@ pub struct ContainerRuntime {
     cluster_dns: String,
     cluster_domain: String,
     network: String,
-    cni: Option<CniRuntime>,
+    cni: Option<Arc<CniRuntime>>,
     use_cni: bool,
     /// Whether the daemon accepts `UtsMode: "container:<id>"`. Podman does;
     /// Docker rejects it outright.
@@ -762,6 +762,15 @@ fn apply_fsgroup_permissions(root: &std::path::Path, gid: u32) -> std::io::Resul
     Ok(())
 }
 
+/// Run a call that waits on the kernel or the disk outside the async worker threads.
+async fn off_worker<T: Send + 'static>(
+    call: impl FnOnce() -> std::io::Result<T> + Send + 'static,
+) -> std::io::Result<T> {
+    tokio::task::spawn_blocking(call)
+        .await
+        .unwrap_or_else(|e| Err(std::io::Error::other(e)))
+}
+
 /// Non-Linux development fallback: preserve the previous best-effort behaviour
 /// instead of failing every fsGroup pod on macOS.
 #[cfg(all(unix, not(target_os = "linux")))]
@@ -940,7 +949,7 @@ impl ContainerRuntime {
             match Self::initialize_cni(backend.joins_kubelet_netns()) {
                 Ok(cni_runtime) => {
                     info!("CNI networking enabled");
-                    Some(cni_runtime)
+                    Some(Arc::new(cni_runtime))
                 }
                 Err(e) => {
                     warn!(
@@ -1329,7 +1338,12 @@ impl ContainerRuntime {
 
         // Create network namespace
         let netns_name = pod_netns_name(pod_name);
-        match crate::netns::add(&netns_name) {
+        match off_worker({
+            let name = netns_name.clone();
+            move || crate::netns::add(&name)
+        })
+        .await
+        {
             Ok(()) => info!("Created network namespace: {}", netns_name),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                 info!(
@@ -1349,14 +1363,13 @@ impl ContainerRuntime {
         // Setup CNI networking in the namespace
         if let Some(cni) = &self.cni {
             let args = cni_args(pod);
-            match cni.setup_network_for(
-                pod_name,
-                &pod_cni_id(pod),
-                &netns_path,
-                "eth0",
-                None,
-                Some(&args),
-            ) {
+            let added = cni
+                .run_blocking({
+                    let (name, id, netns) = (pod_name.clone(), pod_cni_id(pod), netns_path.clone());
+                    move |cni| cni.setup_network_for(&name, &id, &netns, "eth0", None, Some(&args))
+                })
+                .await;
+            match added {
                 Ok(result) => {
                     info!(
                         "CNI network setup successful for pod {}: IP={:?}",
@@ -1367,8 +1380,14 @@ impl ContainerRuntime {
                     warn!("Failed to setup CNI network for pod {}: {}. Falling back to Podman networking.", pod_name, e);
                     // A failed ADD may have allocated an address or made a
                     // veth: DEL it before the network namespace goes.
-                    let _ = cni.teardown_network(pod_name, &netns_path, "eth0", None);
-                    let _ = crate::netns::del(&netns_name);
+                    let name = pod_name.clone();
+                    let _ = cni
+                        .run_blocking(move |cni| {
+                            let _ = cni.teardown_network(&name, &netns_path, "eth0", None);
+                            let _ = crate::netns::del(&netns_name);
+                            Ok(())
+                        })
+                        .await;
                     return None;
                 }
             }
@@ -1391,7 +1410,11 @@ impl ContainerRuntime {
 
         // Teardown CNI networking
         if let Some(cni) = &self.cni {
-            if let Err(e) = cni.teardown_network(pod_name, &netns_path, "eth0", None) {
+            let name = pod_name.to_string();
+            let removed = cni
+                .run_blocking(move |cni| cni.teardown_network(&name, &netns_path, "eth0", None))
+                .await;
+            if let Err(e) = removed {
                 warn!("Failed to teardown CNI network for pod {}: {}", pod_name, e);
                 // Continue with namespace deletion even if CNI teardown fails
             } else {
@@ -1400,7 +1423,12 @@ impl ContainerRuntime {
         }
 
         // Delete network namespace
-        match crate::netns::del(&netns_name) {
+        match off_worker({
+            let name = netns_name.clone();
+            move || crate::netns::del(&name)
+        })
+        .await
+        {
             Err(e) => warn!("Failed to delete network namespace {}: {}", netns_name, e),
             Ok(()) => info!("Deleted network namespace: {}", netns_name),
         }
@@ -1738,9 +1766,7 @@ impl ContainerRuntime {
         // sync (which flushes ALL filesystems), we sync_data just the pod's volume dir.
         {
             let pod_vol_dir = self.pod_volume_dir(namespace, pod_name);
-            if let Ok(dir) = std::fs::File::open(&pod_vol_dir) {
-                let _ = dir.sync_all();
-            }
+            let _ = off_worker(move || std::fs::File::open(&pod_vol_dir)?.sync_all()).await;
         }
 
         // Get pod IP. For CNI mode, IP is available right after network setup.
