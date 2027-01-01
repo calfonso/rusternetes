@@ -136,12 +136,27 @@ impl<S: Storage> Storage for std::sync::Arc<S> {
     }
 }
 
+/// PEM files of an etcd client: the CA of the server, and its own certificate and key.
+#[cfg(feature = "etcd-tls")]
+#[derive(Clone, Debug)]
+pub struct EtcdTlsFiles {
+    pub ca: String,
+    pub cert: String,
+    pub key: String,
+}
+
 /// Configuration for selecting a storage backend.
 pub enum StorageConfig {
     /// Use an external etcd cluster.
     Etcd {
         /// Etcd endpoint URLs (e.g. `["http://localhost:2379"]`).
         endpoints: Vec<String>,
+    },
+    /// Use an external etcd cluster over TLS with a client certificate.
+    #[cfg(feature = "etcd-tls")]
+    EtcdTls {
+        endpoints: Vec<String>,
+        files: EtcdTlsFiles,
     },
     /// Use an embedded SQLite database via rhino (requires `sqlite` feature).
     #[cfg(feature = "sqlite")]
@@ -190,6 +205,14 @@ impl StorageBackend {
                 let storage =
                     connect_with_retry("etcd", || etcd::EtcdStorage::new(endpoints.clone()))
                         .await?;
+                Ok(StorageBackend::Etcd(storage))
+            }
+            #[cfg(feature = "etcd-tls")]
+            StorageConfig::EtcdTls { endpoints, files } => {
+                let storage = connect_with_retry("etcd", || {
+                    etcd::EtcdStorage::new_tls(endpoints.clone(), &files)
+                })
+                .await?;
                 Ok(StorageBackend::Etcd(storage))
             }
             #[cfg(feature = "sqlite")]

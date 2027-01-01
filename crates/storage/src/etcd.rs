@@ -46,18 +46,50 @@ pub struct EtcdStorage {
 impl EtcdStorage {
     /// Create a new EtcdStorage instance
     pub async fn new(endpoints: Vec<String>) -> Result<Self> {
+        Self::connect(endpoints, kv_connect_options(), watch_connect_options()).await
+    }
+
+    /// Connect over TLS with a client certificate. Every endpoint must be `https://`.
+    #[cfg(feature = "etcd-tls")]
+    pub async fn new_tls(endpoints: Vec<String>, files: &crate::EtcdTlsFiles) -> Result<Self> {
+        if let Some(e) = endpoints.iter().find(|e| !e.starts_with("https://")) {
+            return Err(Error::Storage(format!("etcd endpoint {e} is not https://")));
+        }
+        rusternetes_common::tls::ensure_crypto_provider();
+        let read = |path: &str| {
+            std::fs::read(path).map_err(|e| Error::Storage(format!("etcd TLS file {path}: {e}")))
+        };
+        let tls = etcd_client::TlsOptions::new()
+            .ca_certificate(etcd_client::Certificate::from_pem(read(&files.ca)?))
+            .identity(etcd_client::Identity::from_pem(
+                read(&files.cert)?,
+                read(&files.key)?,
+            ));
+        Self::connect(
+            endpoints,
+            kv_connect_options().with_tls(tls.clone()),
+            watch_connect_options().with_tls(tls),
+        )
+        .await
+    }
+
+    async fn connect(
+        endpoints: Vec<String>,
+        kv_options: etcd_client::ConnectOptions,
+        watch_options: etcd_client::ConnectOptions,
+    ) -> Result<Self> {
         let mut kv_clients = Vec::with_capacity(ETCD_POOL_SIZE);
         let mut watch_clients = Vec::with_capacity(ETCD_POOL_SIZE);
 
         for _ in 0..ETCD_POOL_SIZE {
-            let client = Client::connect(endpoints.clone(), Some(kv_connect_options()))
+            let client = Client::connect(endpoints.clone(), Some(kv_options.clone()))
                 .await
                 .map_err(|e| {
                     Error::Storage(format!("Failed to connect KV client to etcd: {}", e))
                 })?;
             kv_clients.push(client);
 
-            let watch_client = Client::connect(endpoints.clone(), Some(watch_connect_options()))
+            let watch_client = Client::connect(endpoints.clone(), Some(watch_options.clone()))
                 .await
                 .map_err(|e| {
                     Error::Storage(format!("Failed to connect Watch client to etcd: {}", e))

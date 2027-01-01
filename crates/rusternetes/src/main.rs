@@ -20,6 +20,8 @@ use tracing::{error, info, Level};
 mod backup;
 mod cri_api;
 mod dns;
+#[cfg(feature = "store-raft")]
+mod store_replica;
 
 #[derive(Parser, Debug)]
 #[command(name = "rusternetes")]
@@ -43,6 +45,21 @@ struct Args {
     /// Etcd endpoints, comma-separated (only used when --storage-backend=etcd)
     #[arg(long, default_value = "http://localhost:2379")]
     etcd_servers: String,
+
+    /// CA of the etcd servers (PEM). Connects to https:// endpoints with a client certificate.
+    #[cfg(feature = "etcd-tls")]
+    #[arg(long, requires_all = ["etcd_certfile", "etcd_keyfile"])]
+    etcd_cafile: Option<String>,
+
+    /// Client certificate for etcd (PEM).
+    #[cfg(feature = "etcd-tls")]
+    #[arg(long, requires = "etcd_cafile")]
+    etcd_certfile: Option<String>,
+
+    /// Key of --etcd-certfile (PEM).
+    #[cfg(feature = "etcd-tls")]
+    #[arg(long, requires = "etcd_cafile")]
+    etcd_keyfile: Option<String>,
 
     /// Redis URL (only used when --storage-backend=redis)
     #[arg(long, default_value = "redis://localhost:6379")]
@@ -188,9 +205,38 @@ struct Args {
 
     /// With `--storage-backend redb`: also serve the embedded store as etcd v3
     /// on this address, so kubelets on other nodes can use it
-    /// (`--storage-backend etcd --etcd-servers http://<this>`). Plaintext.
+    /// (`--storage-backend etcd --etcd-servers http://<this>`). Plaintext,
+    /// unless --serve-etcd-cert-file is given.
     #[arg(long)]
     serve_etcd: Option<String>,
+
+    /// Certificate of --serve-etcd (PEM). Only clients with a certificate from
+    /// --serve-etcd-client-ca-file can connect.
+    #[cfg(feature = "etcd-tls")]
+    #[arg(long, requires_all = ["serve_etcd", "serve_etcd_key_file", "serve_etcd_client_ca_file"])]
+    serve_etcd_cert_file: Option<String>,
+
+    /// Key of --serve-etcd-cert-file (PEM).
+    #[cfg(feature = "etcd-tls")]
+    #[arg(long, requires = "serve_etcd_cert_file")]
+    serve_etcd_key_file: Option<String>,
+
+    /// CA of the clients of --serve-etcd (PEM).
+    #[cfg(feature = "etcd-tls")]
+    #[arg(long, requires = "serve_etcd_cert_file")]
+    serve_etcd_client_ca_file: Option<String>,
+
+    /// Limit a client of --serve-etcd to what its certificate says:
+    /// `O=system:masters` may do everything, `CN=system:node:<name>` what the
+    /// kubelet of that node needs, any other nothing. Without it, every client
+    /// with a certificate may do everything.
+    #[cfg(feature = "etcd-tls")]
+    #[arg(long, requires = "serve_etcd_cert_file")]
+    serve_etcd_node_authz: bool,
+
+    #[cfg(feature = "store-raft")]
+    #[command(flatten)]
+    store_replica: store_replica::StoreReplicaArgs,
 
     /// Components to run, comma-separated. A worker node runs only
     /// `kubelet` against a remote store (`--storage-backend etcd`).
@@ -248,19 +294,35 @@ async fn run() -> Result<()> {
         backup::server_guard(&args.storage_backend, &args.data_dir, &args.volume_dir)?;
 
     // Initialize storage — all components share one instance
+    // --- The store as a Raft replica, before the components connect to it ---
+    #[cfg(feature = "store-raft")]
+    let store_replica = args.store_replica.enabled();
+    #[cfg(not(feature = "store-raft"))]
+    let store_replica = false;
+    #[cfg(feature = "store-raft")]
+    if store_replica {
+        ensure!(
+            args.storage_backend == "etcd",
+            "--store-raft-id needs --storage-backend etcd"
+        );
+        let addr = args.serve_etcd.as_deref().unwrap_or_default();
+        let options = serve_etcd_options(&args, addr)?;
+        args.store_replica.start(addr, options).await?;
+    }
+
     let storage_config = match args.storage_backend.as_str() {
         #[cfg(feature = "redb")]
         "redb" => {
             info!("Using embedded redb storage at: {}", args.data_dir);
             StorageConfig::Redb {
-                path: args.data_dir,
+                path: args.data_dir.clone(),
             }
         }
         #[cfg(feature = "sqlite")]
         "sqlite" => {
             info!("Storage: SQLite at {}", args.data_dir);
             StorageConfig::Sqlite {
-                path: args.data_dir,
+                path: args.data_dir.clone(),
             }
         }
         "etcd" => {
@@ -270,13 +332,13 @@ async fn run() -> Result<()> {
                 .map(|s| s.trim().to_string())
                 .collect();
             info!("Storage: etcd at {:?}", endpoints);
-            StorageConfig::Etcd { endpoints }
+            etcd_config(&args, endpoints)
         }
         #[cfg(feature = "redis")]
         "redis" => {
             info!("Storage: Redis at {}", args.redis_url);
             StorageConfig::Redis {
-                url: args.redis_url,
+                url: args.redis_url.clone(),
             }
         }
         other => {
@@ -303,7 +365,7 @@ async fn run() -> Result<()> {
     }
 
     // --- The embedded store, served to other nodes as etcd v3 ---
-    if let Some(addr) = args.serve_etcd.clone() {
+    if let Some(addr) = args.serve_etcd.clone().filter(|_| !store_replica) {
         #[cfg(feature = "redb")]
         {
             let StorageBackend::Redb(redb) = storage.as_ref() else {
@@ -312,10 +374,7 @@ async fn run() -> Result<()> {
             let store = redb.store().clone();
             let listener = tokio::net::TcpListener::bind(&addr).await?;
             info!("Serving the embedded store as etcd v3 on {}", addr);
-            let opts = tunnr_etcd::server::ServeOptions {
-                client_url: format!("http://{}", addr),
-                ..Default::default()
-            };
+            let opts = serve_etcd_options(&args, &addr)?;
             tokio::spawn(async move {
                 if let Err(e) =
                     tunnr_etcd::server::serve(store, listener, opts, std::future::pending()).await
@@ -699,6 +758,53 @@ fn local_api_server_url(bind_address: &str, tls: bool) -> String {
         Err(_) => bind_address.to_string(),
     };
     format!("{scheme}://{host_port}")
+}
+
+fn etcd_config(_args: &Args, endpoints: Vec<String>) -> StorageConfig {
+    #[cfg(feature = "etcd-tls")]
+    if let (Some(ca), Some(cert), Some(key)) = (
+        &_args.etcd_cafile,
+        &_args.etcd_certfile,
+        &_args.etcd_keyfile,
+    ) {
+        let files = rusternetes_storage::EtcdTlsFiles {
+            ca: ca.clone(),
+            cert: cert.clone(),
+            key: key.clone(),
+        };
+        return StorageConfig::EtcdTls { endpoints, files };
+    }
+    StorageConfig::Etcd { endpoints }
+}
+
+#[cfg(feature = "redb")]
+fn serve_etcd_options(_args: &Args, addr: &str) -> Result<tunnr_etcd::server::ServeOptions> {
+    #[cfg(feature = "etcd-tls")]
+    if let (Some(cert), Some(key), Some(ca)) = (
+        &_args.serve_etcd_cert_file,
+        &_args.serve_etcd_key_file,
+        &_args.serve_etcd_client_ca_file,
+    ) {
+        use anyhow::Context;
+        rusternetes_common::tls::ensure_crypto_provider();
+        let read = |path: &str| std::fs::read(path).with_context(|| path.to_string());
+        return Ok(tunnr_etcd::server::ServeOptions {
+            client_url: format!("https://{addr}"),
+            tls: Some(tunnr_etcd::server::ServeTls {
+                cert_pem: read(cert)?,
+                key_pem: read(key)?,
+                client_ca_pem: read(ca)?,
+            }),
+            node_authz: _args
+                .serve_etcd_node_authz
+                .then(tunnr_etcd::server::NodeAuthz::default),
+            ..Default::default()
+        });
+    }
+    Ok(tunnr_etcd::server::ServeOptions {
+        client_url: format!("http://{addr}"),
+        ..Default::default()
+    })
 }
 
 fn should_run_manifest_applier(components: &[String], disable_manifests: bool) -> bool {
