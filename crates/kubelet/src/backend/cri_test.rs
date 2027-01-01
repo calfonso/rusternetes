@@ -538,7 +538,8 @@ async fn cri_lifecycle_over_unix_socket() {
         )
         .await
         .unwrap();
-    let StartExecResults::Attached { output } = backend.start_exec(&exec_id).await.unwrap() else {
+    let StartExecResults::Attached { output, .. } = backend.start_exec(&exec_id).await.unwrap()
+    else {
         panic!("expected exec output");
     };
     let out = output.map(|item| item.unwrap()).collect::<Vec<_>>().await;

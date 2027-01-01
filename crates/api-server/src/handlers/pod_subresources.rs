@@ -547,8 +547,7 @@ pub async fn get_logs(
     }
 }
 
-/// Logs from the kubelet of the pod's node (`GET http://<InternalIP>:10250/
-/// containerLogs/...`), for a pod whose runtime this API server cannot reach.
+/// Logs from the kubelet of the pod's node (`GET /containerLogs/...`), for a pod whose runtime this API server cannot reach.
 async fn get_node_container_logs(
     state: &ApiServerState,
     pod: &rusternetes_common::resources::Pod,
@@ -556,43 +555,18 @@ async fn get_node_container_logs(
     query: &LogsQuery,
     follow: bool,
 ) -> anyhow::Result<reqwest::Response> {
-    let node_name = pod
-        .spec
-        .as_ref()
-        .and_then(|s| s.node_name.clone())
-        .ok_or_else(|| anyhow::anyhow!("pod is not on a node"))?;
-    let node: rusternetes_common::resources::Node = state
-        .storage
-        .get(&rusternetes_storage::build_key("nodes", None, &node_name))
-        .await?;
-    let ip = node
-        .status
-        .as_ref()
-        .and_then(|s| s.addresses.as_ref())
-        .and_then(|a| a.iter().find(|a| a.address_type == "InternalIP"))
-        .map(|a| a.address.clone())
-        .ok_or_else(|| anyhow::anyhow!("node {} has no InternalIP", node_name))?;
-    let mut url = format!(
-        "http://{}:10250/containerLogs/{}/{}/{}",
-        ip,
+    let mut path = format!(
+        "/containerLogs/{}/{}/{}?follow={}",
         pod.metadata.namespace.as_deref().unwrap_or("default"),
         pod.metadata.name,
-        container_name
+        container_name,
+        follow
     );
-    url.push_str(&format!("?follow={}", follow));
     if let Some(t) = query.tail_lines {
-        url.push_str(&format!("&tailLines={}", t));
+        path.push_str(&format!("&tailLines={}", t));
     }
-    let limit = std::time::Duration::from_secs(10);
-    let mut client = reqwest::Client::builder().connect_timeout(limit);
-    if !follow {
-        client = client.timeout(limit);
-    }
-    let resp = client.build()?.get(&url).send().await?;
-    if !resp.status().is_success() {
-        anyhow::bail!("{} answered {}", url, resp.status());
-    }
-    Ok(resp)
+    let ip = streaming::node_ip(state, pod).await?;
+    state.kubelet_client.get(&ip, &path, follow).await
 }
 
 /// The body of `resp`, passed on as it comes.
@@ -1022,6 +996,23 @@ pub async fn exec(
         // use channel 3 for status; v4/v5 do. We need to tell the handler.
         let is_v1_protocol = sec_ws_protocol == "channel.k8s.io"
             || (!sec_ws_protocol.contains("v4.channel") && !sec_ws_protocol.contains("v5.channel"));
+        if state.kubelet_client.can_exec() && !streaming::local_runtime_reachable().await {
+            let path = streaming::kubelet_stream_path(
+                "exec",
+                &pod,
+                &container_name,
+                &query.command,
+                query.stdin,
+                query.tty,
+            );
+            let node = streaming::connect_to_kubelet(&state, &pod, &path)
+                .await
+                .map_err(|e| Error::Internal(format!("exec: {e:#}")))?;
+            return Ok(ws
+                .protocols(["v5.channel.k8s.io", "v4.channel.k8s.io", "channel.k8s.io"])
+                .on_upgrade(move |socket| streaming::pass_on(socket, node, is_v1_protocol))
+                .into_response());
+        }
         return Ok(ws
             .protocols(["v5.channel.k8s.io", "v4.channel.k8s.io", "channel.k8s.io"])
             .on_upgrade(move |socket| {
@@ -1404,6 +1395,28 @@ pub async fn attach(
             "Upgrading attach to WebSocket for pod {}/{}",
             namespace, name
         );
+        if state.kubelet_client.can_exec() && !streaming::local_runtime_reachable().await {
+            let path = streaming::kubelet_stream_path(
+                "attach",
+                &pod,
+                &container_name,
+                &[],
+                query.stdin,
+                query.tty,
+            );
+            let node = streaming::connect_to_kubelet(&state, &pod, &path)
+                .await
+                .map_err(|e| Error::Internal(format!("attach: {e:#}")))?;
+            let is_v1_protocol = !req
+                .headers()
+                .get("sec-websocket-protocol")
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|p| p.contains("v4.channel") || p.contains("v5.channel"));
+            return Ok(ws
+                .protocols(["v5.channel.k8s.io", "v4.channel.k8s.io", "channel.k8s.io"])
+                .on_upgrade(move |socket| streaming::pass_on(socket, node, is_v1_protocol))
+                .into_response());
+        }
         Ok(ws
             .on_upgrade(move |socket| {
                 streaming::handle_attach_websocket(

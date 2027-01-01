@@ -146,6 +146,28 @@ impl YoukiBackend {
     }
 }
 
+/// Chunks read from `r` as they arrive, each made a [`LogOutput`] by `wrap`.
+fn read_chunks<R>(r: Option<R>, wrap: fn(Vec<u8>) -> LogOutput) -> BackendStream<'static, LogOutput>
+where
+    R: tokio::io::AsyncRead + Unpin + Send + 'static,
+{
+    let Some(r) = r else {
+        return futures::stream::empty().boxed();
+    };
+    futures::stream::unfold(r, move |mut r| async move {
+        use tokio::io::AsyncReadExt;
+        let mut buf = vec![0u8; 16384];
+        match r.read(&mut buf).await {
+            Ok(0) | Err(_) => None,
+            Ok(n) => {
+                buf.truncate(n);
+                Some((Ok(wrap(buf)), r))
+            }
+        }
+    })
+    .boxed()
+}
+
 fn not_found(name: &str) -> anyhow::Error {
     anyhow!("No such container: {}", name)
 }
@@ -971,12 +993,13 @@ impl ContainerBackend for YoukiBackend {
             if !i.is_running(&m) {
                 bail!("container {} is not running", m.id);
             }
-            if options.tty == Some(true) || options.attach_stdin == Some(true) {
-                tracing::debug!("youki exec: tty and stdin are not attached");
+            if options.tty == Some(true) {
+                tracing::debug!("youki exec: no TTY; stdin and output are pipes");
             }
             let exec_id = uuid::Uuid::new_v4().simple().to_string();
             let args = shim::ExecArgs {
                 cmd: options.cmd.unwrap_or_default(),
+                stdin: options.attach_stdin == Some(true),
             };
             image::write_json(
                 &i.dir(&m.name)
@@ -998,39 +1021,39 @@ impl ContainerBackend for YoukiBackend {
         if !file("json").exists() {
             bail!("No such exec instance: {}", exec_id);
         }
+        let stdin = read_json::<shim::ExecArgs>(&file("json")).is_some_and(|a| a.stdin);
         let cfg = &self.inner.cfg;
+        // The shim's stdout and stderr ("-") are the exec's: streamed as
+        // they come; its stdin is the exec's when attached.
         let mut child = tokio::process::Command::new(&cfg.shim)
             .arg("exec")
             .arg(&cfg.state_root)
             .arg(name)
             .arg(file("json"))
-            .arg(file("out"))
-            .arg(file("err"))
+            .arg("-")
+            .arg("-")
             .arg(file("exit"))
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
+            .stdin(if stdin {
+                std::process::Stdio::piped()
+            } else {
+                std::process::Stdio::null()
+            })
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
             .spawn()
             .with_context(|| format!("starting {}", cfg.shim.display()))?;
-        let (out, err) = (file("out"), file("err"));
-        let output = futures::stream::once(async move {
+        let input = child
+            .stdin
+            .take()
+            .map(|w| Box::pin(w) as std::pin::Pin<Box<dyn tokio::io::AsyncWrite + Send>>);
+        let out = read_chunks(child.stdout.take(), |message| LogOutput::StdOut { message });
+        let err = read_chunks(child.stderr.take(), |message| LogOutput::StdErr { message });
+        // Reap the shim; it writes the exit file before its pipes close.
+        tokio::spawn(async move {
             let _ = child.wait().await;
-            let mut chunks = Vec::new();
-            if let Ok(m) = tokio::fs::read(&out).await {
-                if !m.is_empty() {
-                    chunks.push(Ok(LogOutput::StdOut { message: m }));
-                }
-            }
-            if let Ok(m) = tokio::fs::read(&err).await {
-                if !m.is_empty() {
-                    chunks.push(Ok(LogOutput::StdErr { message: m }));
-                }
-            }
-            futures::stream::iter(chunks)
-        })
-        .flatten()
-        .boxed();
-        Ok(StartExecResults::Attached { output })
+        });
+        let output = futures::stream::select(out, err).boxed();
+        Ok(StartExecResults::Attached { output, input })
     }
 
     async fn inspect_exec(&self, exec_id: &str) -> Result<ExecInspect> {

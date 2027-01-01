@@ -958,6 +958,7 @@ impl ContainerBackend for CriBackend {
         ];
         Ok(StartExecResults::Attached {
             output: stream::iter(output.into_iter().flatten().map(Ok)).boxed(),
+            input: None,
         })
     }
 

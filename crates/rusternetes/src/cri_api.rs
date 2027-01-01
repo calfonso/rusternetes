@@ -75,7 +75,7 @@ impl LocalPodRuntime for NodeCri {
             )
             .await?;
 
-        let StartExecResults::Attached { mut output } = self.backend.start_exec(&exec).await?
+        let StartExecResults::Attached { mut output, .. } = self.backend.start_exec(&exec).await?
         else {
             anyhow::bail!("CRI exec did not return output");
         };

@@ -3,6 +3,7 @@
 //! Proxies exec requests to the kubelet's HTTP endpoint,
 //! keeping the API server runtime-agnostic.
 
+use anyhow::Context;
 use axum::extract::ws::{Message, WebSocket};
 use futures::{SinkExt, StreamExt};
 use rusternetes_common::resources::Pod;
@@ -310,6 +311,143 @@ pub async fn handle_ws_exec(
     };
     let _ = ws_sender.send(Message::Close(Some(close_frame))).await;
     debug!("WS exec completed for {}", container_id);
+}
+
+/// Whether this API server reaches a Docker or Podman socket itself.
+pub async fn local_runtime_reachable() -> bool {
+    let Ok(docker) = bollard::Docker::connect_with_local_defaults() else {
+        return false;
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(2), docker.ping())
+        .await
+        .is_ok_and(|answer| answer.is_ok())
+}
+
+/// The InternalIP of the pod's node.
+pub async fn node_ip(state: &crate::state::ApiServerState, pod: &Pod) -> anyhow::Result<String> {
+    use rusternetes_storage::Storage;
+    let node_name = pod
+        .spec
+        .as_ref()
+        .and_then(|s| s.node_name.as_ref())
+        .context("pod is not on a node")?;
+    let node: rusternetes_common::resources::Node = state
+        .storage
+        .get(&rusternetes_storage::build_key("nodes", None, node_name))
+        .await?;
+    node.status
+        .iter()
+        .flat_map(|s| s.addresses.iter().flatten())
+        .find(|a| a.address_type == "InternalIP")
+        .map(|a| a.address.clone())
+        .with_context(|| format!("node {node_name} has no InternalIP"))
+}
+
+/// The path of `verb` (`exec` or `attach`) on a kubelet, with its options.
+pub fn kubelet_stream_path(
+    verb: &str,
+    pod: &Pod,
+    container: &str,
+    command: &[String],
+    stdin: bool,
+    tty: bool,
+) -> String {
+    let mut query = url::form_urlencoded::Serializer::new(String::new());
+    query.extend_pairs(command.iter().map(|c| ("command", c)));
+    query.append_pair("stdin", &stdin.to_string());
+    query.append_pair("tty", &tty.to_string());
+    format!(
+        "/{verb}/{}/{}/{container}?{}",
+        pod.metadata.namespace.as_deref().unwrap_or("default"),
+        pod.metadata.name,
+        query.finish()
+    )
+}
+
+pub type KubeletSocket = tokio_tungstenite::WebSocketStream<Box<dyn crate::kubelet_client::Io>>;
+
+/// Open the WebSocket `path` of the kubelet on the pod's node.
+pub async fn connect_to_kubelet(
+    state: &crate::state::ApiServerState,
+    pod: &Pod,
+    path: &str,
+) -> anyhow::Result<KubeletSocket> {
+    let ip = node_ip(state, pod).await?;
+    let io = state.kubelet_client.connect(&ip).await?;
+    open_websocket(io, &crate::kubelet_client::authority(&ip), path).await
+}
+
+async fn open_websocket(
+    io: Box<dyn crate::kubelet_client::Io>,
+    host: &str,
+    path: &str,
+) -> anyhow::Result<KubeletSocket> {
+    use tokio_tungstenite::tungstenite::{client::IntoClientRequest, http::HeaderValue};
+    // `io` has the TLS already
+    let mut request = format!("ws://{host}{path}").into_client_request()?;
+    request.headers_mut().insert(
+        "Sec-WebSocket-Protocol",
+        HeaderValue::from_static("v5.channel.k8s.io, v4.channel.k8s.io"),
+    );
+    let (socket, _) = tokio_tungstenite::client_async(request, io).await?;
+    Ok(socket)
+}
+
+/// Pass the frames of the client and the kubelet on to each other. A v1 client
+/// (`channel.k8s.io`) gets no Success status: it has no channel for it.
+pub async fn pass_on(client: WebSocket, kubelet: KubeletSocket, is_v1: bool) {
+    use tokio_tungstenite::tungstenite::Message as KubeletMessage;
+    let (mut client_tx, mut client_rx) = client.split();
+    let (mut kubelet_tx, mut kubelet_rx) = kubelet.split();
+    let up = async {
+        while let Some(Ok(message)) = client_rx.next().await {
+            let sent = match message {
+                Message::Binary(frame) => kubelet_tx.send(KubeletMessage::Binary(frame)).await,
+                Message::Close(_) => break,
+                _ => continue,
+            };
+            if sent.is_err() {
+                break;
+            }
+        }
+        let _ = kubelet_tx.close().await;
+    };
+    let down = async {
+        while let Some(Ok(message)) = kubelet_rx.next().await {
+            match message {
+                KubeletMessage::Binary(frame) if is_v1 && is_success(&frame) => {}
+                KubeletMessage::Binary(frame) => {
+                    if client_tx.send(Message::Binary(frame)).await.is_err() {
+                        break;
+                    }
+                }
+                KubeletMessage::Close(_) => break,
+                _ => {}
+            }
+        }
+        let close = axum::extract::ws::CloseFrame {
+            code: 1000,
+            reason: "".into(),
+        };
+        let _ = client_tx.send(Message::Close(Some(close))).await;
+    };
+    // the kubelet ends the stream, also after the client has closed its side
+    tokio::pin!(up, down);
+    tokio::select! {
+        _ = &mut down => {}
+        _ = &mut up => {
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(5), down).await;
+        }
+    }
+}
+
+/// Whether `frame` is a Success status on channel 3.
+fn is_success(frame: &[u8]) -> bool {
+    frame.split_first().is_some_and(|(channel, status)| {
+        *channel == 3
+            && serde_json::from_slice::<serde_json::Value>(status)
+                .is_ok_and(|s| s["status"] == "Success")
+    })
 }
 
 /// Handle WebSocket attach
@@ -707,5 +845,87 @@ mod portforward_tests {
             }
         }
         assert_eq!(data, b"hi");
+    }
+}
+
+#[cfg(test)]
+mod kubelet_proxy_tests {
+    use super::*;
+    use axum::extract::ws::WebSocketUpgrade;
+    use axum::routing::get;
+    use tokio_tungstenite::tungstenite::Message as T;
+
+    #[test]
+    fn the_path_carries_the_command() {
+        let pod: Pod = serde_json::from_value(serde_json::json!({
+            "apiVersion": "v1", "kind": "Pod",
+            "metadata": {"name": "web", "namespace": "shop"}
+        }))
+        .unwrap();
+        let command = ["sh", "-c", "echo a b; exit 3"].map(String::from);
+        assert_eq!(
+            kubelet_stream_path("exec", &pod, "httpd", &command, true, false),
+            "/exec/shop/web/httpd?command=sh&command=-c&command=echo+a+b%3B+exit+3&stdin=true&tty=false"
+        );
+    }
+
+    /// A kubelet stand-in: stdin comes back as stdout, then a status.
+    async fn echo_kubelet(listener: tokio::net::TcpListener) {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+        while let Some(Ok(T::Binary(mut frame))) = ws.next().await {
+            if frame == [255, 0] {
+                break;
+            }
+            frame[0] = 1;
+            ws.send(T::Binary(frame)).await.unwrap();
+        }
+        let status = b"\x03{\"metadata\":{},\"status\":\"Success\"}".to_vec();
+        ws.send(T::Binary(status)).await.unwrap();
+        let _ = ws.close(None).await;
+    }
+
+    async fn frames_of_a_client(is_v1: bool) -> Vec<Vec<u8>> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let kubelet = listener.local_addr().unwrap();
+        tokio::spawn(echo_kubelet(listener));
+        let app = axum::Router::new().route(
+            "/",
+            get(move |ws: WebSocketUpgrade| async move {
+                let tcp = tokio::net::TcpStream::connect(kubelet).await.unwrap();
+                let node = open_websocket(Box::new(tcp), &kubelet.to_string(), "/exec")
+                    .await
+                    .unwrap();
+                ws.on_upgrade(move |socket| pass_on(socket, node, is_v1))
+            }),
+        );
+        let front = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = front.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(front, app).await.unwrap() });
+
+        let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{address}/"))
+            .await
+            .unwrap();
+        ws.send(T::Binary(b"\0hi".to_vec())).await.unwrap();
+        ws.send(T::Binary(vec![255, 0])).await.unwrap();
+        let mut frames = Vec::new();
+        while let Some(Ok(message)) = ws.next().await {
+            if let T::Binary(frame) = message {
+                frames.push(frame);
+            }
+        }
+        frames
+    }
+
+    #[tokio::test]
+    async fn frames_go_both_ways() {
+        let frames = frames_of_a_client(false).await;
+        assert_eq!(frames[0], b"\x01hi");
+        assert!(is_success(&frames[1]));
+    }
+
+    #[tokio::test]
+    async fn a_v1_client_gets_no_success_status() {
+        assert_eq!(frames_of_a_client(true).await, [b"\x01hi"]);
     }
 }

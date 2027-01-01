@@ -9,6 +9,8 @@ pub mod kubelet;
 pub mod netns;
 mod pod_dns;
 pub mod runtime;
+pub mod serving_tls;
+pub mod streaming;
 
 pub use kubelet::PodWorkerState;
 
@@ -34,6 +36,9 @@ pub struct KubeletConfig {
     pub ca_cert_file: Option<String>,
     pub client_cert_file: Option<String>,
     pub client_key_file: Option<String>,
+    /// Serve the node server over mutual TLS, with exec and attach. `None`:
+    /// plain HTTP, without them.
+    pub serving_tls: Option<serving_tls::ServingTls>,
 }
 
 impl Default for KubeletConfig {
@@ -53,6 +58,7 @@ impl Default for KubeletConfig {
             ca_cert_file: None,
             client_cert_file: None,
             client_key_file: None,
+            serving_tls: None,
         }
     }
 }
@@ -152,8 +158,12 @@ pub async fn run_with_backend(
         .await?,
     );
     let logs_backend = k.backend();
+    let serving_tls = config.serving_tls.clone();
     tokio::spawn(async move {
         use axum::{routing::get, Json, Router};
+        let streams = serving_tls
+            .as_ref()
+            .map(|_| streaming::routes(logs_backend.clone()));
         let app = Router::new()
             .route(
                 "/containerLogs/:namespace/:pod/:container",
@@ -163,9 +173,20 @@ pub async fn run_with_backend(
             .route(
                 "/configz",
                 get(|| async move { Json(kubelet_config_clone.as_ref().clone()) }),
-            );
-        let listener = tokio::net::TcpListener::bind(&metrics_addr).await.unwrap();
-        axum::serve(listener, app).await.unwrap();
+            )
+            .merge(streams.unwrap_or_default());
+        match serving_tls {
+            Some(tls) => {
+                axum_server::bind_rustls(metrics_addr.parse().unwrap(), tls.into())
+                    .serve(app.into_make_service())
+                    .await
+                    .unwrap();
+            }
+            None => {
+                let listener = tokio::net::TcpListener::bind(&metrics_addr).await.unwrap();
+                axum::serve(listener, app).await.unwrap();
+            }
+        }
     });
 
     k.run().await?;
