@@ -10,7 +10,6 @@ use rusternetes_common::observability::MetricsRegistry;
 use rusternetes_common::tls::TlsConfig;
 use rusternetes_storage::{Storage, StorageBackend, StorageConfig};
 use std::sync::Arc;
-use tracing::debug;
 use tracing::{info, warn, Level};
 
 #[derive(Parser, Debug)]
@@ -20,6 +19,12 @@ struct Args {
     /// Address to bind to
     #[arg(long, default_value = "0.0.0.0:6443")]
     bind_address: String,
+
+    /// IP address the `kubernetes` Service sends clients to. With several API
+    /// servers, the address of their load balancer. Default: the first one of
+    /// this host.
+    #[arg(long)]
+    advertise_address: Option<std::net::IpAddr>,
 
     /// Etcd endpoints (comma-separated)
     #[arg(long, default_value = "http://localhost:2379")]
@@ -202,7 +207,10 @@ async fn main() -> Result<()> {
             e
         );
     }
-    if let Err(e) = bootstrap::bootstrap_kubernetes_service(storage.clone(), api_port).await {
+    if let Err(e) =
+        bootstrap::bootstrap_kubernetes_service(storage.clone(), api_port, args.advertise_address)
+            .await
+    {
         warn!(
             "Failed to bootstrap kubernetes Service Endpoints: {}. Continuing anyway.",
             e
@@ -295,27 +303,9 @@ async fn main() -> Result<()> {
             .with_prometheus_client(prometheus_client),
     );
 
-    // Pre-allocate ClusterIPs from existing services to prevent collisions after restart
-    {
-        let existing_services: Vec<rusternetes_common::resources::Service> =
-            Storage::list(state.storage.as_ref(), "/registry/services/")
-                .await
-                .unwrap_or_default();
-        for svc in &existing_services {
-            if let Some(ref ip) = svc.spec.cluster_ip {
-                if ip != "None" && !ip.is_empty() {
-                    state.ip_allocator.mark_allocated(ip.clone());
-                    debug!(
-                        "Pre-allocated ClusterIP {} for existing service {}",
-                        ip, svc.metadata.name
-                    );
-                }
-            }
-        }
-        info!(
-            "Pre-allocated {} ClusterIPs from existing services",
-            existing_services.len()
-        );
+    // Keep the ClusterIPs of the stored Services
+    if let Err(e) = state.ip_allocator.sync(state.storage.as_ref()).await {
+        warn!("Could not read the ClusterIPs in use: {}", e);
     }
 
     // Build router
