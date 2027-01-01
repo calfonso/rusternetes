@@ -119,6 +119,7 @@ impl LocalPodRuntime for NodeCri {
                 stdout: true,
                 stderr: true,
                 tail: tail_lines.map_or_else(|| "all".into(), |n| n.to_string()),
+                follow: false,
             },
         );
 

@@ -565,6 +565,7 @@ async fn cri_lifecycle_over_unix_socket() {
                 stdout: true,
                 stderr: true,
                 tail: "all".into(),
+                follow: false,
             },
         )
         .map(|item| item.unwrap())
@@ -588,6 +589,7 @@ async fn cri_lifecycle_over_unix_socket() {
                 stdout: false,
                 stderr: true,
                 tail: "1".into(),
+                follow: false,
             },
         )
         .next()
@@ -670,6 +672,7 @@ async fn cri_lifecycle_over_unix_socket() {
                 stdout: true,
                 stderr: false,
                 tail: "1".into(),
+                follow: false,
             },
         )
         .collect()

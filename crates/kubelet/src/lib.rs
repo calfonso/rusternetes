@@ -173,15 +173,14 @@ pub async fn run_with_backend(
     Ok(())
 }
 
-/// `GET /containerLogs/{namespace}/{pod}/{container}[?tailLines=N]` — a
-/// container's output from this node's backend, so the API server can serve
+/// `GET /containerLogs/{namespace}/{pod}/{container}[?tailLines=N][&follow=true]`
+/// — a container's output from this node's backend, so the API server can serve
 /// `pods/log` for pods on any node.
 async fn container_logs(
     backend: Arc<dyn backend::ContainerBackend>,
     axum::extract::Path((namespace, pod, container)): axum::extract::Path<(String, String, String)>,
     axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>,
-) -> std::result::Result<String, (axum::http::StatusCode, String)> {
-    use futures::StreamExt;
+) -> std::result::Result<axum::body::Body, (axum::http::StatusCode, String)> {
     let name = rusternetes_common::resources::pod::pod_container_name(&namespace, &pod, &container);
     let opts = backend::LogsOptions {
         stdout: true,
@@ -190,14 +189,15 @@ async fn container_logs(
             .get("tailLines")
             .cloned()
             .unwrap_or_else(|| "all".to_string()),
+        follow: q.get("follow").is_some_and(|f| f == "true"),
     };
-    let mut out = String::new();
-    let mut stream = backend.logs(&name, opts);
-    while let Some(chunk) = stream.next().await {
-        match chunk {
-            Ok(c) => out.push_str(&c.to_string()),
-            Err(e) => return Err((axum::http::StatusCode::NOT_FOUND, e.to_string())),
-        }
+    // a followed log may be silent for long: a missing container is said first
+    if let Err(e) = backend.inspect_container(&name).await {
+        return Err((axum::http::StatusCode::NOT_FOUND, e.to_string()));
     }
-    Ok(out)
+    Ok(axum::body::Body::from_stream(async_stream::stream! {
+        for await chunk in backend.logs(&name, opts) {
+            yield chunk.map(backend::LogOutput::into_bytes);
+        }
+    }))
 }
