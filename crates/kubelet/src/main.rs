@@ -101,6 +101,10 @@ struct Args {
     /// Client private key file for mTLS authentication with the API server
     #[arg(long)]
     client_key_file: Option<String>,
+
+    /// The node's range of pod addresses, registered as `spec.podCIDR`
+    #[arg(long)]
+    pod_cidr: Option<String>,
 }
 
 fn main() -> Result<()> {
@@ -308,7 +312,8 @@ async fn run() -> Result<()> {
             args.pod_prefer_cluster_dns,
             token_requester,
         )
-        .await?,
+        .await?
+        .with_pod_cidr(args.pod_cidr),
     );
     kubelet.run().await?;
 

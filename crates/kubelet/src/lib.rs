@@ -34,6 +34,9 @@ pub struct KubeletConfig {
     pub ca_cert_file: Option<String>,
     pub client_cert_file: Option<String>,
     pub client_key_file: Option<String>,
+    /// The Node's `spec.podCIDR`, for network plugins that take the pod
+    /// addresses of a node from it.
+    pub pod_cidr: Option<String>,
 }
 
 impl Default for KubeletConfig {
@@ -53,6 +56,7 @@ impl Default for KubeletConfig {
             ca_cert_file: None,
             client_cert_file: None,
             client_key_file: None,
+            pod_cidr: None,
         }
     }
 }
@@ -149,7 +153,8 @@ pub async fn run_with_backend(
             config.pod_prefer_cluster_dns,
             token_requester,
         )
-        .await?,
+        .await?
+        .with_pod_cidr(config.pod_cidr),
     );
     let logs_backend = k.backend();
     tokio::spawn(async move {
