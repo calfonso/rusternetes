@@ -3311,6 +3311,111 @@ mod custom_resource_tests {
         serde_json::from_slice(&body).unwrap()
     }
 
+    /// Whether the write is let in. `/status` takes a merge patch.
+    async fn write(
+        state: &Arc<ApiServerState>,
+        user: &str,
+        group: &str,
+        method: Method,
+        path: &str,
+    ) -> bool {
+        let uri = format!("/apis/stable.example.com/v1/namespaces/default/crontabs{path}");
+        let name = path.trim_start_matches('/').split('/').next().unwrap();
+        let body = json!({
+            "apiVersion": "stable.example.com/v1",
+            "kind": "CronTab",
+            "metadata": {"name": if name.is_empty() { "w1.new" } else { name }, "namespace": "default"},
+            "spec": {"cronSpec": "1 * * * *"},
+            "status": {"active": 1}
+        });
+        let request = Request::builder()
+            .header("content-type", "application/merge-patch+json")
+            .body(Body::from(if method == Method::DELETE {
+                String::new()
+            } else {
+                body.to_string()
+            }))
+            .unwrap();
+        let mut auth = admin();
+        auth.user.username = user.to_string();
+        auth.user.groups = vec![group.to_string()];
+        custom_resource_fallback(
+            State(state.clone()),
+            Extension(auth),
+            uri.parse().unwrap(),
+            method,
+            request,
+        )
+        .await
+        .expect("handled")
+        .status()
+        .is_success()
+    }
+
+    #[tokio::test]
+    async fn a_policy_keeps_each_node_to_its_own_custom_resources() {
+        let state = state().await;
+        let mut crd = crd_json();
+        crd["spec"]["versions"][0]["subresources"] = json!({"status": {}});
+        let key = build_key("customresourcedefinitions", None, CRD);
+        state.storage.update(&key, &crd).await.unwrap();
+        for name in ["w1.a", "w2.a", "w1.b", "w2.b"] {
+            let object = json!({
+                "apiVersion": "stable.example.com/v1",
+                "kind": "CronTab",
+                "metadata": {"name": name, "namespace": "default"}
+            });
+            let key = build_key("stable_example_com_crontabs", Some("default"), name);
+            state.storage.create(&key, &object).await.unwrap();
+        }
+        let policy = json!({
+            "metadata": {"name": "own"},
+            "spec": {
+                "matchConstraints": {"resourceRules": [{
+                    "apiGroups": ["stable.example.com"], "apiVersions": ["v1"],
+                    "operations": ["CREATE", "UPDATE", "DELETE"],
+                    "resources": ["crontabs", "crontabs/status"]
+                }]},
+                "matchConditions": [{
+                    "name": "nodes", "expression": "'system:nodes' in request.userInfo.groups"
+                }],
+                "validations": [{
+                    "expression": "('system:node:' + request.name).startsWith(request.userInfo.username + '.')"
+                }]
+            }
+        });
+        let binding = json!({
+            "metadata": {"name": "own"},
+            "spec": {"policyName": "own", "validationActions": ["Deny"]}
+        });
+        for (resource, object) in [
+            ("validatingadmissionpolicies", policy),
+            ("validatingadmissionpolicybindings", binding),
+        ] {
+            let key = build_key(resource, None, "own");
+            state.storage.create(&key, &object).await.unwrap();
+        }
+
+        let node = |node: &str| format!("system:node:{node}");
+        for (method, path) in [
+            (Method::PATCH, "/w1.a"),
+            (Method::PATCH, "/w1.a/status"),
+            (Method::PUT, "/w1.a"),
+            (Method::PUT, "/w1.a/status"),
+            (Method::DELETE, "/w1.a"),
+        ] {
+            let what = format!("{method} {path}");
+            let other = write(&state, &node("w2"), "system:nodes", method.clone(), path).await;
+            assert!(!other, "{what} as w2");
+            let own = write(&state, &node("w1"), "system:nodes", method, path).await;
+            assert!(own, "{what} as w1");
+        }
+        assert!(!write(&state, &node("w2"), "system:nodes", Method::POST, "").await);
+        assert!(write(&state, &node("w1"), "system:nodes", Method::POST, "").await);
+        // The condition leaves everyone else alone.
+        assert!(write(&state, "jane", "developers", Method::DELETE, "/w1.b").await);
+    }
+
     #[tokio::test]
     async fn a_list_is_kind_list_in_its_group_version_and_honours_selectors() {
         let state = state().await;

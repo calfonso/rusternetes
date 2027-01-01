@@ -1959,6 +1959,19 @@ fn apply_json_pointer_remove(object: &mut Value, path: &str) -> Result<()> {
     Ok(())
 }
 
+/// Whether `resource` (`widgets`, `widgets/status`) is one a policy rule names:
+/// itself, `*`, `widgets/*`, `*/status` or `*/*`.
+fn resource_rule_matches(rule: &str, resource: &str) -> bool {
+    let Some((rule, rule_sub)) = rule.split_once('/') else {
+        return rule == resource || (rule == "*" && !resource.contains('/'));
+    };
+    let (resource, sub) = match resource.split_once('/') {
+        Some((resource, sub)) => (resource, Some(sub)),
+        None => (resource, None),
+    };
+    (rule == "*" || rule == resource) && (rule_sub == "*" || Some(rule_sub) == sub)
+}
+
 impl<S: Storage> AdmissionWebhookManager<S> {
     /// Run ValidatingAdmissionPolicy checks for an admission request.
     /// Evaluates CEL expressions from matching policies and rejects if any Deny action matches.
@@ -1967,18 +1980,8 @@ impl<S: Storage> AdmissionWebhookManager<S> {
     /// If provided, it is used for more accurate resource rule matching.
     /// `namespace` is the namespace of the object (for namespaced resources).
     /// `old_object` is the previous version (for UPDATE operations).
-    #[allow(dead_code)]
-    pub async fn run_validating_admission_policies(
-        &self,
-        operation: &Operation,
-        gvk: &GroupVersionKind,
-        object: Option<&Value>,
-    ) -> Result<()> {
-        self.run_validating_admission_policies_ext(operation, gvk, object, None, None, None)
-            .await
-    }
-
-    /// Extended VAP evaluation with resource name and namespace for precise matching.
+    /// `user` is who asks: `request.userInfo` in the expressions.
+    #[allow(clippy::too_many_arguments)]
     pub async fn run_validating_admission_policies_ext(
         &self,
         operation: &Operation,
@@ -1987,6 +1990,7 @@ impl<S: Storage> AdmissionWebhookManager<S> {
         old_object: Option<&Value>,
         resource: Option<&str>,
         namespace: Option<&str>,
+        user: &UserInfo,
     ) -> Result<()> {
         use rusternetes_common::CELEvaluator;
 
@@ -2061,8 +2065,7 @@ impl<S: Storage> AdmissionWebhookManager<S> {
                         });
                         let resource_match = resources.is_none_or(|res| {
                             res.iter().any(|r| {
-                                let rs = r.as_str().unwrap_or("");
-                                rs == "*" || rs == derived_resource
+                                resource_rule_matches(r.as_str().unwrap_or(""), &derived_resource)
                             })
                         });
                         let op_match = ops.is_none_or(|operations| {
@@ -2088,18 +2091,17 @@ impl<S: Storage> AdmissionWebhookManager<S> {
                     operation,
                     gvk,
                     namespace,
+                    user,
                     &mut evaluator,
                 )
-                .await;
+                .await?;
             if !match_conditions_pass {
                 continue;
             }
 
             // Build CEL context with object variable
             let mut context = rusternetes_common::CELContext::new();
-            if let Some(obj) = object {
-                let _ = context.add_json_variable("object", obj);
-            }
+            let _ = context.add_json_variable("object", object.unwrap_or(&Value::Null));
 
             // Add oldObject for UPDATE operations
             if let Some(old) = old_object {
@@ -2123,11 +2125,8 @@ impl<S: Storage> AdmissionWebhookManager<S> {
                     "resource": derived_resource,
                 },
                 "namespace": namespace.unwrap_or(""),
-                "name": object.and_then(|o| o.get("metadata")).and_then(|m| m.get("name")).and_then(|n| n.as_str()).unwrap_or(""),
-                "userInfo": {
-                    "username": "system:admin",
-                    "groups": ["system:masters", "system:authenticated"],
-                },
+                "name": object.or(old_object).and_then(|o| o.pointer("/metadata/name")).and_then(|n| n.as_str()).unwrap_or(""),
+                "userInfo": user,
             });
             let _ = context.add_json_variable("request", &request_val);
 
@@ -2452,9 +2451,10 @@ impl<S: Storage> AdmissionWebhookManager<S> {
                         current_obj,
                         old_object,
                         operation,
+                        user_info,
                         &mut evaluator,
                     )
-                    .await;
+                    .await?;
                 if !matched {
                     continue;
                 }
@@ -2530,9 +2530,10 @@ impl<S: Storage> AdmissionWebhookManager<S> {
                     current_obj,
                     old_object,
                     operation,
+                    user_info,
                     &mut evaluator,
                 )
-                .await;
+                .await?;
             if !matched {
                 continue;
             }
@@ -2586,8 +2587,9 @@ impl<S: Storage> AdmissionWebhookManager<S> {
         object: &Value,
         old_object: Option<&Value>,
         operation: &Operation,
+        user: &UserInfo,
         evaluator: &mut rusternetes_common::CELEvaluator,
-    ) -> bool {
+    ) -> Result<bool> {
         // Check policy.spec.matchConstraints and binding.spec.matchResources
         for constraint_opt in [
             policy.pointer("/spec/matchConstraints"),
@@ -2600,7 +2602,7 @@ impl<S: Storage> AdmissionWebhookManager<S> {
                 .match_resources_constraint(constraint, op_str, gvk, gvr, namespace, object)
                 .await
             {
-                return false;
+                return Ok(false);
             }
         }
 
@@ -2611,6 +2613,7 @@ impl<S: Storage> AdmissionWebhookManager<S> {
             operation,
             gvk,
             namespace,
+            user,
             evaluator,
         )
         .await
@@ -2941,15 +2944,16 @@ impl<S: Storage> AdmissionWebhookManager<S> {
         operation: &Operation,
         gvk: &GroupVersionKind,
         namespace: Option<&str>,
+        user: &UserInfo,
         evaluator: &mut rusternetes_common::CELEvaluator,
-    ) -> bool {
+    ) -> Result<bool> {
         let conditions = match policy
             .get("spec")
             .and_then(|s| s.get("matchConditions"))
             .and_then(|c| c.as_array())
         {
             Some(c) if !c.is_empty() => c,
-            _ => return true, // No conditions = always match
+            _ => return Ok(true), // No conditions = always match
         };
 
         let op_str = match operation {
@@ -2960,15 +2964,14 @@ impl<S: Storage> AdmissionWebhookManager<S> {
         };
 
         let mut context = rusternetes_common::CELContext::new();
-        if let Some(obj) = object {
-            let _ = context.add_json_variable("object", obj);
-        }
+        let _ = context.add_json_variable("object", object.unwrap_or(&Value::Null));
         if let Some(old) = old_object {
             let _ = context.add_json_variable("oldObject", old);
         } else {
             let _ = context.add_json_variable("oldObject", &serde_json::Value::Null);
         }
         let obj_name = object
+            .or(old_object)
             .and_then(|o| o.pointer("/metadata/name"))
             .and_then(|n| n.as_str())
             .unwrap_or("");
@@ -2981,6 +2984,7 @@ impl<S: Storage> AdmissionWebhookManager<S> {
             },
             "namespace": namespace.unwrap_or(""),
             "name": obj_name,
+            "userInfo": user,
         });
         let _ = context.add_json_variable("request", &request_val);
 
@@ -3012,6 +3016,9 @@ impl<S: Storage> AdmissionWebhookManager<S> {
             }
         }
 
+        // A condition that is false skips the policy, also when another one
+        // fails to evaluate. A failure alone is up to the failurePolicy.
+        let mut error = None;
         for cond in conditions {
             let expr = cond
                 .get("expression")
@@ -3022,11 +3029,23 @@ impl<S: Storage> AdmissionWebhookManager<S> {
             }
             match evaluator.evaluate(expr, &context) {
                 Ok(true) => { /* condition matched, continue */ }
-                Ok(false) => return false, // condition not met, skip this policy
-                Err(_) => return false,    // error evaluating = skip
+                Ok(false) => return Ok(false), // condition not met, skip this policy
+                Err(e) => error = Some(e),
             }
         }
-        true
+        let Some(error) = error else {
+            return Ok(true);
+        };
+        if policy.pointer("/spec/failurePolicy") == Some(&Value::from("Ignore")) {
+            return Ok(false);
+        }
+        Err(rusternetes_common::Error::InvalidResource(format!(
+            "admission policy {}: matchConditions: {error}",
+            policy
+                .pointer("/metadata/name")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+        )))
     }
 }
 
@@ -3693,6 +3712,38 @@ mod tests {
 
     // ===== ValidatingAdmissionPolicy Tests =====
 
+    fn test_user() -> UserInfo {
+        UserInfo {
+            username: "jane".to_string(),
+            uid: String::new(),
+            groups: vec!["developers".to_string()],
+        }
+    }
+
+    #[test]
+    fn a_policy_rule_names_resources_and_subresources() {
+        for (rule, resource, expected) in [
+            ("widgets", "widgets", true),
+            ("widgets", "widgets/status", false),
+            ("widgets/status", "widgets/status", true),
+            ("widgets/*", "widgets/status", true),
+            ("widgets/*", "widgets", true),
+            ("*", "widgets", true),
+            ("*", "widgets/status", false),
+            ("*/*", "widgets", true),
+            ("*/*", "widgets/status", true),
+            ("*/status", "widgets/status", true),
+            ("*/status", "widgets/scale", false),
+            ("gadgets/*", "widgets/status", false),
+        ] {
+            assert_eq!(
+                resource_rule_matches(rule, resource),
+                expected,
+                "{rule} {resource}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn test_vap_denies_configmap_creation() {
         let storage = Arc::new(MemoryStorage::new());
@@ -3769,6 +3820,7 @@ mod tests {
                 None,
                 Some("configmaps"),
                 Some("default"),
+                &test_user(),
             )
             .await;
 
@@ -3797,6 +3849,7 @@ mod tests {
                 None,
                 Some("configmaps"),
                 Some("default"),
+                &test_user(),
             )
             .await;
 
@@ -3879,6 +3932,7 @@ mod tests {
                 None,
                 Some("configmaps"),
                 Some("default"),
+                &test_user(),
             )
             .await;
         assert!(result.is_ok(), "Short name should be allowed");
@@ -3893,6 +3947,7 @@ mod tests {
                 None,
                 Some("configmaps"),
                 Some("default"),
+                &test_user(),
             )
             .await;
         assert!(result.is_err(), "Long name should be denied");
@@ -3948,6 +4003,7 @@ mod tests {
                 None,
                 Some("configmaps"),
                 Some("default"),
+                &test_user(),
             )
             .await;
         assert!(result.is_ok(), "Should pass because no binding exists");
@@ -4022,6 +4078,7 @@ mod tests {
                 None,
                 Some("configmaps"),
                 Some("default"),
+                &test_user(),
             )
             .await;
         assert!(
@@ -4100,6 +4157,7 @@ mod tests {
                 None,
                 Some("configmaps"),
                 Some("default"),
+                &test_user(),
             )
             .await;
         assert!(
@@ -4192,6 +4250,7 @@ mod tests {
                 None,
                 Some("deployments"),
                 Some("default"),
+                &test_user(),
             )
             .await;
         assert!(result.is_err(), "1-replica deployment should be denied");
@@ -4218,6 +4277,7 @@ mod tests {
                 None,
                 Some("deployments"),
                 Some("default"),
+                &test_user(),
             )
             .await;
         assert!(
@@ -4246,6 +4306,7 @@ mod tests {
                 None,
                 Some("replicasets"),
                 Some("default"),
+                &test_user(),
             )
             .await;
         assert!(
@@ -4347,6 +4408,7 @@ mod tests {
                 None,
                 Some("deployments"),
                 Some(ns_name),
+                &test_user(),
             )
             .await;
         assert!(result.is_err(), "1-replica deployment should be denied");
@@ -4373,6 +4435,7 @@ mod tests {
                 None,
                 Some("deployments"),
                 Some(ns_name),
+                &test_user(),
             )
             .await;
         assert!(
