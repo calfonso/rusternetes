@@ -3,7 +3,7 @@ use etcd_client::{Client, Compare, CompareOp, LeaseGrantOptions, TxnOp};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{Mutex, RwLock};
-use tokio::time::{interval, sleep};
+use tokio::time::{interval, sleep, Instant};
 use tracing::{debug, error, info, warn};
 
 /// Leader election state
@@ -51,6 +51,8 @@ pub struct LeaderElector {
     state: Arc<RwLock<LeaderState>>,
     lease_id: Arc<Mutex<Option<i64>>>,
     shutdown: Arc<RwLock<bool>>,
+    /// When the last successful renewal began
+    renewed_at: std::sync::Mutex<Option<Instant>>,
 }
 
 impl LeaderElector {
@@ -60,19 +62,25 @@ impl LeaderElector {
             .await
             .map_err(|e| Error::Storage(format!("Failed to connect to etcd: {}", e)))?;
 
+        Ok(Self::with_client(client, config))
+    }
+
+    /// Create a new LeaderElector on a client that is already connected
+    pub fn with_client(client: Client, config: LeaderElectionConfig) -> Self {
         info!(
             identity = %config.identity,
             lock_key = %config.lock_key,
             "Leader election client initialized"
         );
 
-        Ok(Self {
+        Self {
             client: Arc::new(Mutex::new(client)),
             config,
             state: Arc::new(RwLock::new(LeaderState::Unknown)),
             lease_id: Arc::new(Mutex::new(None)),
             shutdown: Arc::new(RwLock::new(false)),
-        })
+            renewed_at: std::sync::Mutex::new(None),
+        }
     }
 
     /// Get the current leader state
@@ -117,7 +125,7 @@ impl LeaderElector {
                 break;
             }
 
-            match self.attempt_leadership().await {
+            match self.renew_leadership().await {
                 Ok(true) => {
                     // We acquired or maintained leadership
                     self.run_as_leader().await?;
@@ -137,9 +145,41 @@ impl LeaderElector {
         Ok(())
     }
 
+    /// Wait until this instance, which was the leader, has to stop: another
+    /// one is the leader, or the lease was not renewed for two thirds of its
+    /// time. In the last third nobody else can have it yet.
+    pub async fn lost(&self) {
+        let deadline = Duration::from_secs(self.config.lease_duration) * 2 / 3;
+        loop {
+            let renewed_at = *self.renewed_at.lock().unwrap();
+            if self.get_state().await == LeaderState::Follower
+                || renewed_at.is_some_and(|at| at.elapsed() > deadline)
+            {
+                return;
+            }
+            sleep(Duration::from_millis(200)).await;
+        }
+    }
+
+    /// Attempt to acquire or keep leadership, for no longer than a renewal may take
+    async fn renew_leadership(&self) -> Result<bool> {
+        let began = Instant::now();
+        let limit = Duration::from_secs(self.config.renew_interval);
+        let leader = tokio::time::timeout(limit, self.attempt_leadership())
+            .await
+            .map_err(|_| Error::Storage("etcd did not answer in time".to_string()))??;
+        if leader {
+            *self.renewed_at.lock().unwrap() = Some(began);
+        }
+        Ok(leader)
+    }
+
     /// Attempt to acquire leadership
     async fn attempt_leadership(&self) -> Result<bool> {
         let mut client = self.client.lock().await;
+        if *self.shutdown.read().await {
+            return Ok(false);
+        }
 
         // Create or renew lease
         let lease_id = self.get_or_create_lease(&mut client).await?;
@@ -277,7 +317,7 @@ impl LeaderElector {
             }
 
             // Verify we're still the leader and renew lease
-            match self.attempt_leadership().await {
+            match self.renew_leadership().await {
                 Ok(true) => {
                     // Still the leader, continue
                     continue;
@@ -304,42 +344,24 @@ impl LeaderElector {
 
     /// Release leadership (called on shutdown)
     async fn release_leadership(&self) -> Result<()> {
+        let mut client = self.client.lock().await;
         if !self.is_leader().await {
             return Ok(());
         }
 
         info!(identity = %self.config.identity, "Releasing leadership");
 
-        let mut client = self.client.lock().await;
-
-        // Only delete if we're the current leader
-        let txn = etcd_client::Txn::new()
-            .when(vec![Compare::value(
-                self.config.lock_key.clone(),
-                CompareOp::Equal,
-                self.config.identity.as_bytes(),
-            )])
-            .and_then(vec![TxnOp::delete(self.config.lock_key.clone(), None)])
-            .or_else(vec![]);
-
-        let txn_resp = client
-            .txn(txn)
-            .await
-            .map_err(|e| Error::Storage(format!("Failed to release leadership: {}", e)))?;
-
-        if txn_resp.succeeded() {
+        // The lock is bound to the lease and goes with it: one write, because
+        // the other control plane nodes may stop too.
+        if let Some(lease_id) = self.lease_id.lock().await.take() {
+            client
+                .lease_revoke(lease_id)
+                .await
+                .map_err(|e| Error::Storage(format!("Failed to release leadership: {}", e)))?;
             info!("Successfully released leadership");
         }
 
-        // Revoke lease
-        if let Some(lease_id) = *self.lease_id.lock().await {
-            if let Err(e) = client.lease_revoke(lease_id).await {
-                warn!(error = %e, "Failed to revoke lease");
-            }
-        }
-
         *self.state.write().await = LeaderState::Unknown;
-        *self.lease_id.lock().await = None;
 
         Ok(())
     }
@@ -347,6 +369,21 @@ impl LeaderElector {
     /// Initiate shutdown
     pub async fn shutdown(&self) {
         *self.shutdown.write().await = true;
+    }
+
+    /// Leave the election now. A leader gives up the lock, so the next one
+    /// does not wait until the lease is over.
+    pub async fn leave(&self) -> Result<()> {
+        self.shutdown().await;
+        self.release_leadership().await
+    }
+
+    /// Wait until nobody holds the lock
+    pub async fn released(&self) -> Result<()> {
+        while self.get_leader().await?.is_some() {
+            sleep(Duration::from_millis(50)).await;
+        }
+        Ok(())
     }
 }
 

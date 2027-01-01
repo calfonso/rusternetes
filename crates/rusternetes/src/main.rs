@@ -10,12 +10,13 @@
 
 use anyhow::{ensure, Result};
 use clap::Parser;
+use rusternetes_common::leader_election::{LeaderElectionConfig, LeaderElector};
 use rusternetes_kubelet::backend::{CriBackend, RuntimeKind};
 use rusternetes_storage::{StorageBackend, StorageConfig};
 use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
-use tracing::{error, info, Level};
+use tracing::{error, info, warn, Level};
 
 mod backup;
 mod cri_api;
@@ -192,6 +193,12 @@ struct Args {
     #[arg(long)]
     serve_etcd: Option<String>,
 
+    /// Run the scheduler and the controller manager only while this process is
+    /// the leader of all that share the store. Needs --storage-backend etcd.
+    /// A process that loses the leadership ends, and has to be started again.
+    #[arg(long)]
+    leader_elect: bool,
+
     /// Components to run, comma-separated. A worker node runs only
     /// `kubelet` against a remote store (`--storage-backend etcd`).
     #[arg(
@@ -207,11 +214,60 @@ fn main() -> Result<()> {
     // Built by hand rather than with `#[tokio::main]` so the worker threads get
     // a stack large enough for the kubelet's pod sync path — see
     // `worker_stack_size`. Everything else matches what the macro expands to.
-    tokio::runtime::Builder::new_multi_thread()
+    let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .thread_stack_size(rusternetes_common::async_runtime::worker_stack_size())
-        .build()?
-        .block_on(run())
+        .build()?;
+    let result = runtime.block_on(run());
+    // Blocking tasks may still run: do not wait for them.
+    runtime.shutdown_timeout(Duration::from_secs(1));
+    result
+}
+
+/// Wait for Ctrl-C or SIGTERM, with which systemd stops a service.
+async fn stop_signal() -> std::io::Result<()> {
+    use tokio::signal::unix::{signal, SignalKind};
+    let mut terminate = signal(SignalKind::terminate())?;
+    tokio::select! {
+        result = tokio::signal::ctrl_c() => result,
+        _ = terminate.recv() => Ok(()),
+    }
+}
+
+/// Leave the leader election before this process ends. One that serves the
+/// store waits until the leader has left too: all may be stopped at once, and
+/// the leader needs the store to give up its lock.
+async fn leave_election(elector: &LeaderElector, serves_store: bool) {
+    let leave = async {
+        let leader = elector.is_leader().await;
+        elector.leave().await?;
+        if serves_store && !leader {
+            elector.released().await?;
+        }
+        anyhow::Ok(())
+    };
+    match tokio::time::timeout(Duration::from_secs(2), leave).await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => warn!("Leaving the leader election: {e:#}"),
+        Err(_) => warn!("Leaving the leader election took too long"),
+    }
+}
+
+/// Run `component` once this process is the leader. Without an elector it always is.
+async fn run_as_leader(elector: Option<Arc<LeaderElector>>, component: impl Future<Output = ()>) {
+    if let Some(elector) = elector {
+        while !elector.is_leader().await {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    }
+    component.await
+}
+
+async fn lost_leadership(elector: Option<Arc<LeaderElector>>) {
+    match elector {
+        Some(elector) => elector.lost().await,
+        None => std::future::pending().await,
+    }
 }
 
 async fn supervise_component<F>(name: &str, mut run: impl FnMut() -> F)
@@ -467,16 +523,35 @@ async fn run() -> Result<()> {
         tokio::time::sleep(tokio::time::Duration::from_secs(1)).await;
     }
 
+    // --- Leader election ---
+    let elector = if args.leader_elect && (on("scheduler") || on("controller-manager")) {
+        let StorageBackend::Etcd(etcd) = storage.as_ref() else {
+            anyhow::bail!("--leader-elect needs --storage-backend etcd");
+        };
+        let config = LeaderElectionConfig {
+            identity: format!("{}-{}", args.node_name, uuid::Uuid::new_v4()),
+            lock_key: "/rusternetes/control-plane/leader".to_string(),
+            ..Default::default()
+        };
+        let elector = Arc::new(LeaderElector::with_client(etcd.client(), config));
+        let run = elector.clone();
+        tokio::spawn(async move { run.run().await });
+        Some(elector)
+    } else {
+        None
+    };
+
     // --- Scheduler ---
     let sched_storage = storage.clone();
     let sched_interval = args.scheduler_interval;
     if on("scheduler") {
-        tokio::spawn(supervise_component("Scheduler", move || {
+        let run = supervise_component("Scheduler", move || {
             let sched_config = rusternetes_scheduler::SchedulerConfig {
                 interval: sched_interval,
             };
             rusternetes_scheduler::run(sched_storage.clone(), sched_config)
-        }));
+        });
+        tokio::spawn(run_as_leader(elector.clone(), run));
     }
 
     // --- Controller Manager ---
@@ -490,9 +565,10 @@ async fn run() -> Result<()> {
         extra_namespaced_resources: Vec::new(),
     };
     if on("controller-manager") {
-        tokio::spawn(supervise_component("Controller manager", move || {
+        let run = supervise_component("Controller manager", move || {
             rusternetes_controller_manager::run(cm_storage.clone(), cm_config.clone())
-        }));
+        });
+        tokio::spawn(run_as_leader(elector.clone(), run));
     }
 
     // --- Kubelet ---
@@ -566,7 +642,7 @@ async fn run() -> Result<()> {
 
     info!("All components started");
 
-    // The API server task blocks on its listener — wait for it or ctrl-c.
+    // The API server task blocks on its listener — wait for it or a signal to stop.
     // Without an API server (a worker node), wait for the worker CRI listener and kubelet.
     let main_task = async move {
         if let Some(api) = api_handle {
@@ -588,8 +664,17 @@ async fn run() -> Result<()> {
                 error!("Main component task panicked: {}", e);
             }
         }
-        _ = tokio::signal::ctrl_c() => {
+        () = run_as_leader(elector.clone(), lost_leadership(elector.clone())) => {
+            // The controllers cannot be stopped one by one, and another
+            // process starts its own in a few seconds.
+            error!("No longer the leader of the control plane, stopping rusternetes");
+            std::process::exit(1);
+        }
+        _ = stop_signal() => {
             info!("Received shutdown signal, stopping rusternetes");
+            if let Some(elector) = &elector {
+                leave_election(elector, args.serve_etcd.is_some()).await;
+            }
         }
     }
 

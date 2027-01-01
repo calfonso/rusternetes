@@ -28,3 +28,7 @@ tracing.workspace = true
 futures.workspace = true
 uuid.workspace = true
 chrono.workspace = true
+
+[dev-dependencies]
+tempfile = "3"
+tunnr-etcd = { version = "0.2", features = ["server"] }
