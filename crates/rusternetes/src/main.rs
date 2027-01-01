@@ -200,6 +200,12 @@ struct Args {
         default_value = "api-server,scheduler,controller-manager,kubelet,kube-proxy"
     )]
     components: Vec<String>,
+
+    /// Encrypt resources in the store, as kube-apiserver's flag of this name:
+    /// an EncryptionConfiguration (YAML or JSON) with `aesgcm` and `identity`
+    /// providers. For the etcd and redb backends.
+    #[arg(long)]
+    encryption_provider_config: Option<String>,
 }
 
 fn main() -> Result<()> {
@@ -286,7 +292,12 @@ async fn run() -> Result<()> {
             );
         }
     };
-    let storage = Arc::new(StorageBackend::new(storage_config).await?);
+    let mut backend = StorageBackend::new(storage_config).await?;
+    if let Some(path) = &args.encryption_provider_config {
+        let transformer = rusternetes_storage::EncryptionTransformer::from_file(path)?;
+        backend = backend.with_encryption(Arc::new(transformer))?;
+    }
+    let storage = Arc::new(backend);
 
     info!("Storage initialized, starting components...");
     let on = |c: &str| args.components.iter().any(|x| x == c);

@@ -258,131 +258,35 @@ Pod violates restricted security standard:
 
 ## Secrets Encryption at Rest
 
-Secrets (and other resources) can be encrypted at rest in etcd using multiple encryption providers.
-
-### Encryption Providers
-
-#### 1. AES-GCM (Recommended)
-
-**Algorithm**: AES-256-GCM (Galois/Counter Mode)
-
-**Features**:
-- 256-bit encryption
-- Authenticated encryption (AEAD)
-- Unique nonce per encryption
-- Production-ready
-
-**Key generation**:
-```bash
-# Generate a 256-bit key
-openssl rand -base64 32
-```
-
-**Example configuration**:
-```yaml
-kind: EncryptionConfig
-apiVersion: v1
-resources:
-  - resources:
-    - secrets
-    providers:
-    - aescbc:
-        keys:
-        - name: key1
-          secret: <base64-encoded-key>
-```
-
-#### 2. Identity
-
-**Purpose**: No encryption (passthrough)
-
-**Use case**: Testing, migration
-
-**Example**:
-```yaml
-kind: EncryptionConfig
-apiVersion: v1
-resources:
-  - resources:
-    - secrets
-    providers:
-    - identity: {}
-```
-
-#### 3. KMS (Framework)
-
-**Status**: Framework implemented, AWS KMS stub available
-
-**Future capabilities**:
-- Integration with AWS KMS
-- Automatic key rotation
-- Envelope encryption
-- Audit trail of key usage
-
-### Encryption Configuration
-
-Create an encryption configuration file:
+`rusternetes --encryption-provider-config <file>` encrypts resources in the etcd and redb
+backends. The file is the one of kube-apiserver:
 
 ```yaml
-# encryption-config.yaml
-kind: EncryptionConfig
-apiVersion: v1
+apiVersion: apiserver.config.k8s.io/v1
+kind: EncryptionConfiguration
 resources:
-  - resources:
-    - secrets
+  - resources: ["secrets"]
     providers:
-    # Try key1 first
-    - aescbc:
-        keys:
-        - name: key1
-          secret: K7XSxhxZZ7Y5QZ0ckZjW8qY4b2X+J5GvP9N2bXxYqT8=
-    # Then try key2 (for rotation)
-    - aescbc:
-        keys:
-        - name: key2
-          secret: dGVzdGtleWRhdGF0ZXN0a2V5ZGF0YXRlc3RrZXlkYQ==
-    # Finally, try identity (for migration from unencrypted)
-    - identity: {}
-
-  - resources:
-    - configmaps
-    providers:
-    - identity: {}  # Don't encrypt ConfigMaps
+      - aesgcm:
+          keys:
+            - name: key1
+              secret: <openssl rand -base64 32>
+      - identity: {}
 ```
+
+- The first provider encrypts what is written, and every provider is tried to read it.
+  `identity` reads what was stored before encryption was turned on.
+- `aesgcm` is AES-256-GCM. `aescbc`, `secretbox` and `kms` are refused.
+- Nonces are random: change the key after 200,000 writes at the latest, as Kubernetes advises.
+- Only the all-in-one binary has the flag. A kubelet that reads Secrets from etcd itself has
+  no key.
 
 ### Key Rotation
 
-To rotate encryption keys:
-
-1. Add new key to providers list (at the top)
-2. Restart API server
-3. Read and write all secrets to re-encrypt with new key:
-   ```bash
-   kubectl get secrets --all-namespaces -o json | \
-     kubectl replace -f -
-   ```
-4. Remove old key from configuration
-
-### Using Encryption in Code
-
-```rust
-use rusternetes_common::encryption::*;
-
-// Load encryption config
-let config_yaml = std::fs::read_to_string("encryption-config.yaml")?;
-let config: EncryptionConfig = serde_yaml::from_str(&config_yaml)?;
-
-// Create transformer
-let transformer = EncryptionTransformer::from_config(config)?;
-
-// Encrypt a secret
-let plaintext = b"my-secret-data";
-let ciphertext = transformer.encrypt_for_resource("secrets", plaintext)?;
-
-// Decrypt a secret
-let decrypted = transformer.decrypt_for_resource("secrets", &ciphertext)?;
-assert_eq!(plaintext, decrypted.as_slice());
-```
+1. Add the new key as the second one, and restart.
+2. Move it to the first place, and restart.
+3. Write every Secret again: `kubectl get secrets -A -o json | kubectl replace -f -`
+4. Remove the old key, and restart.
 
 ## Audit Logging
 

@@ -65,6 +65,9 @@ jobs:
         # `cargo test --doc` step if that changes.
         run: cargo nextest run --workspace --locked --no-fail-fast
 
+      - name: storage tests (redb)
+        run: cargo nextest run -p rusternetes-storage --features redb --locked --no-fail-fast
+
       - name: cargo clippy (informational, all targets)
         # Warnings are surfaced in the run log but do not fail CI yet —
         # the baseline has 30+ pre-existing warnings (deprecated rand
