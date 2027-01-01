@@ -52,6 +52,12 @@ struct Args {
     #[arg(long, default_value = "0.0.0.0:6443")]
     bind_address: String,
 
+    /// IP address the `kubernetes` Service sends clients to. With several API
+    /// servers, the address of their load balancer. Default: the first one of
+    /// this host.
+    #[arg(long)]
+    advertise_address: Option<std::net::IpAddr>,
+
     /// Node name for the embedded kubelet
     #[arg(long, default_value = "node-1")]
     node_name: String,
@@ -413,6 +419,7 @@ async fn run() -> Result<()> {
     let api_config = rusternetes_api_server::ApiServerConfig {
         local_pod_runtime,
         bind_address: args.bind_address.clone(),
+        advertise_address: args.advertise_address,
         tls: args.tls,
         tls_cert_file: args.tls_cert_file.clone(),
         tls_key_file: args.tls_key_file.clone(),

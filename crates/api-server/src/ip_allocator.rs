@@ -1,4 +1,6 @@
-use std::collections::HashSet;
+use rusternetes_common::{resources::Service, Result};
+use rusternetes_storage::Storage;
+use std::collections::{HashMap, HashSet};
 use std::net::Ipv4Addr;
 use std::sync::{Mutex, MutexGuard};
 
@@ -9,14 +11,16 @@ pub struct ClusterIPAllocator {
     base_ip: Ipv4Addr,
     /// Number of IPs available in the range
     pool_size: u32,
-    /// Currently allocated IPs
-    allocated: Mutex<HashSet<String>>,
+    /// Currently allocated IPs, and whether a stored Service was seen with it
+    allocated: Mutex<HashMap<String, bool>>,
+    /// One reader of the store at a time, so that an older list never comes last
+    syncing: tokio::sync::Mutex<()>,
 }
 
 impl ClusterIPAllocator {
     /// Lock the allocated-IP set, recovering from poison rather than panicking.
     /// A panic in another thread shouldn't lock out all future ClusterIP allocation.
-    fn lock_allocated(&self) -> MutexGuard<'_, HashSet<String>> {
+    fn lock_allocated(&self) -> MutexGuard<'_, HashMap<String, bool>> {
         self.allocated.lock().unwrap_or_else(|poisoned| {
             tracing::warn!("ip_allocator mutex poisoned, recovering");
             poisoned.into_inner()
@@ -42,7 +46,8 @@ impl ClusterIPAllocator {
         Self {
             base_ip: base,
             pool_size,
-            allocated: Mutex::new(HashSet::new()),
+            allocated: Mutex::new(HashMap::new()),
+            syncing: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -57,8 +62,8 @@ impl ClusterIPAllocator {
             let ip = self.offset_to_ip(i);
             let ip_str = ip.to_string();
 
-            if !allocated.contains(&ip_str) {
-                allocated.insert(ip_str.clone());
+            if !allocated.contains_key(&ip_str) {
+                allocated.insert(ip_str.clone(), false);
                 return Some(ip_str);
             }
         }
@@ -70,7 +75,7 @@ impl ClusterIPAllocator {
     pub fn allocate_specific(&self, ip: String) -> bool {
         let mut allocated = self.lock_allocated();
 
-        if allocated.contains(&ip) {
+        if allocated.contains_key(&ip) {
             return false;
         }
 
@@ -79,7 +84,7 @@ impl ClusterIPAllocator {
             return false;
         }
 
-        allocated.insert(ip);
+        allocated.insert(ip, false);
         true
     }
 
@@ -109,13 +114,21 @@ impl ClusterIPAllocator {
         Ipv4Addr::from(base_u32 + offset)
     }
 
-    /// Mark existing IPs as allocated (for recovery after restart)
-    #[allow(dead_code)]
-    pub fn mark_allocated(&self, ip: String) {
-        if self.is_in_range(&ip) {
-            let mut allocated = self.lock_allocated();
-            allocated.insert(ip);
-        }
+    /// Take over what the stored Services hold: another API server on the same
+    /// store may have allocated and released IPs. An IP allocated here stays
+    /// until its Service is stored.
+    pub async fn sync(&self, storage: &impl Storage) -> Result<()> {
+        let _syncing = self.syncing.lock().await;
+        let services: Vec<Service> = storage.list("/registry/services/").await?;
+        let stored: HashSet<String> = services
+            .into_iter()
+            .filter_map(|service| service.spec.cluster_ip)
+            .filter(|ip| self.is_in_range(ip))
+            .collect();
+        let mut allocated = self.lock_allocated();
+        allocated.retain(|ip, seen| !*seen || stored.contains(ip));
+        allocated.extend(stored.into_iter().map(|ip| (ip, true)));
+        Ok(())
     }
 
     /// Get statistics about IP allocation
@@ -215,5 +228,33 @@ mod tests {
         let (used, total) = allocator.stats();
         assert_eq!(used, 2);
         assert_eq!(total, 1048576);
+    }
+
+    fn service(name: &str, ip: &str) -> Service {
+        serde_json::from_value(serde_json::json!({
+            "apiVersion": "v1", "kind": "Service",
+            "metadata": {"name": name, "namespace": "default"},
+            "spec": {"clusterIP": ip, "ports": []}
+        }))
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn two_api_servers_on_one_store_give_different_ips() {
+        let storage = rusternetes_storage::MemoryStorage::new();
+        let (one, two) = (ClusterIPAllocator::new(), ClusterIPAllocator::new());
+        let first = one.allocate().unwrap();
+        let key = "/registry/services/default/a";
+        storage.create(key, &service("a", &first)).await.unwrap();
+
+        two.sync(&storage).await.unwrap();
+        let second = two.allocate().unwrap();
+        assert_ne!(first, second);
+
+        // `second` is not stored yet, and `first` is released by the other one.
+        storage.delete(key).await.unwrap();
+        two.sync(&storage).await.unwrap();
+        assert!(two.allocate_specific(first));
+        assert!(!two.allocate_specific(second));
     }
 }

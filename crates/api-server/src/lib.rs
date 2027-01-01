@@ -36,13 +36,16 @@ use rusternetes_storage::{Storage, StorageBackend};
 use state::ApiServerState;
 use std::path::PathBuf;
 use std::sync::Arc;
-use tracing::{debug, info, warn};
+use tracing::{info, warn};
 
 /// Configuration for the API server component.
 pub struct ApiServerConfig {
     pub extensions: extensions::ApiExtensions,
     pub local_pod_runtime: Option<Arc<dyn state::LocalPodRuntime>>,
     pub bind_address: String,
+    /// The address the `kubernetes` Service sends clients to. Without it, the
+    /// first address of this host.
+    pub advertise_address: Option<std::net::IpAddr>,
     pub jwt_secret: String,
     pub tls: bool,
     pub tls_cert_file: Option<String>,
@@ -67,6 +70,7 @@ impl Default for ApiServerConfig {
             extensions: Default::default(),
             local_pod_runtime: None,
             bind_address: "0.0.0.0:6443".to_string(),
+            advertise_address: None,
             jwt_secret: "rusternetes-secret-change-in-production".to_string(),
             tls: false,
             tls_cert_file: None,
@@ -146,7 +150,10 @@ pub async fn run(storage: Arc<StorageBackend>, config: ApiServerConfig) -> anyho
             e
         );
     }
-    if let Err(e) = bootstrap::bootstrap_kubernetes_service(storage.clone(), api_port).await {
+    if let Err(e) =
+        bootstrap::bootstrap_kubernetes_service(storage.clone(), api_port, config.advertise_address)
+            .await
+    {
         warn!(
             "Failed to bootstrap kubernetes Service Endpoints: {}. Continuing anyway.",
             e
@@ -233,27 +240,9 @@ pub async fn run(storage: Arc<StorageBackend>, config: ApiServerConfig) -> anyho
         .with_prometheus_client(prom_client),
     );
 
-    // Pre-allocate ClusterIPs
-    {
-        let existing_services: Vec<rusternetes_common::resources::Service> =
-            Storage::list(state.storage.as_ref(), "/registry/services/")
-                .await
-                .unwrap_or_default();
-        for svc in &existing_services {
-            if let Some(ref ip) = svc.spec.cluster_ip {
-                if ip != "None" && !ip.is_empty() {
-                    state.ip_allocator.mark_allocated(ip.clone());
-                    debug!(
-                        "Pre-allocated ClusterIP {} for existing service {}",
-                        ip, svc.metadata.name
-                    );
-                }
-            }
-        }
-        info!(
-            "Pre-allocated {} ClusterIPs from existing services",
-            existing_services.len()
-        );
+    // Keep the ClusterIPs of the stored Services
+    if let Err(e) = state.ip_allocator.sync(state.storage.as_ref()).await {
+        warn!("Could not read the ClusterIPs in use: {}", e);
     }
 
     let app = router::build_router(state, config.console_dir.as_deref());

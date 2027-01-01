@@ -205,6 +205,7 @@ pub async fn bootstrap_root_ca(storage: Arc<StorageBackend>, root_ca: Option<&st
 pub async fn bootstrap_kubernetes_service(
     storage: Arc<StorageBackend>,
     api_server_port: u16,
+    advertise_address: Option<std::net::IpAddr>,
 ) -> Result<()> {
     info!("Bootstrapping kubernetes Service and Endpoints");
 
@@ -212,7 +213,10 @@ pub async fn bootstrap_kubernetes_service(
     ensure_kubernetes_service(storage.as_ref(), api_server_port).await?;
 
     // Get the API server's IP address
-    let api_server_ip = get_api_server_ip().context("Failed to discover API server IP address")?;
+    let api_server_ip = match advertise_address {
+        Some(ip) => ip.to_string(),
+        None => get_api_server_ip().context("Failed to discover API server IP address")?,
+    };
 
     info!(
         "API server IP: {}, Port: {}",
@@ -508,6 +512,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_kubernetes_service_points_to_the_advertised_address() {
+        let storage = Arc::new(StorageBackend::new_memory());
+        for ip in ["192.0.2.1", "192.0.2.10"] {
+            bootstrap_kubernetes_service(storage.clone(), 6443, Some(ip.parse().unwrap()))
+                .await
+                .unwrap();
+            let endpoints: Endpoints = storage
+                .get("/registry/endpoints/default/kubernetes")
+                .await
+                .unwrap();
+            let addresses = endpoints.subsets[0].addresses.as_ref().unwrap();
+            assert_eq!(addresses.len(), 1);
+            assert_eq!(addresses[0].ip, ip);
+        }
+    }
+
+    #[tokio::test]
     async fn bootstrap_fails_when_another_service_holds_cluster_ip() {
         let storage = StorageBackend::new_memory();
         let mut other = Service::new(
@@ -533,14 +554,7 @@ mod tests {
         ensure_kubernetes_service(&storage, 6443).await.unwrap();
 
         let allocator = ClusterIPAllocator::new();
-        let services: Vec<Service> = storage.list("/registry/services/").await.unwrap();
-        for svc in &services {
-            if let Some(ref ip) = svc.spec.cluster_ip {
-                if ip != "None" && !ip.is_empty() {
-                    allocator.mark_allocated(ip.clone());
-                }
-            }
-        }
+        allocator.sync(&storage).await.unwrap();
 
         assert_eq!(allocator.allocate().as_deref(), Some("10.96.0.2"));
     }

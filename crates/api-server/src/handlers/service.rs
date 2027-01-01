@@ -176,6 +176,9 @@ pub async fn create(
         ) {
             // If ClusterIP is not specified, allocate one
             // "None" means headless service - don't allocate
+            if service.spec.cluster_ip.as_deref() != Some("None") {
+                state.ip_allocator.sync(state.storage.as_ref()).await?;
+            }
             if service.spec.cluster_ip.as_deref() == Some("None") {
                 // Headless service — keep ClusterIP as "None", no allocation
             } else if service.spec.cluster_ip.is_none()
@@ -463,6 +466,7 @@ pub async fn update(
             .as_ref()
             .is_none_or(|ip| ip.is_empty());
         if needs_ip {
+            state.ip_allocator.sync(state.storage.as_ref()).await?;
             if let Some(ip) = state.ip_allocator.allocate() {
                 service.spec.cluster_ip = Some(ip.clone());
                 service.spec.cluster_ips = Some(vec![ip]);
@@ -792,6 +796,7 @@ pub async fn patch(
             .as_ref()
             .is_none_or(|ip| ip.is_empty());
         if needs_ip {
+            state.ip_allocator.sync(state.storage.as_ref()).await?;
             if let Some(ip) = state.ip_allocator.allocate() {
                 service.spec.cluster_ip = Some(ip.clone());
                 service.spec.cluster_ips = Some(vec![ip]);
