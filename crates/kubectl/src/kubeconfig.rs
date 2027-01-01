@@ -1,4 +1,4 @@
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
@@ -105,6 +105,14 @@ pub struct EnvVar {
     pub value: String,
 }
 
+/// A cluster CA, a client certificate and its key, each in PEM.
+#[derive(Default)]
+pub struct TlsPem {
+    pub ca: Option<Vec<u8>>,
+    pub cert: Option<Vec<u8>>,
+    pub key: Option<Vec<u8>>,
+}
+
 impl KubeConfig {
     /// Load kubeconfig from the default location or KUBECONFIG environment variable
     pub fn load_default() -> Result<Self> {
@@ -198,6 +206,37 @@ impl KubeConfig {
         Ok(user.token.clone())
     }
 
+    /// The current context's cluster CA, client certificate and client key, in
+    /// PEM. What the kubeconfig does not name is `None`.
+    pub fn get_tls_pem(&self) -> Result<TlsPem> {
+        use base64::Engine as _;
+        let pick = |data: &Option<String>, file: &Option<String>| -> Result<Option<Vec<u8>>> {
+            if let Some(d) = data {
+                return Ok(Some(
+                    base64::engine::general_purpose::STANDARD.decode(d.trim())?,
+                ));
+            }
+            file.as_ref()
+                .map(|f| std::fs::read(f).with_context(|| format!("unable to read {f}")))
+                .transpose()
+        };
+        let Ok(context) = self.get_current_context() else {
+            return Ok(TlsPem::default());
+        };
+        let ca = match self.get_cluster(context) {
+            Ok(c) => pick(&c.certificate_authority_data, &c.certificate_authority)?,
+            Err(_) => None,
+        };
+        let (cert, key) = match self.get_user(context) {
+            Ok(u) => (
+                pick(&u.client_certificate_data, &u.client_certificate)?,
+                pick(&u.client_key_data, &u.client_key)?,
+            ),
+            Err(_) => (None, None),
+        };
+        Ok(TlsPem { ca, cert, key })
+    }
+
     /// Get client certificate data if available (base64 encoded)
     #[allow(dead_code)]
     pub fn get_client_cert_data(&self) -> Result<Option<String>> {
@@ -248,5 +287,31 @@ users:
         assert_eq!(config.contexts.len(), 1);
         assert_eq!(config.clusters.len(), 1);
         assert_eq!(config.users.len(), 1);
+    }
+
+    #[test]
+    fn tls_files_and_data_are_read_and_a_missing_context_has_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let ca = dir.path().join("ca.crt");
+        std::fs::write(&ca, "the CA").unwrap();
+        let mut config: KubeConfig = serde_yaml::from_str(&format!(
+            r#"
+apiVersion: v1
+kind: Config
+current-context: c
+contexts: [{{name: c, context: {{cluster: c, user: u}}}}]
+clusters: [{{name: c, cluster: {{server: "https://c", certificate-authority: "{}"}}}}]
+users: [{{name: u, user: {{client-certificate-data: Y2VydA==, client-key-data: a2V5}}}}]
+"#,
+            ca.display()
+        ))
+        .unwrap();
+        let tls = config.get_tls_pem().unwrap();
+        assert_eq!(tls.ca.unwrap(), b"the CA");
+        assert_eq!(tls.cert.unwrap(), b"cert");
+        assert_eq!(tls.key.unwrap(), b"key");
+
+        config.current_context = "other".into();
+        assert!(config.get_tls_pem().unwrap().ca.is_none());
     }
 }

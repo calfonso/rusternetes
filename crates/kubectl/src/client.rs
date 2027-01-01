@@ -1,3 +1,4 @@
+use crate::kubeconfig::TlsPem;
 use anyhow::{Context, Result};
 use reqwest::{Client, StatusCode};
 use serde::de::DeserializeOwned;
@@ -18,6 +19,9 @@ pub struct ApiClient {
     base_url: String,
     client: Client,
     token: Option<String>,
+    /// rustls for WebSocket streams (exec, attach, port-forward): the same
+    /// trust and client certificate as `client`.
+    ws_tls: std::sync::Arc<rustls::ClientConfig>,
 }
 
 #[derive(Debug)]
@@ -38,24 +42,48 @@ impl std::fmt::Display for GetError {
 impl std::error::Error for GetError {}
 
 impl ApiClient {
+    #[allow(dead_code)] // tests and library-style callers
     pub fn new(
         base_url: &str,
         insecure_skip_tls_verify: bool,
         token: Option<String>,
     ) -> Result<Self> {
-        let client = if insecure_skip_tls_verify {
-            Client::builder()
-                .danger_accept_invalid_certs(true)
-                .build()
-                .context("Failed to build HTTP client")?
-        } else {
-            Client::new()
-        };
+        Self::with_tls(base_url, insecure_skip_tls_verify, token, TlsPem::default())
+    }
 
+    /// Like [`Self::new`], trusting the CA of `tls` and presenting its client
+    /// certificate.
+    pub fn with_tls(
+        base_url: &str,
+        insecure_skip_tls_verify: bool,
+        token: Option<String>,
+        tls: TlsPem,
+    ) -> Result<Self> {
+        let ws_tls = std::sync::Arc::new(crate::websocket::rustls_config(
+            insecure_skip_tls_verify,
+            tls.ca.as_deref(),
+            tls.cert.as_deref(),
+            tls.key.as_deref(),
+        )?);
+        let mut b = Client::builder()
+            .use_rustls_tls()
+            .danger_accept_invalid_certs(insecure_skip_tls_verify);
+        if let Some(ca) = tls.ca {
+            b = b.add_root_certificate(
+                reqwest::Certificate::from_pem(&ca).context("certificate-authority")?,
+            );
+        }
+        if let (Some(cert), Some(key)) = (tls.cert, tls.key) {
+            let mut pem = cert;
+            pem.push(b'\n');
+            pem.extend_from_slice(&key);
+            b = b.identity(reqwest::Identity::from_pem(&pem).context("client certificate / key")?);
+        }
         Ok(Self {
             base_url: base_url.to_string(),
-            client,
+            client: b.build().context("Failed to build HTTP client")?,
             token,
+            ws_tls,
         })
     }
 
@@ -312,15 +340,29 @@ impl ApiClient {
             anyhow::bail!("Invalid base URL: {}", self.base_url);
         };
 
-        let mut url = format!("{}{}", ws_base, path);
+        Ok(format!("{}{}", ws_base, path))
+    }
 
-        // Add token as query parameter if present (WebSocket doesn't support headers)
-        if let Some(ref token) = self.token {
-            let separator = if url.contains('?') { "&" } else { "?" };
-            url.push_str(&format!("{}token={}", separator, token));
-        }
+    /// Open a WebSocket to `path` offering `protocols`, over the same TLS
+    /// identity and bearer token as the REST calls.
+    pub async fn ws_connect(
+        &self,
+        path: &str,
+        protocols: &[&str],
+    ) -> Result<crate::websocket::WsStream> {
+        let url = self.get_ws_url(path)?;
+        crate::websocket::connect(
+            &url,
+            protocols,
+            self.token.as_deref(),
+            Some(self.ws_tls.clone()),
+        )
+        .await
+    }
 
-        Ok(url)
+    /// The rustls configuration WebSocket streams use.
+    pub fn ws_tls(&self) -> std::sync::Arc<rustls::ClientConfig> {
+        self.ws_tls.clone()
     }
 
     pub fn get_base_url(&self) -> &str {
