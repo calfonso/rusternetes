@@ -158,6 +158,7 @@ pub async fn create(
             None,
             Some("deployments"),
             Some(&namespace),
+            &user_info,
         )
         .await?;
 
@@ -366,6 +367,7 @@ pub async fn update(
             Some(&old_value),
             Some("deployments"),
             Some(&namespace),
+            &user_info,
         )
         .await?;
 

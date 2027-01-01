@@ -126,6 +126,16 @@ pub struct UserInfo {
     pub groups: Vec<String>,
 }
 
+impl From<&crate::auth::UserInfo> for UserInfo {
+    fn from(user: &crate::auth::UserInfo) -> Self {
+        Self {
+            username: user.username.clone(),
+            uid: user.uid.clone(),
+            groups: user.groups.clone(),
+        }
+    }
+}
+
 /// Trait for all admission controllers
 #[async_trait]
 pub trait AdmissionController: Send + Sync {

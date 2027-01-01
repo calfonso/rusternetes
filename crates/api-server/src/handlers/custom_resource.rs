@@ -12,6 +12,7 @@ use axum::{
     Extension, Json,
 };
 use rusternetes_common::{
+    admission::Operation,
     authz::{Decision, RequestAttributes},
     resources::{CustomResource, CustomResourceDefinition},
     schema_validation::SchemaValidator,
@@ -268,6 +269,17 @@ pub async fn create_custom_resource(
             )));
         }
     }
+
+    check_policies(
+        &state,
+        &auth_ctx.user,
+        Operation::Create,
+        (&crd, &version, &plural),
+        namespace.as_deref(),
+        Some(&cr),
+        None,
+    )
+    .await?;
 
     // K8s structural pruning: remove unknown fields from the CR based on
     // the CRD schema, unless x-kubernetes-preserve-unknown-fields is set.
@@ -982,12 +994,23 @@ pub async fn update_custom_resource(
 
     let cr_is_dry_run = crate::handlers::dryrun::is_dry_run(&params);
 
+    let resource_type = format!("{}_{}", group.replace('.', "_"), plural);
+    let key = build_key(&resource_type, namespace.as_deref(), &name);
+    let old = crate::conversion::convert_custom_resources_with_storage(
+        &crd,
+        vec![state.storage.get(&key).await?],
+        &version,
+        &state.storage,
+    )
+    .await?
+    .remove(0);
+
     // Run validating webhooks for UPDATE operations.
     // K8s runs webhooks on all mutating operations (CREATE, UPDATE, DELETE),
     // and webhooks fire even for dry-run requests so deny decisions are honored.
     {
         use rusternetes_common::admission::{
-            AdmissionResponse, GroupVersionKind, GroupVersionResource, Operation,
+            AdmissionResponse, GroupVersionKind, GroupVersionResource,
         };
         let gvk = GroupVersionKind {
             group: group.clone(),
@@ -999,11 +1022,7 @@ pub async fn update_custom_resource(
             version: version.clone(),
             resource: plural.clone(),
         };
-        let user_info = rusternetes_common::admission::UserInfo {
-            username: "admin".to_string(),
-            uid: "system:admin".to_string(),
-            groups: vec!["system:masters".to_string()],
-        };
+        let user_info = (&attrs.user).into();
         let cr_value = serde_json::to_value(&cr).ok();
         if let AdmissionResponse::Deny(reason) = state
             .webhook_manager
@@ -1014,7 +1033,7 @@ pub async fn update_custom_resource(
                 namespace.as_deref(),
                 &name,
                 cr_value,
-                None,
+                serde_json::to_value(&old).ok(),
                 &user_info,
                 cr_is_dry_run,
             )
@@ -1023,6 +1042,17 @@ pub async fn update_custom_resource(
             return Err(rusternetes_common::Error::Forbidden(reason));
         }
     }
+
+    check_policies(
+        &state,
+        &attrs.user,
+        Operation::Update,
+        (&crd, &version, &plural),
+        namespace.as_deref(),
+        Some(&cr),
+        Some(&old),
+    )
+    .await?;
 
     prune_custom_resource(&crd, &version, &mut cr);
 
@@ -1061,14 +1091,6 @@ pub async fn update_custom_resource(
         apply_schema_defaults(&crd, &version, &mut response_cr);
         return Ok(Json(response_cr));
     }
-
-    // Build storage key
-    let resource_type = format!("{}_{}", group.replace('.', "_"), plural);
-    let key = if let Some(ref ns) = namespace {
-        build_key(&resource_type, Some(ns), &name)
-    } else {
-        build_key(&resource_type, None, &name)
-    };
 
     let updated = state.storage.update(&key, &stored_cr).await?;
     let mut response_cr = crate::conversion::convert_custom_resources_with_storage(
@@ -1376,6 +1398,34 @@ pub async fn patch_custom_resource(
     patched.metadata.name = name.clone();
     patched.api_version = format!("{}/{}", group, version);
     patched.kind = crd.spec.names.kind.clone();
+    let old = match current_result.as_ref() {
+        Ok(current) => Some(
+            crate::conversion::convert_custom_resources_with_storage(
+                &crd,
+                vec![current.clone()],
+                &version,
+                &state.storage,
+            )
+            .await?
+            .remove(0),
+        ),
+        Err(_) => None,
+    };
+    check_policies(
+        &state,
+        &attrs.user,
+        if old.is_some() {
+            Operation::Update
+        } else {
+            Operation::Create
+        },
+        (&crd, &version, &plural),
+        namespace.as_deref(),
+        Some(&patched),
+        old.as_ref(),
+    )
+    .await?;
+
     prune_custom_resource(&crd, &version, &mut patched);
 
     let storage_version = crd
@@ -1526,7 +1576,18 @@ pub async fn patch_custom_resource_status(
     let patched_status = status_after_patch(&current, &patch_value, patch_type)?;
 
     // Update only the status field
+    let old = current.clone();
     current.status = patched_status;
+    check_policies(
+        &state,
+        &attrs.user,
+        Operation::Update,
+        (&crd, &version, &format!("{plural}/status")),
+        namespace.as_deref(),
+        Some(&current),
+        Some(&old),
+    )
+    .await?;
 
     // Save the updated resource
     let updated = state.storage.update(&key, &current).await?;
@@ -1654,6 +1715,17 @@ pub async fn delete_custom_resource(
         }
     }
 
+    check_policies(
+        &state,
+        &attrs.user,
+        Operation::Delete,
+        (&crd, &version, &plural),
+        namespace.as_deref(),
+        None,
+        Some(&cr),
+    )
+    .await?;
+
     // Check for dry-run
     if crate::handlers::dryrun::is_dry_run(&params) {
         info!(
@@ -1674,6 +1746,37 @@ pub async fn delete_custom_resource(
     } else {
         Ok(Json(cr))
     }
+}
+
+/// The ValidatingAdmissionPolicies for a write of a custom resource by `user`.
+async fn check_policies(
+    state: &ApiServerState,
+    user: &rusternetes_common::auth::UserInfo,
+    operation: Operation,
+    (crd, version, resource): (&CustomResourceDefinition, &str, &str),
+    namespace: Option<&str>,
+    object: Option<&CustomResource>,
+    old_object: Option<&CustomResource>,
+) -> Result<()> {
+    let kind = rusternetes_common::admission::GroupVersionKind {
+        group: crd.spec.group.clone(),
+        version: version.to_string(),
+        kind: crd.spec.names.kind.clone(),
+    };
+    let object = object.and_then(|o| serde_json::to_value(o).ok());
+    let old_object = old_object.and_then(|o| serde_json::to_value(o).ok());
+    state
+        .webhook_manager
+        .run_validating_admission_policies_ext(
+            &operation,
+            &kind,
+            object.as_ref(),
+            old_object.as_ref(),
+            Some(resource),
+            namespace,
+            &user.into(),
+        )
+        .await
 }
 
 /// Helper to get CRD from storage
@@ -2063,7 +2166,18 @@ pub async fn update_custom_resource_status(
     let mut cr: CustomResource = state.storage.get(&key).await?;
 
     // Update only the status field (optimistic concurrency control)
+    let old = cr.clone();
     cr.status = status_from_object(&object);
+    check_policies(
+        &state,
+        &attrs.user,
+        Operation::Update,
+        (&crd, &version, &format!("{plural}/status")),
+        namespace.as_deref(),
+        Some(&cr),
+        Some(&old),
+    )
+    .await?;
 
     // Save the updated resource
     let updated = state.storage.update(&key, &cr).await?;

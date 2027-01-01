@@ -543,6 +543,7 @@ pub async fn create(
             None,
             Some("pods"),
             Some(&namespace),
+            &user_info,
         )
         .await?;
 
