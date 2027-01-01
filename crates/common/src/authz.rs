@@ -282,7 +282,7 @@ impl<S: AuthzStorage> RBACAuthorizer<S> {
 
         // Check resource
         if let Some(ref resources) = rule.resources {
-            if !resources.contains(&attrs.resource) && !resources.contains(&"*".to_string()) {
+            if !resources.iter().any(|r| resource_matches(r, attrs)) {
                 return false;
             }
         }
@@ -297,6 +297,25 @@ impl<S: AuthzStorage> RBACAuthorizer<S> {
         }
 
         true
+    }
+}
+
+/// Whether `resource` of a rule covers the request. A subresource has to be
+/// named: `pods` does not cover `pods/exec`, `pods/exec` and `*/exec` do.
+fn resource_matches(resource: &str, attrs: &RequestAttributes) -> bool {
+    // the handlers put it in `subresource` or in `resource` itself
+    let (name, sub) = match &attrs.subresource {
+        Some(sub) => (attrs.resource.as_str(), Some(sub.as_str())),
+        None => match attrs.resource.split_once('/') {
+            Some((name, sub)) => (name, Some(sub)),
+            None => (attrs.resource.as_str(), None),
+        },
+    };
+    match resource.split_once('/') {
+        Some((rule_name, rule_sub)) => {
+            Some(rule_sub) == sub && (rule_name == "*" || rule_name == name)
+        }
+        None => resource == "*" || (sub.is_none() && resource == name),
     }
 }
 
@@ -838,6 +857,24 @@ impl Authorizer for WebhookAuthorizer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_subresource_has_to_be_named() {
+        let attrs = |resource: &str| RequestAttributes::new(user("u", &[]), "create", resource);
+        let exec = attrs("pods").with_subresource("exec");
+        for rule in ["pods/exec", "*/exec", "*"] {
+            assert!(resource_matches(rule, &exec), "{rule}");
+        }
+        for rule in ["pods", "pods/log", "*/log", "services/exec"] {
+            assert!(!resource_matches(rule, &exec), "{rule}");
+        }
+        assert!(resource_matches("pods", &attrs("pods")));
+        assert!(!resource_matches("pods/exec", &attrs("pods")));
+
+        let token = attrs("serviceaccounts/token");
+        assert!(resource_matches("serviceaccounts/token", &token));
+        assert!(!resource_matches("serviceaccounts", &token));
+    }
 
     #[test]
     fn test_policy_rule_matching() {
