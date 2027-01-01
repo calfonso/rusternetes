@@ -103,7 +103,6 @@ struct StoredProcess {
 struct Inner {
     cfg: YoukiConfig,
     images: ImageStore,
-    http: reqwest::Client,
 }
 
 /// [`ContainerBackend`] running containers with libcontainer, no daemon.
@@ -127,9 +126,6 @@ impl YoukiBackend {
             inner: Arc::new(Inner {
                 images: ImageStore::new(cfg.root.clone()),
                 cfg,
-                http: reqwest::Client::builder()
-                    .user_agent("rusternetes-kubelet")
-                    .build()?,
             }),
         })
     }
@@ -721,7 +717,7 @@ impl ContainerBackend for YoukiBackend {
                     ..Default::default()
                 }));
             };
-            if let Err(e) = inner.images.pull(&inner.http, &image, &mut progress).await {
+            if let Err(e) = inner.images.pull(&image, &mut progress).await {
                 let _ = tx.unbounded_send(Ok(PullProgress {
                     error: Some(format!("{:#}", e)),
                     ..Default::default()
