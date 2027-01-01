@@ -13,9 +13,10 @@ use tracing::{debug, error, info, warn};
 /// Responsibilities:
 /// 1. Monitor node heartbeats (via status updates)
 /// 2. Mark nodes as NotReady when heartbeats are missed
-/// 3. Evict pods from failed nodes
-/// 4. Manage node taints based on conditions
-/// 5. Update node status
+/// 3. Mark the pods of a NotReady node as not ready
+/// 4. Evict pods from failed nodes
+/// 5. Manage node taints based on conditions
+/// 6. Update node status
 const NODE_MONITOR_GRACE_PERIOD_SECONDS: i64 = 40;
 const POD_EVICTION_TIMEOUT_SECONDS: i64 = 300; // 5 minutes
 const NODE_STARTUP_GRACE_PERIOD_SECS: u64 = 60;
@@ -209,13 +210,21 @@ impl<S: Storage + 'static> NodeController<S> {
             self.remove_not_ready_taint(node).await?;
         }
 
+        // The kubelet can no longer say that its pods are not ready, so it is done here.
+        // An error must not hold up the eviction below; it is returned afterwards, for a retry.
+        let marked = if is_ready {
+            Ok(())
+        } else {
+            self.mark_pods_not_ready(node_name).await
+        };
+
         // Evict pods from nodes that have been NotReady for too long
         if !is_ready && self.should_evict_pods(node) {
             info!("Evicting pods from NotReady node {}", node_name);
             self.evict_pods_from_node(node_name).await?;
         }
 
-        Ok(())
+        marked
     }
 
     /// Check if a node is ready based on its last heartbeat
@@ -481,24 +490,63 @@ impl<S: Storage + 'static> NodeController<S> {
         Ok(())
     }
 
+    /// The pods that are bound to a node, in all namespaces
+    async fn pods_on_node(&self, node_name: &str) -> Result<Vec<Pod>> {
+        let mut pods: Vec<Pod> = self.storage.list("/registry/pods/").await?;
+        pods.retain(|pod| {
+            pod.spec.as_ref().and_then(|s| s.node_name.as_deref()) == Some(node_name)
+        });
+        Ok(pods)
+    }
+
+    /// Set the Ready condition of every pod on a NotReady node to False, so that Services stop
+    /// sending traffic to them. The kubelet sets it back to True when the node returns.
+    ///
+    /// K8s ref: pkg/controller/util/node/controller_utils.go, MarkPodsNotReady
+    async fn mark_pods_not_ready(&self, node_name: &str) -> Result<()> {
+        let mut failed = 0;
+        for mut pod in self.pods_on_node(node_name).await? {
+            let Some(ready) = pod
+                .status
+                .as_mut()
+                .and_then(|s| s.conditions.as_mut())
+                .and_then(|c| c.iter_mut().find(|c| c.condition_type == "Ready"))
+                .filter(|c| c.status == "True")
+            else {
+                continue;
+            };
+            ready.status = "False".to_string();
+            ready.last_transition_time = Some(Utc::now());
+
+            let namespace = pod.metadata.namespace.as_deref();
+            let pod_name = &pod.metadata.name;
+            let pod_key = build_key("pods", namespace, pod_name);
+            match self.storage.update(&pod_key, &pod).await {
+                Ok(_) => info!(
+                    "Marked pod {}/{} not ready: node {} is NotReady",
+                    namespace.unwrap_or_default(),
+                    pod_name,
+                    node_name
+                ),
+                Err(rusternetes_common::Error::NotFound(_)) => {}
+                Err(e) => {
+                    warn!("Failed to mark pod {} not ready: {}", pod_name, e);
+                    failed += 1;
+                }
+            }
+        }
+        anyhow::ensure!(
+            failed == 0,
+            "{failed} pods on node {node_name} are not marked not ready"
+        );
+        Ok(())
+    }
+
     /// Evict all pods from a failed node
     async fn evict_pods_from_node(&self, node_name: &str) -> Result<()> {
         info!("Evicting pods from node {}", node_name);
 
-        // List all pods across all namespaces
-        let pods: Vec<Pod> = self.storage.list("/registry/pods/").await?;
-
-        // Filter pods running on this node
-        let pods_on_node: Vec<&Pod> = pods
-            .iter()
-            .filter(|pod| {
-                pod.spec
-                    .as_ref()
-                    .and_then(|s| s.node_name.as_ref())
-                    .map(|n| n == node_name)
-                    .unwrap_or(false)
-            })
-            .collect();
+        let pods_on_node = self.pods_on_node(node_name).await?;
 
         info!("Found {} pods on node {}", pods_on_node.len(), node_name);
 
