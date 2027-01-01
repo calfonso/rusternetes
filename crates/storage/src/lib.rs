@@ -2,7 +2,10 @@ use async_trait::async_trait;
 use rusternetes_common::authz::AuthzStorage;
 use rusternetes_common::{Error, Result};
 use serde::{de::DeserializeOwned, Serialize};
+use std::borrow::Cow;
 use std::{future::Future, sync::Arc, time::Duration};
+
+pub use rusternetes_common::encryption::EncryptionTransformer;
 
 pub mod concurrency;
 pub mod etcd;
@@ -218,6 +221,27 @@ impl StorageBackend {
     pub fn new_memory() -> Self {
         StorageBackend::Memory(Arc::new(MemoryStorage::new()))
     }
+
+    /// Encrypt values at rest (`--encryption-provider-config`): written
+    /// encrypted by the transformer's resources, read back through it. Only
+    /// the etcd and redb backends store encrypted values; the others refuse
+    /// rather than keep the values in plaintext.
+    pub fn with_encryption(self, t: Arc<EncryptionTransformer>) -> Result<Self> {
+        match self {
+            StorageBackend::Etcd(mut s) => {
+                s.set_encryption(t);
+                Ok(StorageBackend::Etcd(s))
+            }
+            #[cfg(feature = "redb")]
+            StorageBackend::Redb(mut s) => {
+                s.set_encryption(t);
+                Ok(StorageBackend::Redb(s))
+            }
+            _ => Err(rusternetes_common::Error::Storage(
+                "--encryption-provider-config needs the etcd or redb storage backend".into(),
+            )),
+        }
+    }
 }
 
 async fn connect_with_retry<T, F>(backend: &str, mut connect: impl FnMut() -> F) -> Result<T>
@@ -422,6 +446,45 @@ impl rusternetes_common::authz::AuthzStorage for StorageBackend {
             StorageBackend::Memory(s) => AuthzStorage::list(s.as_ref(), namespace).await,
         }
     }
+}
+
+/// Encryption at rest (`--encryption-provider-config`) of a backend: `None`
+/// stores every value as it is.
+pub(crate) type Encryption = Option<Arc<EncryptionTransformer>>;
+
+/// The bytes to store for the serialized value `json` at `key`.
+pub(crate) fn seal(enc: &Encryption, key: &str, json: Vec<u8>) -> Result<Vec<u8>> {
+    match enc {
+        Some(t) if t.applies(key) => t
+            .encode(key, &json)
+            .map_err(|e| rusternetes_common::Error::Storage(format!("encrypting {key}: {e:#}"))),
+        _ => Ok(json),
+    }
+}
+
+/// The serialized value of the bytes stored at `key`.
+pub(crate) fn open<'a>(enc: &Encryption, key: &str, stored: &'a [u8]) -> Result<Cow<'a, [u8]>> {
+    match enc {
+        Some(t) => match t.decode_if(key, stored) {
+            Ok(Some(v)) => Ok(Cow::Owned(v)),
+            Ok(None) => Ok(Cow::Borrowed(stored)),
+            Err(e) => Err(rusternetes_common::Error::Storage(format!("decrypting {key}: {e:#}"))),
+        },
+        None if stored.starts_with(rusternetes_common::encryption::ENCRYPTED_PREFIX) => {
+            Err(rusternetes_common::Error::Storage(format!(
+                "{key} is encrypted at rest, but this process runs without --encryption-provider-config"
+            )))
+        }
+        None => Ok(Cow::Borrowed(stored)),
+    }
+}
+
+/// [`open`] as UTF-8 text.
+pub(crate) fn open_str(enc: &Encryption, key: &str, stored: &[u8]) -> Result<String> {
+    let v = open(enc, key, stored)?;
+    String::from_utf8(v.into_owned()).map_err(|e| {
+        rusternetes_common::Error::Storage(format!("Invalid UTF-8 in value at {key}: {e}"))
+    })
 }
 
 /// Helper function to build resource keys

@@ -40,6 +40,10 @@ base64.workspace = true
 async-trait = { workspace = true }
 tempfile = "3"
 
+[[test]]
+name = "encryption_key_change_test"
+required-features = ["redb"]
+
 [features]
 default = []
 sqlite = ["rusternetes-storage/sqlite"]
