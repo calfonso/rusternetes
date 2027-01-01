@@ -21,6 +21,9 @@ chrono.workspace = true
 tabled = "0.22"
 reqwest = { version = "0.12", default-features = false, features = ["charset", "http2", "json", "stream", "rustls-tls-native-roots", "system-proxy"] }
 tokio-tungstenite = "0.21"
+rustls.workspace = true
+rustls-native-certs = "0.8"
+tokio-rustls.workspace = true
 futures = "0.3"
 bytes = "1.5"
 url = "2.5"
@@ -35,3 +38,6 @@ hyper-util = { version = "0.1", features = ["tokio"] }
 http-body-util = "0.1"
 walkdir = "2.5"
 
+
+[dev-dependencies]
+rcgen.workspace = true
