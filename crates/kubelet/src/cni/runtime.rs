@@ -156,6 +156,18 @@ impl CniRuntime {
         self
     }
 
+    /// Run `call` outside the async worker threads: a plugin is a child
+    /// process, and waiting for it on a worker stops the other tasks there.
+    pub async fn run_blocking<T: Send + 'static>(
+        self: &Arc<Self>,
+        call: impl FnOnce(&Self) -> Result<T, CniError> + Send + 'static,
+    ) -> Result<T, CniError> {
+        let cni = Arc::clone(self);
+        tokio::task::spawn_blocking(move || call(&cni))
+            .await
+            .unwrap_or_else(|e| Err(CniError::new(ErrorCode::IoFailure, e.to_string())))
+    }
+
     /// Setup network for a container (ADD operation)
     pub fn setup_network(
         &self,
@@ -521,6 +533,45 @@ mod tests {
                 cni_container_id("web")
             )
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_slow_plugin_does_not_stop_other_tasks() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDir::new().unwrap();
+        let (plugins, configs) = (dir.path().join("bin"), dir.path().join("net.d"));
+        std::fs::create_dir_all(&plugins).unwrap();
+        std::fs::create_dir_all(&configs).unwrap();
+        let (started, go) = (dir.path().join("started"), dir.path().join("go"));
+        // Ends only after another task has written `go`.
+        let script = format!(
+            "#!/bin/sh\ncat >/dev/null\ntouch {}\ni=0\nwhile [ ! -e {} ]; do i=$((i+1)); [ $i -gt 100 ] && exit 1; sleep 0.1; done\necho '{{\"cniVersion\":\"1.0.0\",\"ips\":[]}}'\n",
+            started.display(),
+            go.display()
+        );
+        let plugin = plugins.join("slow");
+        std::fs::write(&plugin, script).unwrap();
+        std::fs::set_permissions(&plugin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(
+            configs.join("10-slow.conflist"),
+            r#"{"cniVersion":"1.0.0","name":"slow-net","plugins":[{"type":"slow"}]}"#,
+        )
+        .unwrap();
+        let runtime = Arc::new(CniRuntime::new(vec![plugins], configs).unwrap());
+
+        let other = tokio::spawn(async move {
+            while !started.exists() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            std::fs::write(go, "").unwrap();
+        });
+        let netns = dir.path().display().to_string();
+        runtime
+            .run_blocking(move |cni| cni.setup_network("web", &netns, "eth0", None))
+            .await
+            .expect("the plugin ends because the other task ran");
+        other.await.unwrap();
     }
 
     /// A host-local-like plugin: one address per CNI_CONTAINERID, kept as a
