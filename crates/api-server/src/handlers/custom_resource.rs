@@ -1677,7 +1677,7 @@ pub async fn delete_custom_resource(
 }
 
 /// Helper to get CRD from storage
-async fn get_crd_for_resource(
+pub(crate) async fn get_crd_for_resource(
     state: &ApiServerState,
     crd_name: &str,
 ) -> Result<CustomResourceDefinition> {

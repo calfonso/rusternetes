@@ -13,6 +13,7 @@ pub mod csinode;
 pub mod csistoragecapacity;
 pub mod custom_metrics;
 pub mod custom_resource;
+pub mod custom_resource_table;
 pub mod daemonset;
 pub mod defaults;
 pub mod deployment;

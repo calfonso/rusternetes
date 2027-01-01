@@ -57,6 +57,26 @@ pub(crate) fn check_delete_preconditions(
     Ok(())
 }
 
+/// Custom resources as kubectl prints them, with the columns of their CRD.
+async fn custom_resource_table_response(
+    state: &ApiServerState,
+    (group, version, plural): (&str, &str, &str),
+    resources: Vec<rusternetes_common::resources::crd::CustomResource>,
+    resource_version: Option<String>,
+) -> Response {
+    let crd_name = format!("{plural}.{group}");
+    match handlers::custom_resource::get_crd_for_resource(state, &crd_name).await {
+        Ok(crd) => Json(handlers::custom_resource_table::custom_resource_table(
+            &crd,
+            version,
+            resources,
+            resource_version,
+        ))
+        .into_response(),
+        Err(e) => e.into_response(),
+    }
+}
+
 /// Fallback handler for custom resources defined by CRDs
 /// This handler is called for any route not matched by the static routes
 /// It checks if the request matches a CRD and routes to the appropriate handler
@@ -69,6 +89,11 @@ async fn custom_resource_fallback(
 ) -> Result<Response, StatusCode> {
     let path = uri.path();
     debug!("Fallback handler called for path: {}", path);
+    let wants_table = handlers::table::wants_table(
+        req.headers()
+            .get(axum::http::header::ACCEPT)
+            .and_then(|v| v.to_str().ok()),
+    );
 
     // Parse URI to extract custom resource information
     // Expected formats:
@@ -418,6 +443,15 @@ async fn custom_resource_fallback(
                 )
                 .await
                 {
+                    Ok(Json(list)) if wants_table => {
+                        custom_resource_table_response(
+                            &state,
+                            (group, version, plural),
+                            list.items,
+                            list.metadata.resource_version,
+                        )
+                        .await
+                    }
                     Ok(json) => json.into_response(),
                     Err(e) => {
                         warn!("Error listing custom resources: {}", e);
@@ -441,6 +475,16 @@ async fn custom_resource_fallback(
             )
             .await
             {
+                Ok(Json(resource)) if wants_table => {
+                    let resource_version = resource.metadata.resource_version.clone();
+                    custom_resource_table_response(
+                        &state,
+                        (group, version, plural),
+                        vec![resource],
+                        resource_version,
+                    )
+                    .await
+                }
                 Ok(json) => json.into_response(),
                 Err(e) => {
                     warn!("Error getting custom resource: {}", e);
