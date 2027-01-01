@@ -1,7 +1,7 @@
 //! Integration tests for NodeController
 
 use chrono::{Duration, Utc};
-use rusternetes_common::resources::{Node, NodeCondition, NodeStatus};
+use rusternetes_common::resources::{Node, NodeCondition, NodeStatus, Pod};
 use rusternetes_common::types::{ObjectMeta, TypeMeta};
 use rusternetes_controller_manager::controllers::node::NodeController;
 use rusternetes_storage::{build_key, memory::MemoryStorage, Storage};
@@ -233,4 +233,68 @@ async fn test_node_without_ready_condition() {
 
     // Clean up
     storage.delete(&key).await.unwrap();
+}
+
+fn node_seen(name: &str, seconds_ago: i64) -> Node {
+    let seen = Utc::now() - Duration::seconds(seconds_ago);
+    serde_json::from_value(serde_json::json!({
+        "apiVersion": "v1", "kind": "Node", "metadata": {"name": name},
+        "status": {"conditions": [{
+            "type": "Ready", "status": "True",
+            "lastHeartbeatTime": seen, "lastTransitionTime": seen
+        }]}
+    }))
+    .unwrap()
+}
+
+async fn ready_pod(storage: &MemoryStorage, name: &str, node: &str) -> String {
+    let pod: Pod = serde_json::from_value(serde_json::json!({
+        "apiVersion": "v1", "kind": "Pod",
+        "metadata": {"name": name, "namespace": "default"},
+        "spec": {"nodeName": node, "containers": [{"name": "c", "image": "i"}]},
+        "status": {"phase": "Running", "conditions": [
+            {"type": "ContainersReady", "status": "True"},
+            {"type": "Ready", "status": "True", "lastTransitionTime": "2026-01-01T00:00:00Z"}
+        ]}
+    }))
+    .unwrap();
+    let key = build_key("pods", Some("default"), name);
+    storage.create(&key, &pod).await.unwrap();
+    key
+}
+
+#[tokio::test]
+async fn pods_of_a_not_ready_node_are_marked_not_ready() {
+    let storage = Arc::new(MemoryStorage::new());
+    let controller = NodeController::new(storage.clone());
+    for (node, seconds_ago) in [("gone", 60), ("here", 0)] {
+        let key = build_key("nodes", None, node);
+        let node_object = node_seen(node, seconds_ago);
+        storage.create(&key, &node_object).await.unwrap();
+        controller.seed_first_seen_for_test(node);
+    }
+    let on_gone = ready_pod(&storage, "on-gone", "gone").await;
+    let on_here = ready_pod(&storage, "on-here", "here").await;
+    let ready = |pod: &Pod| {
+        let conditions = pod.status.as_ref().unwrap().conditions.as_ref().unwrap();
+        let ready = conditions.iter().find(|c| c.condition_type == "Ready");
+        let ready = ready.unwrap();
+        (ready.status.clone(), ready.last_transition_time)
+    };
+
+    controller.reconcile_all().await.unwrap();
+
+    let gone: Pod = storage.get(&on_gone).await.unwrap();
+    let here: Pod = storage.get(&on_here).await.unwrap();
+    assert_eq!(ready(&gone).0, "False");
+    assert!(ready(&gone).1.unwrap() > Utc::now() - Duration::seconds(30));
+    assert_eq!(ready(&here).0, "True");
+
+    // A pod that is marked already is not written again.
+    controller.reconcile_all().await.unwrap();
+    let again: Pod = storage.get(&on_gone).await.unwrap();
+    assert_eq!(
+        again.metadata.resource_version,
+        gone.metadata.resource_version
+    );
 }
