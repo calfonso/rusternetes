@@ -4349,9 +4349,9 @@ dependencies = [
 
 [[package]]
 name = "redb"
-version = "4.4.0"
+version = "5.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "39178e0a867f9e3eaa6292a4ab1dd3613f2519c5b564341e1e7b29b270736cc4"
+checksum = "ef6032b210f6fbd634cb44e40f960d25b7b48f93f7e6a7d4b4e30692f5c7717c"
 dependencies = [
  "libc",
 ]
@@ -6515,9 +6515,9 @@ dependencies = [
 
 [[package]]
 name = "tunnr-etcd"
-version = "0.2.1"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "08e069a80d70ea7e58133c0f64191e1596633fafc2c45fed33ff65fd0d1aaf77"
+checksum = "5672a2b9ff4fe791128fa6719b72ffb50f2333eacf2aeec6b9ba6edd122501bd"
 dependencies = [
  "prost 0.13.5",
  "redb",
