@@ -37,6 +37,8 @@ redb = [
     "rusternetes-kube-proxy/redb",
     "dep:tunnr-etcd",
 ]
+# TLS with client certificates on both ends of the etcd link.
+etcd-tls = ["redb", "rusternetes-storage/etcd-tls", "tunnr-etcd/authz"]
 # Daemonless youki container backend for the embedded kubelet (Linux, root,
 # cgroup v2).
 youki = ["rusternetes-kubelet/youki"]
@@ -70,7 +72,7 @@ tempfile = "3"
 async-trait.workspace = true
 futures.workspace = true
 # With `redb`: serve the embedded store to other nodes as etcd v3 (--serve-etcd).
-tunnr-etcd = { version = "0.4.0", optional = true, features = ["server"] }
+tunnr-etcd = { version = "0.5.0", optional = true, features = ["server"] }
 
 [dev-dependencies]
 rcgen.workspace = true
