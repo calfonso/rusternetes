@@ -5,6 +5,7 @@ use rusternetes_common::resources::endpointslice::{
 };
 use rusternetes_common::resources::{EndpointSlice, Endpoints, Pod, Service};
 use rusternetes_common::types::Phase;
+use rusternetes_common::Error;
 use rusternetes_storage::{build_key, build_prefix, extract_key, Storage, WorkQueue};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -281,37 +282,8 @@ impl<S: Storage + 'static> EndpointSliceController<S> {
         // Check if the Endpoints resource still exists
         let ep: Endpoints = match self.storage.get(&ep_key).await {
             Ok(ep) => ep,
-            Err(_) => {
-                // Endpoints deleted — clean up mirrored EndpointSlices
-                let es_prefix = build_prefix("endpointslices", Some(ns));
-                let existing_slices: Vec<EndpointSlice> =
-                    self.storage.list(&es_prefix).await.unwrap_or_default();
-                for slice in &existing_slices {
-                    let managed = slice
-                        .metadata
-                        .labels
-                        .as_ref()
-                        .and_then(|l| l.get("endpointslice.kubernetes.io/managed-by"))
-                        .map(|m| m == "endpointslice-mirroring-controller.k8s.io")
-                        .unwrap_or(false);
-                    let owned = slice
-                        .metadata
-                        .labels
-                        .as_ref()
-                        .and_then(|l| l.get("kubernetes.io/service-name"))
-                        .map(|n| n == name)
-                        .unwrap_or(false);
-                    if managed && owned {
-                        let slice_key = build_key("endpointslices", Some(ns), &slice.metadata.name);
-                        let _ = self.storage.delete(&slice_key).await;
-                        debug!(
-                            "Deleted mirrored EndpointSlice {}/{} (source Endpoints deleted)",
-                            ns, slice.metadata.name
-                        );
-                    }
-                }
-                return Ok(());
-            }
+            Err(Error::NotFound(_)) => return self.delete_mirrored_slices(ns, name).await,
+            Err(e) => return Err(e.into()),
         };
 
         // Skip Endpoints that have the skip-mirror label
@@ -325,16 +297,15 @@ impl<S: Storage + 'static> EndpointSliceController<S> {
         // Check if a Service with a SELECTOR exists for this name.
         // If so, the main endpointslice controller handles it, skip mirroring.
         let svc_key = build_key("services", Some(ns), name);
-        if let Ok(svc) = self.storage.get::<Service>(&svc_key).await {
-            let has_selector = svc
-                .spec
-                .selector
-                .as_ref()
-                .map(|sel| !sel.is_empty())
-                .unwrap_or(false);
-            if has_selector {
-                return Ok(());
+        match self.storage.get::<Service>(&svc_key).await {
+            Ok(svc) if svc.spec.selector.as_ref().is_some_and(|s| !s.is_empty()) => {
+                // A slice mirrored before the Service had its selector would
+                // keep old addresses for ever.
+                return self.delete_mirrored_slices(ns, name).await;
             }
+            Ok(_) | Err(Error::NotFound(_)) => {}
+            // Not knowing is not "no selector": try again later.
+            Err(e) => return Err(e.into()),
         }
 
         // Mirror the Endpoints to EndpointSlice(s).
@@ -416,6 +387,33 @@ impl<S: Storage + 'static> EndpointSliceController<S> {
             }
         }
 
+        Ok(())
+    }
+
+    /// Delete the EndpointSlices mirrored from the Endpoints `ns/name`.
+    async fn delete_mirrored_slices(&self, ns: &str, name: &str) -> Result<()> {
+        let slices: Vec<EndpointSlice> = self
+            .storage
+            .list(&build_prefix("endpointslices", Some(ns)))
+            .await?;
+        for slice in slices {
+            let label = |key: &str| {
+                let labels = slice.metadata.labels.as_ref()?;
+                labels.get(key).map(String::as_str)
+            };
+            if label("endpointslice.kubernetes.io/managed-by")
+                != Some("endpointslice-mirroring-controller.k8s.io")
+                || label("kubernetes.io/service-name") != Some(name)
+            {
+                continue;
+            }
+            let key = build_key("endpointslices", Some(ns), &slice.metadata.name);
+            match self.storage.delete(&key).await {
+                Ok(()) => debug!("Deleted mirrored EndpointSlice {key}"),
+                Err(Error::NotFound(_)) => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
         Ok(())
     }
 
@@ -1123,6 +1121,59 @@ mod tests {
     async fn test_endpointslice_controller_creation() {
         let storage = Arc::new(MemoryStorage::new());
         let _controller = EndpointSliceController::new(storage);
+    }
+
+    async fn mirrored(storage: &MemoryStorage) -> Vec<String> {
+        let prefix = build_prefix("endpointslices", Some("default"));
+        let slices: Vec<EndpointSlice> = storage.list(&prefix).await.unwrap();
+        slices.into_iter().map(|s| s.metadata.name).collect()
+    }
+
+    async fn endpoints_of_web() -> Arc<MemoryStorage> {
+        let storage = Arc::new(MemoryStorage::new());
+        let endpoints = serde_json::json!({
+            "apiVersion": "v1", "kind": "Endpoints",
+            "metadata": {"name": "web", "namespace": "default"},
+            "subsets": [{"addresses": [{"ip": "10.244.1.2"}], "ports": [{"port": 80}]}]
+        });
+        let key = build_key("endpoints", Some("default"), "web");
+        storage.create(&key, &endpoints).await.unwrap();
+        storage
+    }
+
+    fn web(spec: serde_json::Value) -> serde_json::Value {
+        serde_json::json!({
+            "apiVersion": "v1", "kind": "Service",
+            "metadata": {"name": "web", "namespace": "default"}, "spec": spec
+        })
+    }
+
+    #[tokio::test]
+    async fn endpoints_are_not_mirrored_while_their_service_cannot_be_read() {
+        let storage = endpoints_of_web().await;
+        let key = build_key("services", Some("default"), "web");
+        storage
+            .create(&key, &web("unreadable".into()))
+            .await
+            .unwrap();
+
+        let controller = EndpointSliceController::new(Arc::clone(&storage));
+        assert!(controller.mirror_endpoint("default", "web").await.is_err());
+        assert!(mirrored(&storage).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_mirrored_slice_goes_when_the_service_has_a_selector() {
+        let storage = endpoints_of_web().await;
+        let controller = EndpointSliceController::new(Arc::clone(&storage));
+        controller.mirror_endpoint("default", "web").await.unwrap();
+        assert_eq!(mirrored(&storage).await, ["web"]);
+
+        let spec = serde_json::json!({"selector": {"app": "web"}, "ports": [{"port": 80}]});
+        let key = build_key("services", Some("default"), "web");
+        storage.create(&key, &web(spec)).await.unwrap();
+        controller.mirror_endpoint("default", "web").await.unwrap();
+        assert!(mirrored(&storage).await.is_empty());
     }
 
     #[tokio::test]
